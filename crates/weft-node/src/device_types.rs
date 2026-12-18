@@ -597,6 +597,21 @@ pub static DIMMABLE_PLUG_IN_UNIT: DeviceTypeDef = simple(
     &LIGHTING_ELEMENTS,
 );
 
+/// Water Valve (DEV 5.6).
+pub static WATER_VALVE: DeviceTypeDef = simple(
+    0x0042,
+    "Water Valve",
+    1,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0081, "M"),
+        s(0x0404, "O"),
+        c(0x0404, "O"),
+    ],
+    &[],
+);
+
 /// Generic Switch (DEV 6.6).
 pub static GENERIC_SWITCH: DeviceTypeDef = simple(
     0x000F,
@@ -695,6 +710,19 @@ pub static ON_OFF_SENSOR: DeviceTypeDef = simple(
     &[],
 );
 
+/// Water Freeze Detector (DEV 7.11).
+pub static WATER_FREEZE_DETECTOR: DeviceTypeDef = simple(
+    0x0041,
+    "Water Freeze Detector",
+    2,
+    None,
+    &[s(0x0003, "M"), s(0x0045, "M"), s(0x0080, "O")],
+    &[
+        event(0x0045, "StateChange", "M"),
+        feature(0x0045, "ChangeEvent", "Rev >= v2"),
+    ],
+);
+
 /// Water Leak Detector (DEV 7.12).
 pub static WATER_LEAK_DETECTOR: DeviceTypeDef = simple(
     0x0043,
@@ -707,6 +735,42 @@ pub static WATER_LEAK_DETECTOR: DeviceTypeDef = simple(
         feature(0x0045, "ChangeEvent", "Rev >= v2"),
     ],
 );
+
+/// Rain Sensor (DEV 7.13).
+pub static RAIN_SENSOR: DeviceTypeDef = simple(
+    0x0044,
+    "Rain Sensor",
+    2,
+    None,
+    &[s(0x0003, "M"), s(0x0045, "M"), s(0x0080, "O")],
+    &[
+        event(0x0045, "StateChange", "M"),
+        feature(0x0045, "ChangeEvent", "Rev >= v2"),
+    ],
+);
+
+/// Smoke CO Alarm (DEV 7.9). It needs a Power Source device type on some
+/// endpoint of the node (DEV 7.9.4), which [`check`] enforces.
+pub static SMOKE_CO_ALARM: DeviceTypeDef = simple(
+    0x0076,
+    "Smoke CO Alarm",
+    2,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0004, "O"),
+        s(0x005C, "M"),
+        s(0x0405, "O"),
+        s(0x0402, "O"),
+        s(0x040C, "O"),
+    ],
+    &[],
+);
+
+/// Device types that need another device type on some endpoint of the
+/// node (Device Type Requirements of the Device Library): the device type
+/// and the one it needs.
+static NEEDS_DEVICE_TYPE: [(u32, u32); 1] = [(0x0076, 0x0011)];
 
 /// Soil Sensor (DEV 7.14).
 pub static SOIL_SENSOR: DeviceTypeDef = simple(
@@ -735,6 +799,44 @@ pub static WINDOW_COVERING: DeviceTypeDef = simple(
     &[],
 );
 
+/// Closure (DEV 8.5). Window Covering and Closure Dimension are
+/// disallowed beside it (X); one tag of the Closure namespace and none of
+/// the Closure Panel namespace (DEV 8.5.6) are checked apart.
+pub static CLOSURE: DeviceTypeDef = simple(
+    0x0230,
+    "Closure",
+    1,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0102, "X"),
+        s(0x0104, "M"),
+        s(0x0105, "X"),
+    ],
+    &[feature(0x001D, "TagList", "M")],
+);
+
+/// Closure Panel (DEV 8.6): only a part of a Closure, which is checked
+/// apart, as are its tags (DEV 8.6.4).
+pub static CLOSURE_PANEL: DeviceTypeDef = simple(
+    0x0231,
+    "Closure Panel",
+    1,
+    None,
+    &[s(0x0102, "X"), s(0x0104, "X"), s(0x0105, "M")],
+    &[feature(0x001D, "TagList", "M")],
+);
+
+/// Closure Controller (DEV 8.7).
+pub static CLOSURE_CONTROLLER: DeviceTypeDef = simple(
+    0x023E,
+    "Closure Controller",
+    2,
+    None,
+    &[c(0x0003, "O"), c(0x0104, "M"), c(0x0105, "O")],
+    &[],
+);
+
 /// Thermostat (DEV 9.1).
 pub static THERMOSTAT: DeviceTypeDef = simple(
     0x0301,
@@ -756,8 +858,78 @@ pub static THERMOSTAT: DeviceTypeDef = simple(
     &[],
 );
 
+/// Pump (DEV 5.5).
+pub static PUMP: DeviceTypeDef = simple(
+    0x0303,
+    "Pump",
+    4,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0004, "O"),
+        s(0x0006, "M"),
+        s(0x0008, "O"),
+        s(0x0062, "O"),
+        s(0x0200, "M"),
+        s(0x0402, "O"),
+        c(0x0402, "O"),
+        s(0x0403, "O"),
+        c(0x0403, "O"),
+        s(0x0404, "O"),
+        c(0x0404, "O"),
+        c(0x0406, "O"),
+    ],
+    &[],
+);
+
+/// Pump Controller (DEV 6.5): a client of a pump's clusters.
+pub static PUMP_CONTROLLER: DeviceTypeDef = simple(
+    0x0304,
+    "Pump Controller",
+    5,
+    None,
+    &[
+        s(0x0003, "M"),
+        c(0x0003, "O"),
+        c(0x0004, "O"),
+        c(0x0006, "M"),
+        c(0x0008, "O"),
+        c(0x0062, "O"),
+        c(0x0200, "M"),
+        c(0x0402, "O"),
+        c(0x0403, "O"),
+        c(0x0404, "O"),
+    ],
+    &[],
+);
+
+/// Door Lock (DEV 8.1).
+pub static DOOR_LOCK: DeviceTypeDef = simple(
+    0x000A,
+    "Door Lock",
+    4,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0004, "X"),
+        s(0x0062, "X"),
+        s(0x0101, "M"),
+    ],
+    &[],
+);
+
+/// Door Lock Controller (DEV 8.2).
+pub static DOOR_LOCK_CONTROLLER: DeviceTypeDef = simple(
+    0x000B,
+    "Door Lock Controller",
+    4,
+    None,
+    &[c(0x0004, "O"), c(0x0062, "O"), c(0x0101, "M")],
+    &[],
+);
+
 /// Every device type the tables hold.
-pub static ALL: [&DeviceTypeDef; 32] = [
+pub static ALL: [&DeviceTypeDef; 43] = [
     &ROOT_NODE,
     &POWER_SOURCE,
     &OTA_REQUESTOR,
@@ -784,12 +956,23 @@ pub static ALL: [&DeviceTypeDef; 32] = [
     &FLOW_SENSOR,
     &HUMIDITY_SENSOR,
     &ON_OFF_SENSOR,
+    &WATER_FREEZE_DETECTOR,
     &WATER_LEAK_DETECTOR,
+    &RAIN_SENSOR,
     &SOIL_SENSOR,
     &WINDOW_COVERING,
+    &CLOSURE,
+    &CLOSURE_PANEL,
+    &CLOSURE_CONTROLLER,
     &THERMOSTAT,
     &FAN,
     &AIR_QUALITY_SENSOR,
+    &SMOKE_CO_ALARM,
+    &PUMP,
+    &PUMP_CONTROLLER,
+    &WATER_VALVE,
+    &DOOR_LOCK,
+    &DOOR_LOCK_CONTROLLER,
 ];
 
 /// The definition of a device type.
@@ -893,6 +1076,30 @@ pub enum Violation {
         /// The feature, by code.
         feature: &'static str,
     },
+    /// A device type needs another on some endpoint of the node, and no
+    /// endpoint has it.
+    DeviceType {
+        /// Device type.
+        device_type: u32,
+        /// The device type it needs.
+        needs: u32,
+    },
+    /// Not exactly the number of tags of a standard namespace the device
+    /// type requires: one to name what it is, or none (DEV 8.5.6, 8.6.4).
+    NamespaceTags {
+        /// Device type.
+        device_type: u32,
+        /// Namespace.
+        namespace: u8,
+    },
+    /// A device type that exists only as a part of another, on an
+    /// endpoint whose parent does not list that other (DEV 8.6).
+    Parent {
+        /// Device type.
+        device_type: u32,
+        /// The device type the parent is to list.
+        parent: u32,
+    },
     /// Too few elements of a choice set.
     ElementChoice {
         /// Device type.
@@ -904,8 +1111,10 @@ pub enum Violation {
     },
 }
 
-/// The conditions in force for an endpoint.
-struct Conditions<'a>(&'a BTreeSet<String>);
+/// The conditions in force for an endpoint, and the revision of the
+/// device type being checked, which a Rev term in its tables names
+/// (Core 7.3.9.3).
+struct Conditions<'a>(&'a BTreeSet<String>, u16);
 
 impl Context for Conditions<'_> {
     fn feature(&self, name: &str) -> Option<bool> {
@@ -918,14 +1127,14 @@ impl Context for Conditions<'_> {
         None
     }
     fn revision(&self) -> u16 {
-        0
+        self.1
     }
 }
 
-fn status(conformance: &str, conds: &BTreeSet<String>) -> Status {
+fn status(conformance: &str, conds: &BTreeSet<String>, revision: u16) -> Status {
     Conformance::parse(conformance)
         .ok()
-        .and_then(|c| c.evaluate(&Conditions(conds)))
+        .and_then(|c| c.evaluate(&Conditions(conds, revision)))
         .unwrap_or(Status::Disallowed)
 }
 
@@ -1084,10 +1293,17 @@ fn has_cluster(e: &Endpoint, r: &ClusterReq) -> bool {
     }
 }
 
-fn check_def(d: &DeviceTypeDef, e: &Endpoint, conds: &BTreeSet<String>, out: &mut Vec<Violation>) {
+/// Checks `e` against device type `d`, listed at `revision`.
+fn check_def(
+    d: &DeviceTypeDef,
+    revision: u16,
+    e: &Endpoint,
+    conds: &BTreeSet<String>,
+    out: &mut Vec<Violation>,
+) {
     let mut sets: BTreeMap<char, (Choice, usize)> = BTreeMap::new();
     for r in d.clusters {
-        match status(r.conformance, conds) {
+        match status(r.conformance, conds, revision) {
             Status::Mandatory if !has_cluster(e, r) => out.push(Violation::Cluster {
                 device_type: d.id,
                 cluster: r.id,
@@ -1122,7 +1338,7 @@ fn check_def(d: &DeviceTypeDef, e: &Endpoint, conds: &BTreeSet<String>, out: &mu
         if !e.clusters.contains_key(&r.cluster) {
             continue;
         }
-        match status(r.conformance, conds) {
+        match status(r.conformance, conds, revision) {
             Status::Mandatory if !has_element(e, r) => out.push(Violation::Element {
                 device_type: d.id,
                 cluster: r.cluster,
@@ -1169,7 +1385,7 @@ pub fn check(
         out.push(Violation::NoDeviceType);
     }
     let conds = endpoint_conditions(model, number, e, node);
-    check_def(&BASE, e, &conds, &mut out);
+    check_def(&BASE, BASE.revision, e, &conds, &mut out);
     check_tags(e, &mut out);
     let root = e.device_types.iter().any(|&(t, _)| t == ROOT_NODE.id);
     for &(t, rev) in &e.device_types {
@@ -1186,10 +1402,86 @@ pub fn check(
             });
         }
         if let Some(d) = d {
-            check_def(d, e, &conds, &mut out);
+            check_def(d, rev, e, &conds, &mut out);
+        }
+        let lists = |x: &Endpoint, n: u32| x.device_types.iter().any(|&(d, _)| d == n);
+        for &(_, needs) in NEEDS_DEVICE_TYPE.iter().filter(|(d, _)| *d == t) {
+            if !lists(e, needs) && !model.endpoints.values().any(|x| lists(x, needs)) {
+                out.push(Violation::DeviceType {
+                    device_type: t,
+                    needs,
+                });
+            }
         }
     }
+    // DEV 8.1.4: a Door Lock makes ACLExtensionCond true, which the
+    // Root Node answers with the Extension attribute of its Access
+    // Control cluster.
+    let acl_extension = model
+        .endpoints
+        .get(&0)
+        .and_then(|r| r.clusters.get(&ACCESS_CONTROL))
+        .map(|c| c.instance.has_attribute(ACL_EXTENSION));
+    if e.device_types.iter().any(|&(t, _)| t == DOOR_LOCK.id) && acl_extension == Some(false) {
+        out.push(Violation::Element {
+            device_type: DOOR_LOCK.id,
+            cluster: ACCESS_CONTROL,
+            name: "Extension",
+        });
+    }
+    check_closure(model, e, &mut out);
     out
+}
+
+/// The Access Control cluster and its Extension attribute.
+const ACCESS_CONTROL: u32 = 0x001F;
+const ACL_EXTENSION: u32 = 0x0001;
+/// The Closure namespace (Standard Namespaces).
+const CLOSURE_NAMESPACE: u8 = 0x44;
+/// The Closure Panel namespace.
+const CLOSURE_PANEL_NAMESPACE: u8 = 0x45;
+
+/// The tags of a Closure and a Closure Panel (DEV 8.5.6, 8.6.4), and a
+/// Closure Panel's place as a part of a Closure (DEV 8.6).
+fn check_closure(model: &DataModel, e: &Endpoint, out: &mut Vec<Violation>) {
+    let count = |ns: u8| {
+        e.tags
+            .iter()
+            .filter(|t| t.mfg_code.is_none() && t.namespace == ns)
+            .count()
+    };
+    let lists = |x: &Endpoint, t: u32| x.device_types.iter().any(|(d, _)| *d == t);
+    for (dt, one, none) in [
+        (CLOSURE.id, CLOSURE_NAMESPACE, CLOSURE_PANEL_NAMESPACE),
+        (CLOSURE_PANEL.id, CLOSURE_PANEL_NAMESPACE, CLOSURE_NAMESPACE),
+    ] {
+        if !lists(e, dt) {
+            continue;
+        }
+        if count(one) != 1 {
+            out.push(Violation::NamespaceTags {
+                device_type: dt,
+                namespace: one,
+            });
+        }
+        if count(none) != 0 {
+            out.push(Violation::NamespaceTags {
+                device_type: dt,
+                namespace: none,
+            });
+        }
+    }
+    if lists(e, CLOSURE_PANEL.id)
+        && !model
+            .endpoints
+            .get(&e.parent)
+            .is_some_and(|p| lists(p, CLOSURE.id))
+    {
+        out.push(Violation::Parent {
+            device_type: CLOSURE_PANEL.id,
+            parent: CLOSURE.id,
+        });
+    }
 }
 
 /// Whether `superset` is a superset of `subset`, directly or through

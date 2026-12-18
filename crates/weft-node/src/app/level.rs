@@ -683,8 +683,15 @@ pub(crate) fn temporary(options: u8, fv: &Value, mask_tag: u8) -> u8 {
 }
 
 impl Device {
+    /// Whether the level jumps at once whatever transition time applies:
+    /// a pump's setpoint does (DEV 5.5.6.1, 5.5.6.2).
+    pub(crate) fn level_instant(&self) -> bool {
+        self.parts.contains_key(&super::pump::ID)
+    }
+
     /// The fade up of an On command (App 1.6.4.1.1); returns its time.
     pub(crate) fn level_fade_on(&mut self, now: u64) -> u32 {
+        let instant = self.level_instant();
         let Some(l) = &mut self.level else { return 0 };
         if !l.on_off_feature() {
             return 0;
@@ -692,7 +699,7 @@ impl Device {
         let stored = l.stored.or(l.level_at(now)).unwrap_or(l.config.max);
         let target = l.on_level.unwrap_or(stored);
         let tenths = l.on_transition_time.unwrap_or(l.on_off_transition_time);
-        let ms = if l.config.transitions {
+        let ms = if l.config.transitions && !instant {
             u64::from(tenths) * 100
         } else {
             0
@@ -716,6 +723,7 @@ impl Device {
 
     /// The fade down of an Off command (App 1.6.4.1.1); returns its time.
     pub(crate) fn level_fade_off(&mut self, now: u64) -> u32 {
+        let instant = self.level_instant();
         let Some(l) = &mut self.level else { return 0 };
         if !l.on_off_feature() {
             return 0;
@@ -724,7 +732,7 @@ impl Device {
             return 0;
         };
         let tenths = l.off_transition_time.unwrap_or(l.on_off_transition_time);
-        let ms = if l.config.transitions {
+        let ms = if l.config.transitions && !instant {
             u64::from(tenths) * 100
         } else {
             0
@@ -856,12 +864,13 @@ impl Device {
         }
         let (min, max) = (l.min(), l.max());
         let from = l.level_at(now).unwrap_or(min);
+        let timed = !self.level_instant();
         let up = fields::uint(fv, 0) == Some(0);
         self.level_command_options = Some(temp);
         match base {
             cmd::MOVE_TO_LEVEL => {
                 let to = (fields::uint(fv, 0).unwrap_or(0) as u8).clamp(min, max);
-                let ms = l.transition_ms(fields::uint(fv, 1));
+                let ms = l.transition_ms(fields::uint(fv, 1)) * u64::from(timed);
                 self.level_move(to, ms, with, now);
             }
             cmd::MOVE => {
@@ -883,7 +892,7 @@ impl Device {
                 };
                 // A step cut short at a limit takes proportionally less
                 // time (App 1.6.7.3.4).
-                let full = fields::uint(fv, 2).map_or(0, |t| t * 100);
+                let full = fields::uint(fv, 2).map_or(0, |t| t * 100) * u64::from(timed);
                 let ms = full * u64::from(to.abs_diff(from)) / u64::from(size);
                 self.level_move(to, ms, with, now);
             }

@@ -775,3 +775,56 @@ fn twin_switches_carry_a_tag_list() {
         })
     );
 }
+
+// The Door Lock: Identify and Door Lock servers, and neither Groups nor
+// Scenes Management; the Door Lock Controller: a Door Lock client, with
+// Groups and Scenes Management clients allowed.
+// req: DEV-8.1.5-001, DEV-8.1.5-T001, DEV-8.1.5-T002, DEV-8.1.5-T003, DEV-8.1.5-T004, DEV-8.2.5-001, DEV-8.2.5-T001, DEV-8.2.5-T002, DEV-8.2.5-T003
+#[test]
+fn door_locks_and_their_controllers() {
+    let lock = [0x0003, 0x0101];
+    assert!(check(&endpoint(&[(0x000A, 4)], &lock), &[]).is_empty());
+    assert_eq!(
+        check(&endpoint(&[(0x000A, 5)], &lock), &[]),
+        vec![Violation::Revision {
+            device_type: 0x000A,
+            revision: 5
+        }]
+    );
+    assert_eq!(
+        check(&endpoint(&[(0x000A, 4)], &[0x0101]), &[]),
+        vec![missing(0x000A, 0x0003)]
+    );
+    assert_eq!(
+        check(&endpoint(&[(0x000A, 4)], &[0x0003]), &[]),
+        vec![missing(0x000A, 0x0101)]
+    );
+    for c in [0x0004, 0x0062] {
+        let mut with = lock.to_vec();
+        with.push(c);
+        assert_eq!(
+            check(&endpoint(&[(0x000A, 4)], &with), &[]),
+            vec![Violation::DisallowedCluster {
+                device_type: 0x000A,
+                cluster: c,
+                server: true
+            }]
+        );
+    }
+    let controller = |clients: &[u32]| {
+        // Clients come with a Binding.
+        let mut e = endpoint(&[(0x000B, 4)], &[0x001E]);
+        e.client_clusters.extend(clients.iter().copied());
+        e
+    };
+    assert_eq!(check(&controller(&[0x0101]), &[]), vec![]);
+    assert!(check(&controller(&[0x0004, 0x0062, 0x0101]), &[]).is_empty());
+    assert_eq!(
+        check(&controller(&[0x0004]), &[]),
+        vec![Violation::Cluster {
+            device_type: 0x000B,
+            cluster: 0x0101,
+            server: false
+        }]
+    );
+}

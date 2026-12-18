@@ -341,6 +341,10 @@ pub struct Config {
     /// Whether the device is a lock or barrier access device, which does
     /// not announce at power-on (CORE-5.4.2.2-007).
     pub lock_or_barrier: bool,
+    /// Whether the Access Control cluster offers the Extension feature
+    /// (9.10.4). A node with a Door Lock endpoint must (Device Library
+    /// 8.1.4, ACLExtensionCond): such an endpoint is refused without it.
+    pub acl_extension: bool,
     /// The group capacities: MaxGroupKeysPerFabric, MaxMembershipCount
     /// and MaxMcastAddrCount. A fabric may use half the memberships
     /// (11.27.6.1), and each endpoint with a Groups cluster needs four of
@@ -395,6 +399,7 @@ impl Config {
             event_step: 1000,
             device_type: None,
             lock_or_barrier: false,
+            acl_extension: false,
             group_limits: crate::groups::GroupLimits::default(),
             terms: None,
         }
@@ -733,7 +738,16 @@ pub struct Node<St: Store> {
     /// Commands handed to the application and not yet taken.
     commands: Vec<(u16, app::DeviceCommand)>,
     /// The responses of commands taken and not yet completed, by ticket.
-    awaiting: BTreeMap<u32, weft_im::engine::model::Invoked>,
+    /// Commands handed to the application, by ticket: the response on
+    /// success, and where and how to undo the command on failure.
+    #[allow(clippy::type_complexity)]
+    awaiting: BTreeMap<
+        u32,
+        (
+            weft_im::engine::model::Invoked,
+            Option<(u16, u32, u32, (Value, Value))>,
+        ),
+    >,
 }
 
 fn now_event(
@@ -816,10 +830,16 @@ impl<St: Store> Node<St> {
         };
         // The Auxiliary feature: Groupcast generates AuxiliaryACL entries
         // (9.10.4.3, 11.27.10).
+        let acl_features = access_control::feature::AUXILIARY
+            | if cfg.acl_extension {
+                access_control::feature::EXTENSION
+            } else {
+                0
+            };
         let ac = ClusterInstance::new(
             &access_control::DEF,
             &InstanceConfig {
-                feature_map: access_control::feature::AUXILIARY,
+                feature_map: acl_features,
                 ..Default::default()
             },
             0,
@@ -852,7 +872,7 @@ impl<St: Store> Node<St> {
         model.configuration_version = configuration_version;
         clusters::lock(&core).configuration_version = model.configuration_version;
 
-        let mut acl = AccessControlCluster::new(cfg.acl_limits, access_control::feature::AUXILIARY);
+        let mut acl = AccessControlCluster::new(cfg.acl_limits, acl_features);
         acl.state.auxiliary_feature = true;
         acl.state.acl = state.acl;
         acl.extensions = state.extensions;
@@ -1110,7 +1130,7 @@ impl<St: Store> Node<St> {
                     d.groups_removed(*fabric, *group);
                 }
             }
-            let out = d.take_out();
+            let out = d.take_out(ms);
             due = [due, d.next_due()].into_iter().flatten().min();
             drop(d);
             let changed: Vec<_> = out.changed.into_iter().map(|(c, a)| (n, c, a)).collect();
@@ -1120,7 +1140,9 @@ impl<St: Store> Node<St> {
                 // A switch's presses go to subscribers without delay (DEV
                 // 6.6.4.1), so they trigger a report as an urgent path
                 // would; Core 8.5 lets queued events go at any report.
-                if c == crate::app::switch::ID {
+                // A smoke or CO alarm's events are life safety alerts, and
+                // go out at once the same way.
+                if c == crate::app::switch::ID || c == crate::app::smoke_co_alarm::ID {
                     self.engine.emit_urgent(ev);
                 } else {
                     self.engine.emit(ev);
@@ -1129,7 +1151,8 @@ impl<St: Store> Node<St> {
             self.effects.extend(out.effects.into_iter().map(|e| (n, e)));
             for c in out.commands {
                 if c.ticket != 0 {
-                    self.awaiting.insert(c.ticket, c.response.clone());
+                    let undo = c.undo.clone().map(|u| (n, c.cluster, c.command, u));
+                    self.awaiting.insert(c.ticket, (c.response.clone(), undo));
                 }
                 self.commands.push((n, c));
             }
@@ -2049,12 +2072,22 @@ impl<St: Store> Node<St> {
         outcome: Result<(), weft_im::Status>,
         now: Instant,
     ) -> io::Result<bool> {
-        let Some(response) = self.awaiting.remove(&ticket) else {
+        let Some((response, undo)) = self.awaiting.remove(&ticket) else {
             return Ok(false);
         };
         let outcome = match outcome {
             Ok(()) => response,
-            Err(s) => weft_im::engine::model::Invoked::Status(weft_im::StatusIB::new(s)),
+            Err(s) => {
+                // What the command changed of the node's own state goes
+                // back: the thing did not take it.
+                if let Some((n, cluster, command, undo)) = undo {
+                    let ms = self.ms(now);
+                    if let Some(d) = self.engine.model.endpoints.get_mut(&n).and_then(device_of) {
+                        app::lock(&d).command_failed(cluster, command, &undo, ms);
+                    }
+                }
+                weft_im::engine::model::Invoked::Status(weft_im::StatusIB::new(s))
+            }
         };
         let mut t = Glue {
             sessions: &mut self.sessions,
@@ -2065,6 +2098,32 @@ impl<St: Store> Node<St> {
         let done = self.engine.complete_invoke(&mut t, ticket, outcome);
         self.pump(now)?;
         Ok(done)
+    }
+
+    /// Completes a command from [`Node::take_commands`] whose answer is a
+    /// response command with `fields` in place of those the node prepared,
+    /// for a thing that reports its own outcome in the response (an
+    /// Operational State command it could not carry out, say:
+    /// [`app::operational_state::response_fields`]). Returns false, and
+    /// leaves the command waiting, for a ticket no client awaits or a
+    /// command answered by a status.
+    pub fn complete_command_response(
+        &mut self,
+        ticket: u32,
+        fields: Value,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let Some((weft_im::engine::model::Invoked::Response(id, _), undo)) =
+            self.awaiting.get(&ticket)
+        else {
+            return Ok(false);
+        };
+        let (id, undo) = (*id, undo.clone());
+        self.awaiting.insert(
+            ticket,
+            (weft_im::engine::model::Invoked::Response(id, fields), undo),
+        );
+        self.complete_command(ticket, Ok(()), now)
     }
 
     /// What the application is to do to the things its endpoints stand
@@ -2091,11 +2150,23 @@ impl<St: Store> Node<St> {
             .endpoints
             .get_mut(&n)
             .ok_or(ExposeError::NotExposed)?;
+        let mirror = cluster == app::smoke_co_alarm::ID
+            && attribute == app::smoke_co_alarm::attr::BATTERY_ALERT
+            && e.clusters.get(&power_source::ID).is_some_and(|c| {
+                c.instance
+                    .has_attribute(power_source::attr::BAT_CHARGE_LEVEL)
+            });
         let d = device_of(e).ok_or(ExposeError::NotApplication)?;
         let ms = self.ms(now);
         app::lock(&d)
             .report(cluster, attribute, &value, ms)
             .map_err(|_| ExposeError::InvalidValue)?;
+        // A smoke or CO alarm's battery alert shows in the Power Source
+        // cluster of its battery too (App 2.11.6.4): BatChargeLevel has the
+        // same three levels.
+        if mirror {
+            return self.set_power_source(key, power_source::attr::BAT_CHARGE_LEVEL, value, now);
+        }
         self.pump(now).map_err(ExposeError::Io)
     }
 
@@ -2120,6 +2191,31 @@ impl<St: Store> Node<St> {
         let ms = self.ms(now);
         app::lock(&d)
             .gesture(&gesture, ms)
+            .map_err(|_| ExposeError::InvalidValue)?;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
+    /// What happened at the door lock behind an entity's Door Lock
+    /// cluster itself: an operation it made or failed on its own account,
+    /// credentials presented at it for the node to check, or an alarm
+    /// ([`app::door_lock::Activity`]).
+    pub fn door_lock_activity(
+        &mut self,
+        key: &[u8],
+        activity: app::door_lock::Activity,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        app::lock(&d)
+            .door_lock_activity(&activity, ms)
             .map_err(|_| ExposeError::InvalidValue)?;
         self.pump(now).map_err(ExposeError::Io)
     }

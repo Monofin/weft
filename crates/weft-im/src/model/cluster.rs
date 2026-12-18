@@ -997,18 +997,25 @@ impl ClusterInstance {
                 }
                 _ => {}
             }
-            if let Some(c) = Self::choice_of(f.conformance) {
+            // CORE-7.3.14: the count applies after the conformance is
+            // evaluated; an element it disallows ("[PS].b" without PS)
+            // puts no requirement on the set.
+            if let Some(c) = Self::choice_of(f.conformance)
+                && st.allowed()
+            {
                 let e = choice_counts.entry(c.set).or_insert((c, 0));
-                if on && st.allowed() {
+                if on {
                     e.1 += 1;
                 }
             }
         }
         let mut check = |name: &str, conf: &str, on: bool| -> Result<(), ConfigError> {
             let st = status(conf, &ev);
-            if let Some(c) = Self::choice_of(conf) {
+            if let Some(c) = Self::choice_of(conf)
+                && st.allowed()
+            {
                 let e = choice_counts.entry(c.set).or_insert((c, 0));
-                if on && st.allowed() {
+                if on {
                     e.1 += 1;
                 }
             }

@@ -19,6 +19,7 @@ Clusters, Device Library, Standard Namespaces), whatever its scope, as
 | 2026-12-18 (Fan Control) | 4,750 (39.2%) | 6,243 | 662 | 475 | 12,131 |
 | 2026-12-18 (Air Quality, Concentration) | 4,785 (39.4%) | 6,194 | 662 | 489 | 12,131 |
 | 2026-12-18 (Mode Select) | 4,804 (39.6%) | 6,172 | 662 | 492 | 12,131 |
+| 2026-12-18 (Boolean State Configuration, Smoke CO Alarm, Pump, Operational State, Valve, Door Lock, Closures) | 5,773 (47.6%) | 5,185 | 662 | 510 | 12,131 |
 
 Not applicable includes elements deprecated in 1.6.1 (conformance D),
 which Weft leaves out. Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi

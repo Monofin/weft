@@ -29,8 +29,12 @@ pub mod accuracy;
 pub mod air_quality;
 pub mod atomic;
 pub mod boolean_state;
+pub mod boolean_state_configuration;
+pub mod closure_control;
+pub mod closure_dimension;
 pub mod color;
 pub mod concentration;
+pub mod door_lock;
 pub mod electrical_energy;
 pub mod electrical_power;
 pub mod fan_control;
@@ -40,12 +44,16 @@ pub mod measurement;
 pub mod mode_select;
 pub mod occupancy;
 pub mod on_off;
+pub mod operational_state;
+pub mod pump;
 pub(crate) mod quiet;
 pub mod scenes;
+pub mod smoke_co_alarm;
 pub mod soil;
 pub mod switch;
 pub mod thermostat;
 pub mod ui_configuration;
+pub mod valve;
 pub mod window_covering;
 
 /// One endpoint's application clusters, shared by their servers.
@@ -99,12 +107,36 @@ pub enum Effect {
     Fan(fan_control::Fan),
     /// Move a window covering (App 5.3.7).
     WindowCovering(window_covering::Motion),
+    /// Open or close a valve (App 4.6).
+    Valve(valve::Motion),
+    /// Operate a door lock, or keep its credentials (App 5.2).
+    DoorLock(door_lock::DoorLockEffect),
+    /// Stop, move or calibrate a closure (App 5.4.8).
+    ClosureControl(closure_control::Action),
+    /// Move one dimension of a closure: a panel (App 5.5.8).
+    ClosureDimension(closure_dimension::Target),
     /// Put a mode cluster (Mode Select, App 1.9) in a mode.
     Mode {
         /// The cluster.
         cluster: u32,
         /// The mode.
         mode: u8,
+    },
+    /// Show or sound the alarm modes active and not suppressed, and
+    /// those enabled when the sensor triggers (Boolean State
+    /// Configuration, App 1.8).
+    Alarms(boolean_state_configuration::Alarms),
+    /// Act on a smoke or CO alarm (App 2.11).
+    SmokeCoAlarm(smoke_co_alarm::Action),
+    /// Pause, stop, start or resume the operation of an Operational
+    /// State cluster (App 1.14.6) or one derived from it.
+    Operation {
+        /// The cluster.
+        cluster: u32,
+        /// The command.
+        command: operational_state::Command,
+        /// The OperationalState the command leads to.
+        state: u8,
     },
     /// A client changed a setting the thing may keep itself.
     Written {
@@ -162,7 +194,7 @@ impl WallClock {
         })
     }
 
-    fn utc_ms_at(&self, now: u64) -> u64 {
+    pub(crate) fn utc_ms_at(&self, now: u64) -> u64 {
         if now >= self.at {
             self.utc_ms + (now - self.at)
         } else {
@@ -188,6 +220,12 @@ impl WallClock {
         let day = ((6 + days) % 7) as u8;
         let minute = ((l % 86_400_000) / 60_000) as u16;
         (day, minute)
+    }
+
+    /// Local time in seconds since the Matter epoch, as the year day and
+    /// holiday schedules of a door lock count it (App 5.2.10.8.3).
+    pub fn local_s(&self, now: u64) -> u64 {
+        self.local_ms(now) / 1000
     }
 
     pub(crate) fn ms_into_minute(&self, now: u64) -> u64 {
@@ -254,6 +292,9 @@ pub struct DeviceCommand {
     pub effects: Vec<Effect>,
     /// The response the node sends on success.
     pub(crate) response: Invoked,
+    /// The cluster's state before and after the command, to undo it by
+    /// if the thing fails it ([`Part::undo_point`]).
+    pub(crate) undo: Option<(Value, Value)>,
 }
 
 /// A cluster that keeps to itself on its endpoint: its state, its
@@ -298,16 +339,60 @@ pub(crate) trait Part: Send {
     /// The device follows its thing's reports: a state the cluster sets
     /// is the thing's to report back.
     fn follow_reports(&mut self) {}
+    /// The platform's wall clock was set, lost or corrected; `now` is
+    /// unknown while the device is being built.
+    fn set_clock(&mut self, _clock: Option<WallClock>, _now: Option<u64>, _out: &mut Out) {}
     /// The thing was supplied with power; `starts_on` when the On/Off
     /// cluster's StartUpOnOff is On.
     fn power_up(&mut self, _starts_on: bool, _out: &mut Out) {}
     /// The On/Off cluster on the endpoint went from off to on.
     fn turned_on(&mut self, _out: &mut Out) {}
+    /// The attribute of another cluster on the endpoint this one acts
+    /// on, by cluster and attribute.
+    fn watches(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The watched attribute's value, at start and after it may have
+    /// changed.
+    fn watched(&mut self, _value: &Value, _out: &mut Out) {}
+    /// Called each time the node takes the device's changes: for a
+    /// cluster that follows state kept outside its endpoint (the Closure
+    /// Control and Closure Dimension clusters of one closure).
+    fn poll(&mut self, _now: u64, _out: &mut Out) {}
     fn save(&self) -> Option<Value> {
         None
     }
     fn restore(&mut self, _saved: &Value) -> Result<(), Status> {
         Ok(())
+    }
+    /// A fabric left.
+    fn remove_fabric(&mut self, _fabric: u8, _out: &mut Out) {}
+    /// The state a command on a device that follows its thing's reports
+    /// changes before the thing has acted, to put back if the thing
+    /// fails the command; `None` for a cluster whose commands change
+    /// nothing of the node's own until the thing reports.
+    fn undo_point(&self, _now: u64) -> Option<Value> {
+        None
+    }
+    /// The thing failed `command`: what it changed, from `before` to
+    /// `after` (two [`Part::undo_point`]s), goes back.
+    fn command_failed(
+        &mut self,
+        _command: u32,
+        _before: &Value,
+        _after: &Value,
+        _now: u64,
+        _out: &mut Out,
+    ) {
+    }
+    /// What happened at a door lock itself (Door Lock only).
+    fn door_lock(
+        &mut self,
+        _a: &door_lock::Activity,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_CLUSTER)
     }
 }
 
@@ -483,6 +568,10 @@ impl Device {
         for p in self.parts.values_mut().filter(|_| follows) {
             p.follow_reports();
         }
+        let mut ignore = Out::default();
+        for p in self.parts.values_mut() {
+            p.set_clock(self.clock, None, &mut ignore);
+        }
         if self.on_off.is_none()
             && self.parts.get(&mode_select::ID).is_some_and(|p| {
                 p.instance_config().feature_map & mode_select::feature::DEPONOFF != 0
@@ -493,8 +582,14 @@ impl Device {
         self.last_on = self.on_off.as_ref().map(|o| o.on);
         for (id, p) in &self.parts {
             p.check().map_err(|_| DeviceError::Setting(*id))?;
+            if p.watches()
+                .is_some_and(|(c, _)| !self.parts.contains_key(&c))
+            {
+                return Err(DeviceError::Setting(*id));
+            }
             parts.push((*id, p.instance_config(), p.def()));
         }
+        self.pass_watched();
         let dev = Arc::new(Mutex::new(self));
         let mut out = Vec::new();
         for (id, config, def) in parts {
@@ -585,15 +680,36 @@ impl Device {
         (r, effects)
     }
 
-    pub(crate) fn take_out(&mut self) -> Out {
+    pub(crate) fn take_out(&mut self, now: u64) -> Out {
         let on = self.on_off.as_ref().map(|o| o.on);
         if self.last_on == Some(false) && on == Some(true) {
             for p in self.parts.values_mut() {
                 p.turned_on(&mut self.out);
             }
         }
+        for p in self.parts.values_mut() {
+            p.poll(now, &mut self.out);
+        }
         self.last_on = on;
+        self.pass_watched();
         std::mem::take(&mut self.out)
+    }
+
+    /// Gives each part that watches another's attribute its value.
+    fn pass_watched(&mut self) {
+        let watching: Vec<(u32, (u32, u32))> = self
+            .parts
+            .iter()
+            .filter_map(|(id, p)| p.watches().map(|w| (*id, w)))
+            .collect();
+        for (id, (c, a)) in watching {
+            let Some(Ok(v)) = self.parts.get(&c).map(|p| p.read(a, 0)) else {
+                continue;
+            };
+            if let Some(p) = self.parts.get_mut(&id) {
+                p.watched(&v, &mut self.out);
+            }
+        }
     }
 
     /// Whether the endpoint is identifying (App 1.3.7.6).
@@ -716,6 +832,9 @@ impl Device {
 
     /// A fabric left: its scenes go (App 1.4.6).
     fn remove_fabric(&mut self, cluster: u32, fabric: u8) -> Vec<u32> {
+        if let Some(p) = self.parts.get_mut(&cluster) {
+            p.remove_fabric(fabric, &mut self.out);
+        }
         if cluster == thermostat::ID
             && let Some(t) = &mut self.thermostat
         {
@@ -785,6 +904,40 @@ impl Device {
         if let Some(t) = &mut self.thermostat {
             t.set_clock(clock, now, &mut self.out);
         }
+        for p in self.parts.values_mut() {
+            p.set_clock(clock, Some(now), &mut self.out);
+        }
+    }
+
+    fn undo_point(&self, cluster: u32, now: u64) -> Option<Value> {
+        self.parts.get(&cluster).and_then(|p| p.undo_point(now))
+    }
+
+    /// The thing failed a command it was handed: the cluster undoes what
+    /// the command changed.
+    pub(crate) fn command_failed(
+        &mut self,
+        cluster: u32,
+        command: u32,
+        (before, after): &(Value, Value),
+        now: u64,
+    ) {
+        if let Some(p) = self.parts.get_mut(&cluster) {
+            p.command_failed(command, before, after, now, &mut self.out);
+        }
+    }
+
+    /// What happened at a door lock itself, on the Door Lock cluster.
+    pub(crate) fn door_lock_activity(
+        &mut self,
+        a: &door_lock::Activity,
+        now: u64,
+    ) -> Result<(), Status> {
+        let p = self
+            .parts
+            .get_mut(&door_lock::ID)
+            .ok_or(Status::UNSUPPORTED_CLUSTER)?;
+        p.door_lock(a, now, &mut self.out)
     }
 
     /// A press the thing classified itself, on the Switch cluster.
@@ -944,6 +1097,11 @@ impl ClusterServer for Server {
         });
         let mut d = lock(&self.dev);
         let follows = d.follows_reports;
+        let before = if follows {
+            d.undo_point(cluster, call.now)
+        } else {
+            None
+        };
         let (r, effects) = d.as_request(|d| match &groups {
             Some(groups) => d.scenes_invoke(command, fields, &call, &|g| groups.contains(&g)),
             None => d.invoke(cluster, command, fields, &call),
@@ -971,9 +1129,11 @@ impl ClusterServer for Server {
                 group,
                 effects,
                 response: r.clone(),
+                undo: None,
             });
             r
         } else {
+            let undo = before.and_then(|b| Some((b, d.undo_point(cluster, call.now)?)));
             d.out.commands.push(DeviceCommand {
                 ticket: req.ticket,
                 cluster,
@@ -982,6 +1142,7 @@ impl ClusterServer for Server {
                 group: None,
                 effects,
                 response: r,
+                undo,
             });
             Invoked::Deferred
         };

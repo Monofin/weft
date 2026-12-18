@@ -488,6 +488,75 @@ impl World {
         i
     }
 
+    /// Sends a timed Invoke on an endpoint and returns at once: its
+    /// interaction, for [`World::events_of`] later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_invoke_timed_at(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        endpoint: u16,
+        cluster: u32,
+        cmd: u32,
+        fields: Value,
+        response: Option<u32>,
+    ) -> Interaction {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        let i = ad
+            .im
+            .client
+            .invoke(
+                &mut t,
+                s,
+                vec![Command {
+                    data: CommandData {
+                        path: CommandPath::new(endpoint, cluster, cmd),
+                        fields: Some(fields),
+                        command_ref: None,
+                    },
+                    response,
+                }],
+                Some(1000),
+                false,
+            )
+            .expect("invoke sent");
+        self.pump();
+        i
+    }
+
+    /// A timed Invoke on another endpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_timed_at(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        endpoint: u16,
+        cluster: u32,
+        cmd: u32,
+        fields: Value,
+        response: Option<u32>,
+    ) -> Option<InvokeResponse> {
+        self.invoke_with(a, s, endpoint, cluster, cmd, fields, response, Some(1000))
+    }
+
+    /// Sends a timed Invoke and returns at once: its interaction.
+    pub fn start_timed_invoke_at(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        endpoint: u16,
+        cluster: u32,
+        cmd: u32,
+        fields: Value,
+    ) -> Interaction {
+        self.start_invoke_timed_at(a, s, endpoint, cluster, cmd, fields, None)
+    }
+
     /// What has happened to an interaction so far.
     pub fn events_of(&mut self, a: usize, i: Interaction) -> Vec<ClientEvent> {
         self.finish(a, i)
@@ -673,6 +742,24 @@ impl World {
         cluster: u32,
         max: u16,
     ) -> Option<u32> {
+        let path = EventPath {
+            node: None,
+            endpoint: Some(endpoint),
+            cluster: Some(cluster),
+            event: None,
+            is_urgent: None,
+        };
+        self.subscribe_event_paths(a, s, vec![path], max)
+    }
+
+    /// Subscribes to event paths; the subscription ID.
+    pub fn subscribe_event_paths(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        paths: Vec<EventPath>,
+        max: u16,
+    ) -> Option<u32> {
         let now = self.now;
         let ad = &mut self.admins[a];
         let mut t = Glue {
@@ -684,13 +771,7 @@ impl World {
             min_interval_floor: 0,
             max_interval_ceiling: max,
             attribute_requests: vec![],
-            event_requests: vec![EventPath {
-                node: None,
-                endpoint: Some(endpoint),
-                cluster: Some(cluster),
-                event: None,
-                is_urgent: None,
-            }],
+            event_requests: paths,
             event_filters: vec![],
             fabric_filtered: true,
             data_version_filters: vec![],

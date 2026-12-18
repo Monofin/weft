@@ -845,7 +845,12 @@ impl Device {
         // (App 1.6.6.1).
         if let (Some(Some(l)), Some(lv)) = (level, &self.level) {
             let to = (l as u8).clamp(lv.min(), lv.max());
-            self.level_move(to, transition_ms, false, now);
+            let ms = if self.level_instant() {
+                0
+            } else {
+                transition_ms
+            };
+            self.level_move(to, ms, false, now);
         }
         if let (Some(set), Some(c)) = (
             sets.iter().find(|s| s.cluster == super::color::ID),
