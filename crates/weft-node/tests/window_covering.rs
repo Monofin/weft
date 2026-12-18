@@ -117,10 +117,14 @@ impl T {
 // req: APP-5.3.1-001, APP-5.3.4-001, APP-5.3.4-002, APP-5.3.4.3-001, APP-5.3.5.1.1-001, APP-5.3.5.1.3-001, APP-5.3.5.1.4-001, APP-5.3.5.1.6-006, APP-5.3.5.1.6-007, APP-5.3.5.1.6-008, APP-5.3.6.2-001, APP-5.3.6.5.4-001, APP-5.3.6.5.4-003, APP-5.3.6.5.4-005, APP-5.3.6.5.4-007, APP-5.3.7.1-001, APP-5.3.7.1-002, APP-5.3.7.1-004, APP-5.3.7.1-005, APP-5.3.7.1-006, APP-5.3.7.2-001, APP-5.3.7.2-002, APP-5.3.7.2-004, APP-5.3.7.2-005, APP-5.3.7.2-006, APP-5.3.7.3-001, APP-5.3.7.4-001
 #[test]
 fn a_position_aware_roller_shade() {
-    let mut t = setup(Config::lift());
+    let mut t = setup(Config::roller_shade());
     assert_eq!(t.rd(CLUSTER_REVISION), u(8));
     assert_eq!(t.rd(FEATURE_MAP), u((feature::LF | feature::PA_LF).into()));
-    assert_eq!(t.rd(wc::attr::TYPE), u(covering_type::UNKNOWN.into()));
+    assert_eq!(t.rd(wc::attr::TYPE), u(covering_type::ROLLER_SHADE.into()));
+    assert_eq!(
+        t.rd(wc::attr::END_PRODUCT_TYPE),
+        u(end_product_type::ROLLER_SHADE.into())
+    );
     assert_eq!(
         t.rd(wc::attr::CONFIG_STATUS),
         u((cs::OPERATIONAL | cs::LIFT_POSITION_AWARE).into())
@@ -382,12 +386,16 @@ fn mode_settings() {
 fn configuration() {
     let w = World::new(CommissioningFlow::Standard);
     for (features, ty, end) in [
-        // A lift-only covering is no tilt blind, nor (as App 5.3.6.2
-        // reads) a roller shade.
+        // A lift-only covering is no tilt blind.
+        (
+            feature::LF,
+            covering_type::TILT_BLIND_LIFT_AND_TILT,
+            end_product_type::UNKNOWN,
+        ),
         (
             feature::LF,
             covering_type::ROLLER_SHADE,
-            end_product_type::UNKNOWN,
+            end_product_type::INTERIOR_BLIND,
         ),
         (
             feature::LF,

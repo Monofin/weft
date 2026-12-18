@@ -432,9 +432,7 @@ pub struct Config {
 
 impl Config {
     /// A position-aware covering that lifts or slides, of Type and
-    /// EndProductType Unknown. A roller shade is one: the types App
-    /// 5.3.6.2 and 5.3.6.13 allow a lift-only covering hold no roller
-    /// shade (see the development notes).
+    /// EndProductType Unknown.
     pub fn lift() -> Self {
         Self {
             features: feature::LF | feature::PA_LF,
@@ -445,6 +443,16 @@ impl Config {
             actuations: false,
             safety_status: false,
             encoder: false,
+        }
+    }
+
+    /// A position-aware roller shade: lift only, Type and EndProductType
+    /// RollerShade.
+    pub fn roller_shade() -> Self {
+        Self {
+            covering_type: covering_type::ROLLER_SHADE,
+            end_product_type: end_product_type::ROLLER_SHADE,
+            ..Self::lift()
         }
     }
 
@@ -464,7 +472,17 @@ impl Config {
 fn types_allowed(lf: bool, tl: bool) -> Option<&'static [u8]> {
     use covering_type::*;
     match (lf, tl) {
-        (true, false) => Some(&[DRAPERY, AWNING, SHUTTER, PROJECTOR_SCREEN, UNKNOWN]),
+        (true, false) => Some(&[
+            ROLLER_SHADE,
+            ROLLER_SHADE_2_MOTOR,
+            ROLLER_SHADE_EXTERIOR,
+            ROLLER_SHADE_EXTERIOR_2_MOTOR,
+            DRAPERY,
+            AWNING,
+            SHUTTER,
+            PROJECTOR_SCREEN,
+            UNKNOWN,
+        ]),
         (false, true) => Some(&[SHUTTER, TILT_BLIND_TILT_ONLY, UNKNOWN]),
         (true, true) => Some(&[TILT_BLIND_LIFT_AND_TILT, UNKNOWN]),
         (false, false) => None,
@@ -476,6 +494,9 @@ fn end_products_allowed(lf: bool, tl: bool) -> Option<&'static [u8]> {
     use end_product_type::*;
     match (lf, tl) {
         (true, false) => Some(&[
+            ROLLER_SHADE,
+            ROMAN_SHADE,
+            BALLOON_SHADE,
             WOVEN_WOOD,
             PLEATED_SHADE,
             CELLULAR_SHADE,
@@ -484,6 +505,7 @@ fn end_products_allowed(lf: bool, tl: bool) -> Option<&'static [u8]> {
             LATERAL_LEFT_CURTAIN,
             LATERAL_RIGHT_CURTAIN,
             CENTRAL_CURTAIN,
+            ROLLER_SHUTTER,
             EXTERIOR_VERTICAL_SCREEN,
             AWNING_TERRACE_PATIO,
             AWNING_VERTICAL_SCREEN,
