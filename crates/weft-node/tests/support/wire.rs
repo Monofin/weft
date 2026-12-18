@@ -189,7 +189,7 @@ impl Admin {
                     self.im
                         .receive(&mut t, r.exchange, &p, r.opcode, &r.payload, now);
                 }
-                SessionEvent::Layer(Event::DeliveryFailed { exchange }) => {
+                SessionEvent::Layer(Event::DeliveryFailed { exchange, .. }) => {
                     let mut t = Glue {
                         sm: &mut self.sm,
                         now,
@@ -445,6 +445,52 @@ impl World {
             !mine
         });
         out
+    }
+
+    /// Sends an Invoke and returns at once: its interaction, for
+    /// [`World::events_of`] later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_invoke_at(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        endpoint: u16,
+        cluster: u32,
+        cmd: u32,
+        fields: Value,
+        response: Option<u32>,
+    ) -> Interaction {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        let i = ad
+            .im
+            .client
+            .invoke(
+                &mut t,
+                s,
+                vec![Command {
+                    data: CommandData {
+                        path: CommandPath::new(endpoint, cluster, cmd),
+                        fields: Some(fields),
+                        command_ref: None,
+                    },
+                    response,
+                }],
+                None,
+                false,
+            )
+            .expect("invoke sent");
+        self.pump();
+        i
+    }
+
+    /// What has happened to an interaction so far.
+    pub fn events_of(&mut self, a: usize, i: Interaction) -> Vec<ClientEvent> {
+        self.finish(a, i)
     }
 
     /// Invokes a command on endpoint 0; the response, or `None` when the

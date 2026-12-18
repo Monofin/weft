@@ -727,3 +727,141 @@ fn unoccupied_to_occupied() {
         Ok(Value::Unsigned(2))
     );
 }
+
+fn gesture(t: &mut T, g: sw::Gesture) -> Result<(), ExposeError> {
+    let now = t.w.now;
+    let r = t.w.node.switch_gesture(b"thing", g, now);
+    t.w.pump();
+    r
+}
+
+// A thing that classifies its presses gives them whole: the events come
+// at once, in the order presses of the same kind give them.
+// req: APP-1.13.6.1.1-006, APP-1.13.6.1.1-014, APP-1.13.7.1-001, APP-1.13.8-001, APP-1.13.8.1-001
+#[test]
+fn classified_presses() {
+    use sw::Gesture as G;
+    let mut c = sw::Config::momentary(sf::MSR | sf::MSL | sf::MSM);
+    c.multi_press_max = 3;
+    let mut t = setup(Device::new().with_switch(c));
+    let (ip, sr, mo, mc) = (
+        se::INITIAL_PRESS,
+        se::SHORT_RELEASE,
+        se::MULTI_PRESS_ONGOING,
+        se::MULTI_PRESS_COMPLETE,
+    );
+    gesture(
+        &mut t,
+        G::Presses {
+            position: 1,
+            count: 1,
+        },
+    )
+    .unwrap();
+    gesture(
+        &mut t,
+        G::Presses {
+            position: 1,
+            count: 2,
+        },
+    )
+    .unwrap();
+    gesture(&mut t, G::LongPress { position: 1 }).unwrap();
+    assert_eq!(t.rd(sw::ID, sw::attr::CURRENT_POSITION), Value::Unsigned(1));
+    gesture(&mut t, G::LongRelease).unwrap();
+    assert_eq!(t.rd(sw::ID, sw::attr::CURRENT_POSITION), Value::Unsigned(0));
+    // More than MultiPressMax: the count is 0.
+    gesture(
+        &mut t,
+        G::Presses {
+            position: 1,
+            count: 4,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        t.events(sw::ID),
+        vec![
+            (ip, vec![1]),
+            (sr, vec![1]),
+            (mc, vec![1, 1]),
+            (ip, vec![1]),
+            (sr, vec![1]),
+            (ip, vec![1]),
+            (mo, vec![1, 2]),
+            (sr, vec![1]),
+            (mc, vec![1, 2]),
+            (ip, vec![1]),
+            (se::LONG_PRESS, vec![1]),
+            (se::LONG_RELEASE, vec![1]),
+            (ip, vec![1]),
+            (sr, vec![1]),
+            (ip, vec![1]),
+            (mo, vec![1, 2]),
+            (sr, vec![1]),
+            (ip, vec![1]),
+            (mo, vec![1, 3]),
+            (sr, vec![1]),
+            (sr, vec![1]),
+            (mc, vec![1, 0]),
+        ]
+    );
+    // A LongRelease with no long press, a position the switch lacks, or
+    // a count of 0 is refused.
+    assert!(gesture(&mut t, G::LongRelease).is_err());
+    assert!(
+        gesture(
+            &mut t,
+            G::Presses {
+                position: 2,
+                count: 1
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        gesture(
+            &mut t,
+            G::Presses {
+                position: 1,
+                count: 0
+            }
+        )
+        .is_err()
+    );
+    // Without MSM a press is a press and a release, and a double is
+    // refused; without MSL a long press is.
+    let mut t = setup(Device::new().with_switch(sw::Config::momentary(sf::MSR)));
+    gesture(
+        &mut t,
+        G::Presses {
+            position: 1,
+            count: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        gesture(
+            &mut t,
+            G::Presses {
+                position: 1,
+                count: 2
+            }
+        )
+        .is_err()
+    );
+    assert!(gesture(&mut t, G::LongPress { position: 1 }).is_err());
+    assert_eq!(t.events(sw::ID), vec![(ip, vec![1]), (sr, vec![1])]);
+    // A latching switch takes no gestures.
+    let mut t = setup(Device::new().with_switch(sw::Config::latching(2)));
+    assert!(
+        gesture(
+            &mut t,
+            G::Presses {
+                position: 1,
+                count: 1
+            }
+        )
+        .is_err()
+    );
+}

@@ -13,7 +13,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use weft_crypto::Drbg;
 use weft_dnssd::matter::{CommissioningMode, CommonTxt, OperationalTxt, VendorProduct};
@@ -441,6 +441,8 @@ struct Glue<'a> {
     /// IM messages sent, for DeviceLoadStatus (11.12.5.7); MRP's
     /// retransmissions do not come through here.
     sent: &'a mut u32,
+    /// Exchanges whose pending reliable message is a Report Data.
+    reports: &'a mut BTreeSet<ExchangeHandle>,
 }
 
 impl Transport<ExchangeHandle, SessionHandle> for Glue<'_> {
@@ -462,7 +464,14 @@ impl Transport<ExchangeHandle, SessionHandle> for Glue<'_> {
                 },
                 self.now,
             )
-            .inspect(|_| *self.sent = self.sent.saturating_add(1))
+            .inspect(|_| {
+                *self.sent = self.sent.saturating_add(1);
+                if opcode == Opcode::ReportData {
+                    self.reports.insert(exchange);
+                } else {
+                    self.reports.remove(&exchange);
+                }
+            })
             .map_err(|_| SendFailed)
     }
 
@@ -625,6 +634,52 @@ fn bridged_of(e: &mut Endpoint) -> Option<&mut BridgedDevice> {
 
 // ----- the node ---------------------------------------------------------------
 
+/// How reliable messages to one operational peer have fared since
+/// start-up (4.12): what the Message Reliability Protocol saw on CASE
+/// sessions with that peer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerDelivery {
+    /// The peer's fabric.
+    pub fabric_index: u8,
+    /// The peer's Node ID on that fabric.
+    pub node_id: u64,
+    /// Reliable messages acknowledged.
+    pub acknowledged: u64,
+    /// Retransmissions: transmissions beyond the first, of messages
+    /// acknowledged and of messages given up on.
+    pub retransmissions: u64,
+    /// Reliable messages given up on after MRP_MAX_TRANSMISSIONS.
+    pub failed: u64,
+    /// Of those, Report Data messages: subscription reports and answers
+    /// to reads.
+    pub reports_failed: u64,
+    /// Subscriptions ended because a report to the peer failed
+    /// (CORE-8.5-015). A report that asks for no answer (an empty one
+    /// at MaxInterval, say) does not end its subscription when it fails.
+    pub subscriptions_ended: u64,
+    /// From the first transmission to the acknowledgement, for the latest
+    /// acknowledged message.
+    pub last_ack: Option<Duration>,
+    /// The longest such time.
+    pub max_ack: Option<Duration>,
+    /// The sum of such times; with `acknowledged`, the mean.
+    pub total_ack: Duration,
+    /// When the latest acknowledgement came.
+    pub last_acknowledged: Option<Instant>,
+    /// When a message was last given up on.
+    pub last_failed: Option<Instant>,
+}
+
+impl PeerDelivery {
+    /// The mean time to an acknowledgement.
+    pub fn mean_ack(&self) -> Option<Duration> {
+        u32::try_from(self.acknowledged)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| self.total_ack / n)
+    }
+}
+
 /// A Matter node over IP.
 pub struct Node<St: Store> {
     core: Shared,
@@ -661,6 +716,10 @@ pub struct Node<St: Store> {
     im_sent: u32,
     im_received: u32,
     subscriptions_established: u32,
+    /// Delivery outcomes by fabric index and peer Node ID.
+    delivery: BTreeMap<(u8, u64), PeerDelivery>,
+    /// Exchanges whose pending reliable message is a Report Data.
+    reports_pending: BTreeSet<ExchangeHandle>,
     /// When a held-back Power Source change is due to be reported.
     power_due: Option<Instant>,
     /// When an application cluster next has something to do.
@@ -671,6 +730,10 @@ pub struct Node<St: Store> {
     primary_device_type: Option<u32>,
     /// Effects for the application, by endpoint.
     effects: Vec<(u16, app::Effect)>,
+    /// Commands handed to the application and not yet taken.
+    commands: Vec<(u16, app::DeviceCommand)>,
+    /// The responses of commands taken and not yet completed, by ticket.
+    awaiting: BTreeMap<u32, weft_im::engine::model::Invoked>,
 }
 
 fn now_event(
@@ -860,11 +923,15 @@ impl<St: Store> Node<St> {
             im_sent: 0,
             im_received: 0,
             subscriptions_established: 0,
+            delivery: BTreeMap::new(),
+            reports_pending: BTreeSet::new(),
             power_due: None,
             app_due: None,
             clock: None,
             primary_device_type: cfg.device_type,
             effects: Vec::new(),
+            commands: Vec::new(),
+            awaiting: BTreeMap::new(),
         };
         // 7.14.1.1: the reservation is stored before any number is used.
         node.save().map_err(StartError::Io)?;
@@ -994,6 +1061,7 @@ impl<St: Store> Node<St> {
             sessions: &mut self.sessions,
             now,
             sent: &mut self.im_sent,
+            reports: &mut self.reports_pending,
         };
         self.engine.handle_timeout(&mut t, now);
         if let Some(m) = &mut self.mdns {
@@ -1052,6 +1120,12 @@ impl<St: Store> Node<St> {
                 self.engine.emit(ev);
             }
             self.effects.extend(out.effects.into_iter().map(|e| (n, e)));
+            for c in out.commands {
+                if c.ticket != 0 {
+                    self.awaiting.insert(c.ticket, c.response.clone());
+                }
+                self.commands.push((n, c));
+            }
             if out.persist {
                 self.dirty = true;
             }
@@ -1175,6 +1249,7 @@ impl<St: Store> Node<St> {
             sessions: &mut self.sessions,
             now,
             sent: &mut self.im_sent,
+            reports: &mut self.reports_pending,
         };
         self.engine.handle_timeout(&mut t, now);
         self.pump(now)
@@ -1908,6 +1983,83 @@ impl<St: Store> Node<St> {
         self.pump(now)
     }
 
+    /// How reliable messages to each operational peer have fared since
+    /// start-up, by fabric index and Node ID. Peers of fabrics since
+    /// removed are left out.
+    pub fn peer_delivery(&self) -> Vec<PeerDelivery> {
+        let c = self.core();
+        self.delivery
+            .values()
+            .filter(|d| c.fabrics.get(d.fabric_index).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// The entry for the operational peer of `session`; none for a PASE
+    /// or unsecured session. Entries of removed fabrics go first.
+    fn delivery_of(&mut self, session: SessionHandle) -> Option<&mut PeerDelivery> {
+        let info = self.sessions.session_info(session)?;
+        if info.establishment != Establishment::Case || info.fabric_index == 0 {
+            return None;
+        }
+        let key = (info.fabric_index, info.peer_node_id);
+        let live: BTreeSet<u8> = {
+            let c = self.core();
+            self.delivery
+                .keys()
+                .map(|(f, _)| *f)
+                .filter(|f| c.fabrics.get(*f).is_some())
+                .collect()
+        };
+        self.delivery.retain(|(f, _), _| live.contains(f));
+        // Exchanges that ended without an outcome, with their session.
+        let layer = self.sessions.layer();
+        self.reports_pending.retain(|x| layer.exchange_exists(*x));
+        Some(self.delivery.entry(key).or_insert_with(|| PeerDelivery {
+            fabric_index: key.0,
+            node_id: key.1,
+            ..Default::default()
+        }))
+    }
+
+    /// Commands for devices that follow their thing's reports
+    /// ([`app::Device::following_reports`]), by endpoint, in order: the
+    /// application carries out each one's effects and then completes it
+    /// with [`Node::complete_command`].
+    pub fn take_commands(&mut self) -> Vec<(u16, app::DeviceCommand)> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// The application finished a command from [`Node::take_commands`]:
+    /// `Ok` once the thing acted (the client gets the command's usual
+    /// response), or the status to answer with when it could not (FAILURE
+    /// or TIMEOUT, say). The attributes change by the thing's reports, not
+    /// by this. Returns false for a ticket no client still awaits: its
+    /// exchange or session ended, or it was completed before.
+    pub fn complete_command(
+        &mut self,
+        ticket: u32,
+        outcome: Result<(), weft_im::Status>,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let Some(response) = self.awaiting.remove(&ticket) else {
+            return Ok(false);
+        };
+        let outcome = match outcome {
+            Ok(()) => response,
+            Err(s) => weft_im::engine::model::Invoked::Status(weft_im::StatusIB::new(s)),
+        };
+        let mut t = Glue {
+            sessions: &mut self.sessions,
+            now,
+            sent: &mut self.im_sent,
+            reports: &mut self.reports_pending,
+        };
+        let done = self.engine.complete_invoke(&mut t, ticket, outcome);
+        self.pump(now)?;
+        Ok(done)
+    }
+
     /// What the application is to do to the things its endpoints stand
     /// for, in order (CORE-9.12.4.1-001).
     pub fn take_effects(&mut self) -> Vec<(u16, app::Effect)> {
@@ -1936,6 +2088,31 @@ impl<St: Store> Node<St> {
         let ms = self.ms(now);
         app::lock(&d)
             .report(cluster, attribute, &value, ms)
+            .map_err(|_| ExposeError::InvalidValue)?;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
+    /// The thing behind an entity's Switch cluster classified a press
+    /// itself (a bridged button that reports single, double or held
+    /// presses): the node moves CurrentPosition and generates the
+    /// cluster's events in order, at once ([`app::switch::Gesture`]).
+    pub fn switch_gesture(
+        &mut self,
+        key: &[u8],
+        gesture: app::switch::Gesture,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        app::lock(&d)
+            .gesture(&gesture, ms)
             .map_err(|_| ExposeError::InvalidValue)?;
         self.pump(now).map_err(ExposeError::Io)
     }
@@ -2203,6 +2380,7 @@ impl<St: Store> Node<St> {
                     sessions: &mut self.sessions,
                     now,
                     sent: &mut self.im_sent,
+                    reports: &mut self.reports_pending,
                 };
                 self.engine
                     .receive(&mut t, r.exchange, &peer, r.opcode, &r.payload, now);
@@ -2229,13 +2407,38 @@ impl<St: Store> Node<St> {
                         .emit(clusters::groupcast::testing_event(fut, &report, result, ts));
                 }
             }
-            SessionEvent::Layer(Event::DeliveryFailed { exchange }) => {
+            SessionEvent::Layer(Event::DeliveryFailed { exchange, session }) => {
+                let report = self.reports_pending.remove(&exchange);
                 let mut t = Glue {
                     sessions: &mut self.sessions,
                     now,
                     sent: &mut self.im_sent,
+                    reports: &mut self.reports_pending,
                 };
-                self.engine.exchange_failed(&mut t, exchange);
+                let ended = self.engine.exchange_failed(&mut t, exchange) as u64;
+                if let Some(d) = self.delivery_of(session) {
+                    d.failed += 1;
+                    d.reports_failed += u64::from(report);
+                    d.subscriptions_ended += ended;
+                    d.retransmissions += u64::from(weft_message::mrp::MRP_MAX_TRANSMISSIONS - 1);
+                    d.last_failed = Some(now);
+                }
+            }
+            SessionEvent::Layer(Event::Acknowledged {
+                exchange,
+                session,
+                transmissions,
+                elapsed,
+            }) => {
+                self.reports_pending.remove(&exchange);
+                if let Some(d) = self.delivery_of(session) {
+                    d.acknowledged += 1;
+                    d.retransmissions += u64::from(transmissions.saturating_sub(1));
+                    d.last_ack = Some(elapsed);
+                    d.max_ack = d.max_ack.max(Some(elapsed));
+                    d.total_ack = d.total_ack.saturating_add(elapsed);
+                    d.last_acknowledged = Some(now);
+                }
             }
             SessionEvent::Layer(Event::SessionKeyExpired { session }) => {
                 self.sessions.close_session(session, now);
@@ -2276,6 +2479,7 @@ impl<St: Store> Node<St> {
             sessions: &mut self.sessions,
             now,
             sent: &mut self.im_sent,
+            reports: &mut self.reports_pending,
         };
         self.engine.receive(
             &mut t,

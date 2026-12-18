@@ -142,7 +142,15 @@ fn request_response_with_piggybacked_ack() {
 
     deliver(&mut a, 2, &back, t0);
     let ev = events(&mut a);
-    assert_eq!(ev[0], Event::Acknowledged { exchange: xa });
+    assert_eq!(
+        ev[0],
+        Event::Acknowledged {
+            exchange: xa,
+            session: sa,
+            transmissions: 1,
+            elapsed: Duration::ZERO,
+        }
+    );
     let Event::Message(r) = &ev[1] else {
         panic!("{ev:?}")
     };
@@ -160,7 +168,15 @@ fn request_response_with_piggybacked_ack() {
         (ProtocolId::SECURE_CHANNEL, opcode::MRP_STANDALONE_ACK)
     );
     deliver(&mut b, 1, &flush, t0);
-    assert_eq!(events(&mut b), vec![Event::Acknowledged { exchange: xb }]);
+    assert_eq!(
+        events(&mut b),
+        vec![Event::Acknowledged {
+            exchange: xb,
+            session: sb,
+            transmissions: 1,
+            elapsed: Duration::ZERO,
+        }]
+    );
     assert_eq!(b.poll_timeout(), None, "nothing pending on either side");
 }
 
@@ -208,7 +224,11 @@ fn standalone_ack_after_timeout() {
     let late = drain(&mut b);
     assert_eq!(payload_header(&late[0]).ack, Some(counter));
     deliver(&mut a, 2, &ack, t0);
-    assert!(events(&mut a).contains(&Event::Acknowledged { exchange: xa }));
+    assert!(
+        events(&mut a)
+            .iter()
+            .any(|e| matches!(e, Event::Acknowledged { exchange, .. } if *exchange == xa))
+    );
 }
 
 // req: CORE-4.12.2.1-001, CORE-4.12.2.1-002, CORE-4.12.2.1-006, CORE-4.12.2.1-007, CORE-4.12.5.1-001, CORE-4.12.5.1-004, CORE-4.12.5.1-005, CORE-4.12.5.1-006, CORE-4.12.4-001
@@ -248,7 +268,47 @@ fn retransmits_then_gives_up() {
     }
     let ev = events(&mut a);
     assert!(ev.contains(&Event::PeerUnresponsive { session: sa }));
-    assert_eq!(ev.last(), Some(&Event::DeliveryFailed { exchange: xa }));
+    assert_eq!(
+        ev.last(),
+        Some(&Event::DeliveryFailed {
+            exchange: xa,
+            session: sa,
+        })
+    );
+}
+
+// An acknowledgement after retransmissions reports how many times the
+// message went out and how long from the first to the acknowledgement.
+// req: CORE-4.12.5.2-001
+#[test]
+fn acknowledged_after_retransmission_reports_the_count() {
+    let t0 = Instant::now();
+    let (mut a, sa, mut b, _) = pair(t0);
+    let xa = a.new_exchange(sa).unwrap();
+    a.send(xa, msg(b"x", true), t0).unwrap();
+    drain(&mut a);
+    let t1 = a.poll_timeout().unwrap();
+    a.handle_timeout(t1);
+    let again = drain(&mut a);
+    assert_eq!(again.len(), 1);
+    deliver(&mut b, 1, &again, t1);
+    let Event::Message(r) = events(&mut b).remove(0) else {
+        panic!()
+    };
+    b.send(r.exchange, msg(b"y", false), t1).unwrap();
+    let back = drain(&mut b);
+    let t2 = t1 + Duration::from_millis(40);
+    deliver(&mut a, 2, &back, t2);
+    let ev = events(&mut a);
+    assert!(
+        ev.contains(&Event::Acknowledged {
+            exchange: xa,
+            session: sa,
+            transmissions: 2,
+            elapsed: t2 - t0,
+        }),
+        "{ev:?}"
+    );
 }
 
 #[test]
@@ -569,7 +629,10 @@ fn unsecured_session_round_trip() {
     assert_eq!((h.source, h.destination), (None, Destination::Node(eph)));
     deliver(&mut a, 2, &back, t0);
     let ev = events(&mut a);
-    assert_eq!(ev[0], Event::Acknowledged { exchange: xa });
+    assert!(matches!(
+        ev[0],
+        Event::Acknowledged { exchange, transmissions: 1, .. } if exchange == xa
+    ));
     assert!(matches!(&ev[1], Event::Message(m) if m.exchange == xa && m.payload == b"rsp"));
     // A duplicate unencrypted message is acked too.
     deliver(&mut b, 1, &out, t0);

@@ -14,7 +14,7 @@
 //! change of its own (see [`Application`]).
 
 use std::collections::BTreeSet;
-use std::io::{self, IoSliceMut, Read};
+use std::io::{self, IoSliceMut, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -40,8 +40,13 @@ pub fn bind_matter(port: u16) -> io::Result<UdpSocket> {
 }
 
 /// Receives one datagram on the Matter socket: its length, source and,
-/// when the socket reports it, destination address.
-fn recv_matter(s: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+/// when the socket reports it, destination address. For a loop of the
+/// application's own: the socket from [`bind_matter`] is non-blocking, so
+/// this gives `WouldBlock` once the socket is empty.
+pub fn recv_matter(
+    s: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
     let mut iov = [IoSliceMut::new(buf)];
     let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo);
     let r = recvmsg::<SockaddrIn6>(s.as_raw_fd(), &mut iov, Some(&mut cmsg), MsgFlags::empty())
@@ -71,7 +76,10 @@ fn recv_matter(s: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, 
 /// Joins and leaves multicast addresses on the Matter socket so that it
 /// listens on exactly `want`, on interface `index` (0: the system's
 /// choice). A join the system refuses is tried again on the next round.
-fn sync_multicast(
+/// For a loop of the application's own: call it after each round with
+/// `want` from [`Node::multicast_addresses`], keeping `joined` between
+/// calls.
+pub fn sync_multicast(
     s: &UdpSocket,
     index: u32,
     joined: &mut BTreeSet<Ipv6Addr>,
@@ -129,7 +137,14 @@ pub enum Exit {
     Shutdown,
 }
 
-fn send_all<St: Store>(node: &mut Node<St>, matter: &UdpSocket, mdns: Option<(&UdpSocket, u32)>) {
+/// Sends everything the node has to send: Matter datagrams on `matter`,
+/// Multicast DNS messages on `mdns` and its interface index. For a loop
+/// of the application's own: call it after anything is given to the node.
+pub fn send_all<St: Store>(
+    node: &mut Node<St>,
+    matter: &UdpSocket,
+    mdns: Option<(&UdpSocket, u32)>,
+) {
     // A datagram the network refuses is lost as it would be on the wire;
     // MRP retransmits what needs it.
     while let Some(t) = node.poll_transmit() {
@@ -166,6 +181,83 @@ pub trait Application<St: Store> {
     fn command(&mut self, _node: &mut Node<St>, _line: &str, _now: Instant) -> io::Result<()> {
         Ok(())
     }
+
+    /// A [`Waker`] was woken since the last round: another thread or task
+    /// has something for the node, such as a device's answer to a
+    /// deferred command.
+    fn woken(&mut self, _node: &mut Node<St>, _now: Instant) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Wakes a running [`run_with`] loop from another thread or task, which
+/// then calls [`Application::woken`]. Wakes that come before the loop
+/// looks are one wake.
+#[derive(Clone)]
+pub struct Waker {
+    write: std::sync::Arc<UnixStream>,
+}
+
+impl Waker {
+    /// Wakes the loop. Never blocks: when a wake is already waiting, this
+    /// one joins it.
+    pub fn wake(&self) {
+        // WouldBlock: the socket is full of wakes not yet taken, and one
+        // is enough.
+        let _ = (&*self.write).write(&[1]);
+    }
+}
+
+/// The loop's end of a [`Waker`]: give it to [`run_with`] in [`Inputs`].
+/// It is a file descriptor, so a loop of the application's own can poll
+/// it too, through [`AsFd`](std::os::fd::AsFd), and empty it with
+/// [`WakeReceiver::take`].
+pub struct WakeReceiver {
+    read: UnixStream,
+}
+
+impl WakeReceiver {
+    /// Whether a wake came since the last look; empties the receiver.
+    pub fn take(&mut self) -> bool {
+        let mut buf = [0u8; 64];
+        let mut got = false;
+        loop {
+            match self.read.read(&mut buf) {
+                Ok(0) => return got,
+                Ok(_) => got = true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return got,
+            }
+        }
+    }
+}
+
+impl std::os::fd::AsFd for WakeReceiver {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.read.as_fd()
+    }
+}
+
+/// A [`Waker`] and the receiver it wakes.
+pub fn wake_pair() -> io::Result<(Waker, WakeReceiver)> {
+    let (read, write) = UnixStream::pair()?;
+    read.set_nonblocking(true)?;
+    write.set_nonblocking(true)?;
+    Ok((
+        Waker {
+            write: std::sync::Arc::new(write),
+        },
+        WakeReceiver { read },
+    ))
+}
+
+/// What [`run_with`] reads besides the node's sockets and signals.
+#[derive(Default)]
+pub struct Inputs {
+    /// Lines on this pipe go to [`Application::command`].
+    pub control: Option<ControlPipe>,
+    /// Wakes on this go to [`Application::woken`].
+    pub wake: Option<WakeReceiver>,
 }
 
 /// A named pipe an application reads commands from, a line each: made if
@@ -237,18 +329,28 @@ pub fn run<St: Store>(
     matter: &UdpSocket,
     mdns: Option<(&UdpSocket, u32)>,
 ) -> io::Result<Exit> {
-    run_with(node, matter, mdns, &mut NoApplication, None)
+    run_with(node, matter, mdns, &mut NoApplication, Inputs::default())
 }
 
-/// Runs `node` and `app` until a signal stops them. Lines on `control`
-/// go to the application as commands.
+/// Runs `node` and `app` until a signal stops them, with what arrives on
+/// `inputs` going to the application.
+///
+/// An application with a loop of its own (an async runtime, say) can
+/// instead drive the node itself with [`bind_matter`], [`bind_mdns`],
+/// [`recv_matter`], [`send_all`], [`sync_multicast`],
+/// [`watch_interfaces`] and [`interfaces_changed`], as this function
+/// does.
 pub fn run_with<St: Store>(
     node: &mut Node<St>,
     matter: &UdpSocket,
     mdns: Option<(&UdpSocket, u32)>,
     app: &mut dyn Application<St>,
-    mut control: Option<ControlPipe>,
+    inputs: Inputs,
 ) -> io::Result<Exit> {
+    let Inputs {
+        mut control,
+        mut wake,
+    } = inputs;
     let mut term = SignalPipe::new(SIGTERM)?;
     let mut int = SignalPipe::new(SIGINT)?;
     let mut usr1 = SignalPipe::new(SIGUSR1)?;
@@ -293,6 +395,9 @@ pub fn run_with<St: Store>(
             if let Some(c) = &control {
                 fds.push(PollFd::new(&c.file, PollFlags::IN));
             }
+            if let Some(w) = &wake {
+                fds.push(PollFd::new(&w.read, PollFlags::IN));
+            }
             match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => {}
@@ -316,6 +421,9 @@ pub fn run_with<St: Store>(
                 app.command(node, &line, now)?;
             }
         }
+        if wake.as_mut().is_some_and(WakeReceiver::take) {
+            app.woken(node, now)?;
+        }
         loop {
             match recv_matter(matter, &mut buf) {
                 Ok((n, from, to)) => node.receive_at(&buf[..n], from, to, Instant::now())?,
@@ -336,7 +444,7 @@ pub fn run_with<St: Store>(
                 }
             }
         }
-        if links.as_ref().is_some_and(drain) {
+        if links.as_ref().is_some_and(interfaces_changed) {
             node.network_interfaces_changed(Instant::now())?;
         }
         node.handle_timeout(Instant::now())?;
@@ -496,8 +604,10 @@ pub fn watch_interfaces() -> io::Result<std::os::fd::OwnedFd> {
     Ok(fd)
 }
 
-/// Empties the netlink socket; whether anything was there.
-fn drain(fd: &std::os::fd::OwnedFd) -> bool {
+/// Empties the socket from [`watch_interfaces`]; whether anything was
+/// there, in which case the application calls
+/// [`Node::network_interfaces_changed`].
+pub fn interfaces_changed(fd: &std::os::fd::OwnedFd) -> bool {
     let mut buf = [0u8; 8192];
     let mut any = false;
     loop {
@@ -515,7 +625,6 @@ fn drain(fd: &std::os::fd::OwnedFd) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     // The pipe is made, lines come whole, and a writer closing it does
     // not end it.
@@ -544,5 +653,33 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         assert!(ControlPipe::open(&f).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Wakes from other threads reach the receiver, many before a look are
+    // one, and the receiver is empty after a look; the receiver can be
+    // polled as a file descriptor.
+    #[test]
+    fn waker_wakes_and_coalesces() {
+        let (w, mut r) = wake_pair().unwrap();
+        assert!(!r.take());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        w.wake();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut fds = [PollFd::new(&r, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, None).unwrap(), 1);
+        assert!(r.take());
+        assert!(!r.take());
+        w.wake();
+        assert!(r.take());
     }
 }

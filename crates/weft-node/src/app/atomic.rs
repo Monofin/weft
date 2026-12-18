@@ -118,6 +118,7 @@ impl Writer {
 pub(crate) type Pending = BTreeMap<u32, Value>;
 
 /// An Atomic Write State (Core 7.15.3); the endpoint is the device's.
+#[derive(Clone)]
 pub(crate) struct State {
     cluster: u32,
     writer: Writer,
@@ -149,7 +150,7 @@ pub(crate) struct Committed {
 }
 
 /// The Atomic Write States of a device's clusters.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct States {
     states: Vec<State>,
 }

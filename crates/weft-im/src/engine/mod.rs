@@ -195,6 +195,25 @@ enum Pending<S> {
         session: S,
         chunks: VecDeque<InvokeResponseMessage>,
     },
+    /// An Invoke whose commands are not all done: some were deferred.
+    Invoke {
+        session: S,
+        slots: Vec<Slot>,
+        n: usize,
+        suppress: bool,
+    },
+}
+
+/// A command's place in an InvokeResponse.
+enum Slot {
+    Done(InvokeResponse),
+    Waiting {
+        ticket: u32,
+        endpoint: u16,
+        cluster: u32,
+        def: &'static CommandDef,
+        cref: Option<u16>,
+    },
 }
 
 impl<S: Copy> Pending<S> {
@@ -203,7 +222,8 @@ impl<S: Copy> Pending<S> {
             Self::Timed { session, .. }
             | Self::WriteChunks { session, .. }
             | Self::Report { session, .. }
-            | Self::InvokeChunks { session, .. } => *session,
+            | Self::InvokeChunks { session, .. }
+            | Self::Invoke { session, .. } => *session,
         }
     }
 }
@@ -266,6 +286,8 @@ pub struct Engine<X: Handle, S: Handle> {
     next_subscription: u32,
     notices: Vec<Notice>,
     group_invokes: Vec<GroupInvoke>,
+    next_ticket: u32,
+    deferred: BTreeMap<u32, X>,
 }
 
 fn missing_status(m: Missing, element: Status) -> Status {
@@ -318,6 +340,8 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             next_subscription: 1,
             notices: Vec::new(),
             group_invokes: Vec::new(),
+            next_ticket: 1,
+            deferred: BTreeMap::new(),
         }
     }
 
@@ -490,12 +514,14 @@ impl<X: Handle, S: Handle> Engine<X, S> {
 
     /// The message layer could not deliver on an exchange, or the exchange
     /// closed under the engine: the action and its interaction end
-    /// (CORE-8.2.5.2-008, CORE-8.2.5.3-004).
-    pub fn exchange_failed(&mut self, t: &mut dyn Transport<X, S>, exchange: X) {
+    /// (CORE-8.2.5.2-008, CORE-8.2.5.3-004). Returns how many
+    /// subscriptions ended because a report on the exchange failed.
+    pub fn exchange_failed(&mut self, t: &mut dyn Transport<X, S>, exchange: X) -> usize {
         if self.client.owns(exchange) {
             self.client.exchange_failed(exchange);
-            return;
+            return 0;
         }
+        let before = self.subscriptions.len();
         if let Some(p) = self.exchanges.remove(&exchange) {
             self.abandon(p);
         }
@@ -512,6 +538,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             self.end_subscription(id);
         }
         t.close(exchange);
+        before - self.subscriptions.len()
     }
 
     /// A session ended: its exchanges and subscriptions end with it
@@ -806,6 +833,13 @@ impl<X: Handle, S: Handle> Engine<X, S> {
     }
 
     fn abandon(&mut self, p: Pending<S>) {
+        if let Pending::Invoke { slots, .. } = &p {
+            for s in slots {
+                if let Slot::Waiting { ticket, .. } = s {
+                    self.deferred.remove(ticket);
+                }
+            }
+        }
         if let Pending::Report {
             kind: ReportKind::Priming(id) | ReportKind::Subscription(id),
             ..
@@ -1782,27 +1816,144 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         if group {
             return;
         }
-        let has_data = responses
+        let waiting: Vec<u32> = responses
             .iter()
-            .any(|r| matches!(r, InvokeResponse::Command(_)));
-        if r.suppress_response && !has_data {
-            t.close(x);
-            return;
-        }
-        let mut chunks =
-            report::pack_invoke(responses, t.max_payload(x), n == 1, r.suppress_response);
-        let first = chunks.pop_front().expect("one message");
-        if self.send(t, x, &first).is_ok() && !chunks.is_empty() {
+            .filter_map(|s| match s {
+                Slot::Waiting { ticket, .. } => Some(*ticket),
+                Slot::Done(_) => None,
+            })
+            .collect();
+        if !waiting.is_empty() {
+            // The exchange stays open until the last deferred command is
+            // completed; the message layer acknowledges the request.
+            for k in waiting {
+                self.deferred.insert(k, x);
+            }
             self.exchanges.insert(
                 x,
-                Pending::InvokeChunks {
+                Pending::Invoke {
                     session: peer.session,
-                    chunks,
+                    slots: responses,
+                    n,
+                    suppress: r.suppress_response,
                 },
             );
             return;
         }
+        let responses = responses
+            .into_iter()
+            .filter_map(|s| match s {
+                Slot::Done(r) => Some(r),
+                Slot::Waiting { .. } => None,
+            })
+            .collect();
+        self.respond_invoke(t, x, peer.session, responses, n, r.suppress_response);
+    }
+
+    /// Sends the InvokeResponse of a request whose commands are done.
+    fn respond_invoke(
+        &mut self,
+        t: &mut dyn Transport<X, S>,
+        x: X,
+        session: S,
+        responses: Vec<InvokeResponse>,
+        n: usize,
+        suppress: bool,
+    ) {
+        let has_data = responses
+            .iter()
+            .any(|r| matches!(r, InvokeResponse::Command(_)));
+        if suppress && !has_data {
+            t.close(x);
+            return;
+        }
+        let mut chunks = report::pack_invoke(responses, t.max_payload(x), n == 1, suppress);
+        let first = chunks.pop_front().expect("one message");
+        if self.send(t, x, &first).is_ok() && !chunks.is_empty() {
+            self.exchanges
+                .insert(x, Pending::InvokeChunks { session, chunks });
+            return;
+        }
         t.close(x);
+    }
+
+    /// Completes a command its server deferred ([`Invoked::Deferred`])
+    /// with its outcome; the InvokeResponse goes when every command of the
+    /// request is done. Returns false when the ticket names nothing
+    /// waiting: a group command, or one whose exchange or session ended.
+    pub fn complete_invoke(
+        &mut self,
+        t: &mut dyn Transport<X, S>,
+        ticket: u32,
+        outcome: Invoked,
+    ) -> bool {
+        let Some(x) = self.deferred.remove(&ticket) else {
+            return false;
+        };
+        let Some(Pending::Invoke {
+            session,
+            mut slots,
+            n,
+            suppress,
+        }) = self.exchanges.remove(&x)
+        else {
+            return false;
+        };
+        let Some(i) = slots
+            .iter()
+            .position(|s| matches!(s, Slot::Waiting { ticket: k, .. } if *k == ticket))
+        else {
+            self.exchanges.insert(
+                x,
+                Pending::Invoke {
+                    session,
+                    slots,
+                    n,
+                    suppress,
+                },
+            );
+            return false;
+        };
+        if let Slot::Waiting {
+            endpoint,
+            cluster,
+            def,
+            cref,
+            ..
+        } = slots[i]
+        {
+            let outcome = match outcome {
+                Invoked::Deferred => Invoked::Status(StatusIB::new(Status::FAILURE)),
+                o => o,
+            };
+            slots[i] = Slot::Done(self.respond(endpoint, cluster, def, cref, outcome));
+        }
+        if slots.iter().any(|s| matches!(s, Slot::Waiting { .. })) {
+            self.exchanges.insert(
+                x,
+                Pending::Invoke {
+                    session,
+                    slots,
+                    n,
+                    suppress,
+                },
+            );
+            return true;
+        }
+        let responses = slots
+            .into_iter()
+            .filter_map(|s| match s {
+                Slot::Done(r) => Some(r),
+                Slot::Waiting { .. } => None,
+            })
+            .collect();
+        self.respond_invoke(t, x, session, responses, n, suppress);
+        true
+    }
+
+    /// The commands deferred and not yet completed.
+    pub fn deferred_invokes(&self) -> usize {
+        self.deferred.len()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1814,7 +1965,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         cref: Option<u16>,
         timed: bool,
         now: Instant,
-        out: &mut Vec<InvokeResponse>,
+        out: &mut Vec<Slot>,
     ) {
         let (c, id) = (p.cluster.expect("valid"), p.command.expect("valid"));
         if let (Some(e), None) = (p.endpoint, peer.group) {
@@ -1822,11 +1973,11 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             // (CORE-8.8.2.3-008).
             match self.concrete_invoke(peer, e, c, id, timed) {
                 Ok(def) => out.push(self.execute(peer, e, c, def, fields, cref, timed, now)),
-                Err(s) => out.push(InvokeResponse::Status(CommandStatus {
+                Err(s) => out.push(Slot::Done(InvokeResponse::Status(CommandStatus {
                     path: CommandPath::new(e, c, id),
                     status: StatusIB::new(s),
                     command_ref: cref,
-                })),
+                }))),
             }
             return;
         }
@@ -1918,6 +2069,61 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         cref: Option<u16>,
         timed: bool,
         now: Instant,
+    ) -> Slot {
+        let path = CommandPath::new(e, c, def.id);
+        let status = |s: Status| {
+            Slot::Done(InvokeResponse::Status(CommandStatus {
+                path,
+                status: StatusIB::new(s),
+                command_ref: cref,
+            }))
+        };
+        let Some(cl) = self.model.cluster(e, c) else {
+            return status(Status::UNSUPPORTED_CLUSTER);
+        };
+        // CORE-8.8.2.3-026, -027.
+        if let Err(i) = validate_fields(def.fields, fields, &Check { ctx: &cl.instance }) {
+            return status(match i {
+                Invalid::Constraint(_) => Status::CONSTRAINT_ERROR,
+                _ => Status::INVALID_COMMAND,
+            });
+        }
+        let ts = self.timestamp(now);
+        let isd = peer.isd.clone();
+        let group = peer.group.is_some();
+        let granted = self.access_control.state.granted(&self.model, &isd, e, c);
+        let ticket = self.next_ticket;
+        let Some(server) = self.server(e, c) else {
+            return status(Status::UNSUPPORTED_COMMAND);
+        };
+        let mut req = Request::new(e, &isd, true, timed, group, ts);
+        req.session = peer.context.clone();
+        req.granted = granted;
+        req.ticket = ticket;
+        let r = server.invoke(&mut req, def.id, fields);
+        let (events, changed) = req.take();
+        self.effects(events, changed);
+        if r == Invoked::Deferred {
+            self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+            return Slot::Waiting {
+                ticket,
+                endpoint: e,
+                cluster: c,
+                def,
+                cref,
+            };
+        }
+        Slot::Done(self.respond(e, c, def, cref, r))
+    }
+
+    /// The InvokeResponseIB of a command's outcome.
+    fn respond(
+        &self,
+        e: u16,
+        c: u32,
+        def: &'static CommandDef,
+        cref: Option<u16>,
+        r: Invoked,
     ) -> InvokeResponse {
         let path = CommandPath::new(e, c, def.id);
         let status = |s: Status| {
@@ -1931,26 +2137,6 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             return status(Status::UNSUPPORTED_CLUSTER);
         };
         let cluster_def = cl.instance.def;
-        // CORE-8.8.2.3-026, -027.
-        if let Err(i) = validate_fields(def.fields, fields, &Check { ctx: &cl.instance }) {
-            return status(match i {
-                Invalid::Constraint(_) => Status::CONSTRAINT_ERROR,
-                _ => Status::INVALID_COMMAND,
-            });
-        }
-        let ts = self.timestamp(now);
-        let isd = peer.isd.clone();
-        let group = peer.group.is_some();
-        let granted = self.access_control.state.granted(&self.model, &isd, e, c);
-        let Some(server) = self.server(e, c) else {
-            return status(Status::UNSUPPORTED_COMMAND);
-        };
-        let mut req = Request::new(e, &isd, true, timed, group, ts);
-        req.session = peer.context.clone();
-        req.granted = granted;
-        let r = server.invoke(&mut req, def.id, fields);
-        let (events, changed) = req.take();
-        self.effects(events, changed);
         match r {
             // CORE-8.8.2.3-028: the path up to the cluster, with the
             // response's command ID.
@@ -1960,9 +2146,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 // well-defined status: FAILURE (CORE-8.3.1.2-008).
                 let fits = def.response == Response::Command(id)
                     && cluster_def.response(id).is_some_and(|r| {
-                        self.model.cluster(e, c).is_some_and(|cl| {
-                            validate_fields(r.fields, &v, &Check { ctx: &cl.instance }).is_ok()
-                        })
+                        validate_fields(r.fields, &v, &Check { ctx: &cl.instance }).is_ok()
                     });
                 if !fits {
                     return status(Status::FAILURE);
@@ -1979,6 +2163,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 status: s,
                 command_ref: cref,
             }),
+            Invoked::Deferred => status(Status::FAILURE),
         }
     }
 }

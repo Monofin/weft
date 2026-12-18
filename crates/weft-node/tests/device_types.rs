@@ -694,3 +694,44 @@ fn power_source_tags_need_their_feature() {
     let e = tagged(&[(0x0011, 1)], ps(1), &[(0x0F, 0, None)]);
     assert_eq!(check(&e, &[]), vec![]);
 }
+
+// The Generic Switch, Dimmable Plug-In Unit, Water Leak Detector, Soil
+// Sensor and Window Covering tables are held and enforced.
+// req: DEV-5.2.5-001, DEV-5.2.5-T001, DEV-5.2.5-T002, DEV-5.2.5-T003, DEV-5.2.5-T004, DEV-5.2.5-T005, DEV-5.2.5-T006, DEV-5.2.6-T001, DEV-5.2.6-T002, DEV-5.2.6-T003, DEV-5.2.6-T004, DEV-5.2.6-T005, DEV-5.2.6-T006, DEV-5.2.6-T007, DEV-5.2.6-T008, DEV-6.6.4-001, DEV-6.6.4-T001, DEV-6.6.4-T002, DEV-7.12.4-001, DEV-7.12.4-T001, DEV-7.12.4-T002, DEV-7.12.4-T003, DEV-7.12.5-T001, DEV-7.12.5-T002, DEV-7.14.4-001, DEV-7.14.4-T001, DEV-7.14.4-T002, DEV-7.14.4-T003, DEV-8.3.5-001, DEV-8.3.5-T001, DEV-8.3.5-T002, DEV-8.3.5-T003
+#[test]
+fn bridged_device_type_tables_are_enforced() {
+    for (dt, rev, clusters) in [
+        (0x000F, 3, &[0x0003, 0x003B][..]),
+        (0x0045, 1, &[0x0003, 0x0430][..]),
+        (0x0202, 7, &[0x0003, 0x0102][..]),
+        (0x0043, 1, &[0x0003, 0x0045][..]),
+        (0x010B, 6, &[0x0003, 0x0004, 0x0006, 0x0008, 0x0062][..]),
+    ] {
+        let got = check(&endpoint(&[(dt, rev)], &[]), &[]);
+        for c in clusters {
+            assert!(got.contains(&missing(dt, *c)), "{dt:#x} {c:#x}: {got:?}");
+        }
+        let full = check(&endpoint(&[(dt, rev)], clusters), &[]);
+        let element = |cluster, name| Violation::Element {
+            device_type: dt,
+            cluster,
+            name,
+        };
+        let want = match dt {
+            // Groups, as the node is an active one here.
+            0x0202 => vec![missing(dt, 0x0004)],
+            // The StateChange event, which the plain cluster lacks.
+            0x0043 => vec![element(0x0045, "StateChange")],
+            // The lighting elements, which the plain clusters lack.
+            0x010B => vec![
+                element(0x0003, "TriggerEffect"),
+                element(0x0006, "Lighting"),
+                element(0x0008, "OnOff"),
+                element(0x0008, "Lighting"),
+                element(0x0062, "CopyScene"),
+            ],
+            _ => vec![],
+        };
+        assert_eq!(full, want, "{dt:#x}");
+    }
+}

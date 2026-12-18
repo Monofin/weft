@@ -1261,6 +1261,7 @@ impl Setpoints {
 }
 
 /// The cluster's state apart from its Atomic Write States.
+#[derive(Clone)]
 pub(crate) struct State {
     config: Config,
     measured: Option<i16>,
@@ -1305,6 +1306,7 @@ pub(crate) struct State {
 }
 
 /// The Thermostat cluster of an endpoint.
+#[derive(Clone)]
 pub(crate) struct Thermostat {
     states: atomic::States,
     s: State,

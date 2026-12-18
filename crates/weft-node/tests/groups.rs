@@ -1583,3 +1583,69 @@ fn the_group_key_map_is_bounded() {
     assert_eq!(st, vec![Status::RESOURCE_EXHAUSTED]);
     assert_eq!(key_map(&mut w, a, c).len(), usize::from(per));
 }
+
+// A group command to a device that follows its thing's reports comes to
+// the application as a command with its group and fields, ticket 0, and
+// no one waits for it.
+// req: CORE-8.3.1.2-002
+#[test]
+fn a_group_command_to_a_following_device_names_its_group() {
+    use weft_node::app::Device;
+    use weft_node::app::identify::{self as idf, IdentifyType};
+    use weft_node::app::on_off::{self as oo, feature as oof};
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (fi, c) = w.commission(a, NODE);
+    let d = Device::new()
+        .with_identify(idf::Config {
+            identify_type: IdentifyType::LightOutput,
+            trigger_effect: false,
+        })
+        .with_on_off(oo::Config {
+            features: oof::LT,
+            on: false,
+        })
+        .with_groups(true)
+        .following_reports();
+    let (_, clusters) = w.node.device(d).unwrap();
+    let mut e = Endpoint {
+        device_types: vec![device()],
+        ..Default::default()
+    };
+    e.clusters.extend(clusters);
+    let now = w.now;
+    let ep = w.node.expose(b"lamp", e, now).unwrap();
+    assert_eq!(
+        join(&mut w, a, c, GROUP, &[ep], SET, Some(KEY), Some(true), None),
+        Status::SUCCESS
+    );
+    let gk = GroupKey::derive(fi, SET, &KEY, &cfid(&w, fi), vec![GROUP]);
+    let back = groupcast(
+        &mut w,
+        a,
+        &gk,
+        GROUP,
+        1,
+        oo::ID,
+        oo::cmd::ON,
+        fields(&[]),
+        iana(),
+    );
+    assert!(back.is_empty(), "{back:?}");
+    let cmds = w.node.take_commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    let (n, cmd) = &cmds[0];
+    assert_eq!(*n, ep);
+    assert_eq!((cmd.ticket, cmd.group), (0, Some(GROUP)));
+    assert_eq!((cmd.cluster, cmd.command), (oo::ID, oo::cmd::ON));
+    assert_eq!(cmd.fields, fields(&[]));
+    // Completing it does nothing: no one waits.
+    let now = w.now;
+    assert!(!w.node.complete_command(0, Ok(()), now).unwrap());
+    assert!(
+        w.node
+            .take_effects()
+            .iter()
+            .all(|(_, e)| !matches!(e, weft_node::app::Effect::OnOff { .. }))
+    );
+}

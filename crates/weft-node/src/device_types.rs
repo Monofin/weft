@@ -151,6 +151,16 @@ const fn command(cluster: u32, name: &'static str, conformance: &'static str) ->
     }
 }
 
+const fn event(cluster: u32, name: &'static str, conformance: &'static str) -> ElementReq {
+    ElementReq {
+        cluster,
+        element: Element::Event,
+        name,
+        conformance,
+        constraint: None,
+    }
+}
+
 /// An attribute the device type limits to `lo..=hi`.
 const fn limited(cluster: u32, name: &'static str, lo: i128, hi: i128) -> ElementReq {
     ElementReq {
@@ -533,6 +543,26 @@ pub static ON_OFF_PLUG_IN_UNIT: DeviceTypeDef = simple(
     &LIGHTING_ELEMENTS,
 );
 
+/// Dimmable Plug-In Unit (DEV 5.2).
+pub static DIMMABLE_PLUG_IN_UNIT: DeviceTypeDef = simple(
+    0x010B,
+    "Dimmable Plug-In Unit",
+    6,
+    None,
+    &DIMMABLE_CLUSTERS,
+    &LIGHTING_ELEMENTS,
+);
+
+/// Generic Switch (DEV 6.6).
+pub static GENERIC_SWITCH: DeviceTypeDef = simple(
+    0x000F,
+    "Generic Switch",
+    3,
+    None,
+    &[s(0x0003, "M"), s(0x003B, "M")],
+    &[],
+);
+
 /// Contact Sensor (DEV 7.1).
 pub static CONTACT_SENSOR: DeviceTypeDef = simple(
     0x0015,
@@ -621,6 +651,46 @@ pub static ON_OFF_SENSOR: DeviceTypeDef = simple(
     &[],
 );
 
+/// Water Leak Detector (DEV 7.12).
+pub static WATER_LEAK_DETECTOR: DeviceTypeDef = simple(
+    0x0043,
+    "Water Leak Detector",
+    2,
+    None,
+    &[s(0x0003, "M"), s(0x0045, "M"), s(0x0080, "O")],
+    &[
+        event(0x0045, "StateChange", "M"),
+        feature(0x0045, "ChangeEvent", "Rev >= v2"),
+    ],
+);
+
+/// Soil Sensor (DEV 7.14).
+pub static SOIL_SENSOR: DeviceTypeDef = simple(
+    0x0045,
+    "Soil Sensor",
+    1,
+    None,
+    &[s(0x0003, "M"), s(0x0402, "O"), s(0x0430, "M")],
+    &[],
+);
+
+/// Window Covering (DEV 8.3). Closure Control and Closure Dimension are
+/// disallowed beside it (X), which the tables leave to those clusters.
+pub static WINDOW_COVERING: DeviceTypeDef = simple(
+    0x0202,
+    "Window Covering",
+    7,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x0004, "Active, O"),
+        s(0x0102, "M"),
+        s(0x0104, "X"),
+        s(0x0105, "X"),
+    ],
+    &[],
+);
+
 /// Thermostat (DEV 9.1).
 pub static THERMOSTAT: DeviceTypeDef = simple(
     0x0301,
@@ -643,7 +713,7 @@ pub static THERMOSTAT: DeviceTypeDef = simple(
 );
 
 /// Every device type the tables hold.
-pub static ALL: [&DeviceTypeDef; 25] = [
+pub static ALL: [&DeviceTypeDef; 30] = [
     &ROOT_NODE,
     &POWER_SOURCE,
     &OTA_REQUESTOR,
@@ -660,6 +730,8 @@ pub static ALL: [&DeviceTypeDef; 25] = [
     &COLOR_TEMPERATURE_LIGHT,
     &EXTENDED_COLOR_LIGHT,
     &ON_OFF_PLUG_IN_UNIT,
+    &DIMMABLE_PLUG_IN_UNIT,
+    &GENERIC_SWITCH,
     &CONTACT_SENSOR,
     &LIGHT_SENSOR,
     &OCCUPANCY_SENSOR,
@@ -668,6 +740,9 @@ pub static ALL: [&DeviceTypeDef; 25] = [
     &FLOW_SENSOR,
     &HUMIDITY_SENSOR,
     &ON_OFF_SENSOR,
+    &WATER_LEAK_DETECTOR,
+    &SOIL_SENSOR,
+    &WINDOW_COVERING,
     &THERMOSTAT,
 ];
 

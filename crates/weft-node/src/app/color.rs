@@ -1057,6 +1057,7 @@ impl Axis {
 }
 
 /// A Color Control cluster's state.
+#[derive(Clone)]
 pub struct Color {
     config: Config,
     hue: Axis,

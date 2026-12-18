@@ -352,7 +352,16 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 .map(|p| io::ControlPipe::open(Path::new(p)))
                 .transpose()
                 .map_err(|e| format!("--app-pipe: {e}"))?;
-            io::run_with(&mut node, &matter, mdns, &mut app, control)
+            io::run_with(
+                &mut node,
+                &matter,
+                mdns,
+                &mut app,
+                io::Inputs {
+                    control,
+                    wake: None,
+                },
+            )
         }
         Some(o) => return Err(format!("--demo {o}: only bridge")),
     }

@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use weft_crypto::{Drbg, SymmetricKey};
 
@@ -186,6 +186,7 @@ struct Retransmission {
     to: SocketAddr,
     send_count: u32,
     deadline: Instant,
+    first_sent: Instant,
 }
 
 struct Exchange {
@@ -341,12 +342,20 @@ pub enum Event {
     Acknowledged {
         /// The exchange.
         exchange: ExchangeHandle,
+        /// The exchange's session.
+        session: SessionHandle,
+        /// How many times the message went out, the first included.
+        transmissions: u32,
+        /// From the first transmission to the acknowledgement.
+        elapsed: Duration,
     },
     /// MRP gave up on the reliable message pending on the exchange after
     /// MRP_MAX_TRANSMISSIONS (CORE-4.12.2.1-002).
     DeliveryFailed {
         /// The exchange.
         exchange: ExchangeHandle,
+        /// The exchange's session.
+        session: SessionHandle,
     },
     /// The first retransmission to the peer went out: a cue to re-resolve
     /// its address and MRP parameters by operational discovery (4.12.2.1).
@@ -845,6 +854,7 @@ impl MessageLayer {
                 to,
                 send_count: 1,
                 deadline,
+                first_sent: now,
             });
         }
         // A message that is not a standalone acknowledgement removes the
@@ -860,7 +870,7 @@ impl MessageLayer {
     /// The base interval of the retransmission timer: the peer's active
     /// or idle interval as PeerActiveMode says (CORE-4.12.2.1-006,
     /// CORE-4.12.2.1-007).
-    fn interval(&self, session: SessionHandle, now: Instant) -> std::time::Duration {
+    fn interval(&self, session: SessionHandle, now: Instant) -> Duration {
         let s = &self.sessions[&session];
         if s.peer_active(now) {
             s.peer_mrp.active_interval
@@ -976,7 +986,10 @@ impl MessageLayer {
                 let e = self.exchanges.get_mut(&h).expect("present");
                 e.retransmission = None;
                 let closing = e.closing;
-                self.events.push_back(Event::DeliveryFailed { exchange: h });
+                self.events.push_back(Event::DeliveryFailed {
+                    exchange: h,
+                    session,
+                });
                 if closing {
                     self.drop_exchange(h);
                 }
@@ -1056,7 +1069,7 @@ impl MessageLayer {
             .copied();
         // Received acknowledgement processing (4.12.5.2.1).
         if let Some(acked) = ph.ack {
-            self.process_ack(session, matched, acked);
+            self.process_ack(session, matched, acked, now);
         }
         let standalone_ack =
             ph.protocol == ProtocolId::SECURE_CHANNEL && ph.opcode == opcode::MRP_STANDALONE_ACK;
@@ -1145,7 +1158,13 @@ impl MessageLayer {
 
     /// 4.12.5.2.1: a matching entry in the retransmission table is removed
     /// and its timer stopped.
-    fn process_ack(&mut self, session: SessionHandle, matched: Option<ExchangeHandle>, acked: u32) {
+    fn process_ack(
+        &mut self,
+        session: SessionHandle,
+        matched: Option<ExchangeHandle>,
+        acked: u32,
+        now: Instant,
+    ) {
         let hit = |e: &Exchange| {
             e.retransmission
                 .as_ref()
@@ -1161,9 +1180,14 @@ impl MessageLayer {
             });
         let Some(h) = target else { return };
         let e = self.exchanges.get_mut(&h).expect("found");
-        e.retransmission = None;
+        let r = e.retransmission.take().expect("matched");
         let closing = e.closing;
-        self.events.push_back(Event::Acknowledged { exchange: h });
+        self.events.push_back(Event::Acknowledged {
+            exchange: h,
+            session: e.session,
+            transmissions: r.send_count,
+            elapsed: now.saturating_duration_since(r.first_sent),
+        });
         if closing {
             self.drop_exchange(h);
         }

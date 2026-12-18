@@ -6,6 +6,12 @@
 //! presses and multi-press sequences (App 1.13.7, 1.13.8). How long a
 //! press is "long" and how long the switch waits for another press are
 //! the switch's own (manufacturer-determined), so they are configured.
+//!
+//! A thing that classifies its presses itself (a bridged button that
+//! reports a single, double or held press) gives the node the
+//! [`Gesture`] instead, with [`crate::runtime::Node::switch_gesture`]:
+//! the node moves CurrentPosition and generates the events in the order
+//! the cluster has them, without waiting on its own timers.
 
 use weft_im::Status;
 use weft_im::ib::Priority;
@@ -233,6 +239,30 @@ impl Config {
     }
 }
 
+/// A press already classified by the thing, for a momentary switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    /// `count` short presses of `position` in a row, complete: one is a
+    /// single press. Each is a press and a release; with
+    /// MomentarySwitchMultiPress the sequence then completes at once.
+    /// More than one needs MomentarySwitchMultiPress.
+    Presses {
+        /// The pressed position, from 1.
+        position: u8,
+        /// How many presses, from 1.
+        count: u8,
+    },
+    /// `position` was pressed and held: InitialPress, then LongPress.
+    /// Needs MomentarySwitchLongPress.
+    LongPress {
+        /// The pressed position, from 1.
+        position: u8,
+    },
+    /// The held press ended: LongRelease. A thing that reports no
+    /// release gives this right after [`Gesture::LongPress`].
+    LongRelease,
+}
+
 /// Where a momentary switch is in its cycle.
 #[derive(Default)]
 struct Cycle {
@@ -278,6 +308,24 @@ impl Switch {
             .collect();
         out.events
             .push((ID, id, Priority::Info, Value::Structure(v)));
+    }
+
+    /// The switch moves to position `to`.
+    fn move_to(&mut self, to: u8, now: u64, out: &mut Out) {
+        let from = self.position;
+        if to == from {
+            return;
+        }
+        self.position = to;
+        out.changed.push((ID, attr::CURRENT_POSITION));
+        out.persist = true;
+        if self.has(feature::LS) {
+            Self::event(out, event::SWITCH_LATCHED, &[to]);
+        } else if to == 0 {
+            self.released(from, now, out);
+        } else {
+            self.pressed(from, to, now, out);
+        }
     }
 
     /// The end of a cycle.
@@ -377,6 +425,58 @@ impl Part for Switch {
         }
     }
 
+    fn gesture(&mut self, g: &Gesture, now: u64, out: &mut Out) -> Result<(), Status> {
+        if !self.has(feature::MS) {
+            return Err(Status::INVALID_IN_STATE);
+        }
+        let valid = |p: u8| (p != 0 && p < self.config.positions).then_some(p);
+        match *g {
+            Gesture::Presses { position, count } => {
+                let p = valid(position).ok_or(Status::CONSTRAINT_ERROR)?;
+                if count == 0 || count > 1 && !self.has(feature::MSM) {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.tick(now, out);
+                // A press still held ends first.
+                self.move_to(0, now, out);
+                for _ in 0..count {
+                    self.move_to(p, now, out);
+                    self.move_to(0, now, out);
+                }
+                if self.cycle.idle_at.is_some() {
+                    self.cycle.idle_at = Some(now);
+                    self.tick(now, out);
+                }
+            }
+            Gesture::LongPress { position } => {
+                let p = valid(position).ok_or(Status::CONSTRAINT_ERROR)?;
+                if !self.has(feature::MSL) {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.tick(now, out);
+                // A press still held, or a sequence still open, ends
+                // first: only the first press of a cycle is long.
+                self.move_to(0, now, out);
+                if self.cycle.idle_at.is_some() {
+                    self.cycle.idle_at = Some(now);
+                    self.tick(now, out);
+                }
+                self.move_to(p, now, out);
+                if self.cycle.long_at.is_some() {
+                    self.cycle.long_at = Some(now);
+                    self.tick(now, out);
+                }
+            }
+            Gesture::LongRelease => {
+                if self.position == 0 || !self.cycle.long {
+                    return Err(Status::INVALID_IN_STATE);
+                }
+                self.move_to(0, now, out);
+            }
+        }
+        Ok(())
+    }
+
     /// The switch's position as the thing reports it.
     fn report(
         &mut self,
@@ -394,20 +494,7 @@ impl Part for Switch {
             .ok_or(Status::CONSTRAINT_ERROR)?;
         // Times out that fall due before this move come first.
         self.tick(now, out);
-        let from = self.position;
-        if to == from {
-            return Ok(());
-        }
-        self.position = to;
-        out.changed.push((ID, attr::CURRENT_POSITION));
-        out.persist = true;
-        if self.has(feature::LS) {
-            Self::event(out, event::SWITCH_LATCHED, &[to]);
-        } else if to == 0 {
-            self.released(from, now, out);
-        } else {
-            self.pressed(from, to, now, out);
-        }
+        self.move_to(to, now, out);
         Ok(())
     }
 

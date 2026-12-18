@@ -196,9 +196,43 @@ pub(crate) struct Call {
 #[derive(Default)]
 pub(crate) struct Out {
     pub effects: Vec<Effect>,
+    /// Commands the application is to carry out and complete, on a
+    /// device that follows its thing's reports.
+    pub commands: Vec<DeviceCommand>,
     pub changed: Vec<(u32, u32)>,
     pub events: Vec<(u32, u32, Priority, Value)>,
     pub persist: bool,
+}
+
+/// A command a device that follows its thing's reports hands to the
+/// application ([`Device::following_reports`]): the command as received,
+/// after the node's checks, the effects it would have had on the node's
+/// own state, and the ticket to complete it with
+/// ([`crate::runtime::Node::complete_command`]) once the thing has acted.
+/// The InvokeResponse waits for it. An application can forward the
+/// command itself from `cluster`, `command` and `fields` (a Move, Step
+/// or Stop of Level Control, say, whose effect depends on the thing's
+/// own ramp), or carry out `effects` (the targets of a scene recalled).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceCommand {
+    /// The ticket; 0 for a group command, which no one awaits and which
+    /// is not completed.
+    pub ticket: u32,
+    /// The cluster.
+    pub cluster: u32,
+    /// The command ID.
+    pub command: u32,
+    /// The command's fields as received: its CommandFields, checked
+    /// against the command's constraints.
+    pub fields: Value,
+    /// The group the command came to, for a group command.
+    pub group: Option<u16>,
+    /// What the thing is to do, as the node would have done it: empty
+    /// when the command changes nothing the node can know (a Stop with
+    /// no transition of the node's own, say).
+    pub effects: Vec<Effect>,
+    /// The response the node sends on success.
+    pub(crate) response: Invoked,
 }
 
 /// A cluster that keeps to itself on its endpoint: its state, its
@@ -232,6 +266,10 @@ pub(crate) trait Part: Send {
         now: u64,
         out: &mut Out,
     ) -> Result<(), Status>;
+    /// A press the thing classified itself (Switch only).
+    fn gesture(&mut self, _g: &switch::Gesture, _now: u64, _out: &mut Out) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_CLUSTER)
+    }
     fn next_due(&self) -> Option<u64> {
         None
     }
@@ -278,6 +316,9 @@ pub struct Device {
     pub(crate) recalling: Option<u8>,
     /// When the StartUp attributes apply.
     pub(crate) power_up: PowerUp,
+    /// Whether On/Off, Level Control and Color Control follow the
+    /// thing's reports only.
+    pub(crate) follows_reports: bool,
     pub(crate) out: Out,
 }
 
@@ -328,6 +369,25 @@ impl Device {
     /// With an Occupancy Sensing cluster (App 2.7).
     pub fn with_occupancy(self, config: occupancy::Config) -> Self {
         self.with_part(occupancy::Occupancy::new(config))
+    }
+
+    /// The thing's state is what it reports: the On/Off, Level Control
+    /// and Color Control attributes change only by
+    /// [`crate::runtime::Node::report_attribute`], never by a command
+    /// itself. A command, or a scene recalled, that would change them is
+    /// checked as usual and handed to the application as a
+    /// [`DeviceCommand`]; its response waits until the application
+    /// completes it, after the thing acted (or failed to). Every command
+    /// of those clusters that passes the checks comes so, with its fields,
+    /// even one with no effect on the node's state (a Stop, say). For a
+    /// bridged device whose commands go over another network. Group
+    /// commands come the same way, with ticket 0 and their group, and are
+    /// answered by no one. Attribute writes and other clusters are
+    /// unchanged; a command of another cluster with such effects (a scene
+    /// recalled) comes as a [`DeviceCommand`] too.
+    pub fn following_reports(mut self) -> Self {
+        self.follows_reports = true;
+        self
     }
 
     /// Powered by itself, not with the node (see [`PowerUp`]).
@@ -453,6 +513,35 @@ impl Device {
     }
 
     /// What changed since the last call.
+    /// Runs a command on a device that follows its thing's reports: the
+    /// state clusters are put back as they were, and what the command
+    /// would have done is returned as effects instead.
+    pub(crate) fn as_request(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Invoked,
+    ) -> (Invoked, Vec<Effect>) {
+        if !self.follows_reports {
+            return (run(self), Vec::new());
+        }
+        let state = (self.on_off.clone(), self.level.clone(), self.color.clone());
+        let marks = (
+            self.out.effects.len(),
+            self.out.changed.len(),
+            self.out.events.len(),
+        );
+        let r = run(self);
+        (self.on_off, self.level, self.color) = state;
+        let followed = |c: u32| matches!(c, on_off::ID | level::ID | color::ID);
+        let mut kept = self.out.changed.split_off(marks.1);
+        kept.retain(|(c, _)| !followed(*c));
+        self.out.changed.extend(kept);
+        let mut kept = self.out.events.split_off(marks.2);
+        kept.retain(|(c, ..)| !followed(*c));
+        self.out.events.extend(kept);
+        let effects = self.out.effects.split_off(marks.0);
+        (r, effects)
+    }
+
     pub(crate) fn take_out(&mut self) -> Out {
         std::mem::take(&mut self.out)
     }
@@ -643,6 +732,15 @@ impl Device {
         }
     }
 
+    /// A press the thing classified itself, on the Switch cluster.
+    pub(crate) fn gesture(&mut self, g: &switch::Gesture, now: u64) -> Result<(), Status> {
+        let p = self
+            .parts
+            .get_mut(&switch::ID)
+            .ok_or(Status::UNSUPPORTED_CLUSTER)?;
+        p.gesture(g, now, &mut self.out)
+    }
+
     /// The application reports a value it learnt from the thing (CORE
     /// 9.12.4.2): a manual change of a controlled state, or a reading.
     pub(crate) fn report(
@@ -765,17 +863,56 @@ impl ClusterServer for Server {
             writer: peer_node(req),
             granted: req.granted,
         };
-        let r = if self.cluster == scenes::ID {
-            let (fabric, ep) = (call.fabric.unwrap_or(0), req.endpoint);
-            let groups = crate::clusters::lock(&self.core)
+        let cluster = self.cluster;
+        let groups = (cluster == scenes::ID).then(|| {
+            crate::clusters::lock(&self.core)
                 .groups
-                .groups_of(fabric, ep);
-            let mut d = lock(&self.dev);
-            d.scenes_invoke(command, fields, &call, &|g| groups.contains(&g))
-        } else {
-            lock(&self.dev).invoke(self.cluster, command, fields, &call)
+                .groups_of(call.fabric.unwrap_or(0), req.endpoint)
+        });
+        let mut d = lock(&self.dev);
+        let follows = d.follows_reports;
+        let (r, effects) = d.as_request(|d| match &groups {
+            Some(groups) => d.scenes_invoke(command, fields, &call, &|g| groups.contains(&g)),
+            None => d.invoke(cluster, command, fields, &call),
+        });
+        let ok = match &r {
+            Invoked::Status(s) => s.status == Status::SUCCESS,
+            Invoked::Response(..) => true,
+            Invoked::Deferred => false,
         };
-        flush(&mut lock(&self.dev).out, req);
+        let followed = matches!(cluster, on_off::ID | level::ID | color::ID);
+        let r = if !ok || !(follows && followed) && effects.is_empty() {
+            // A failed command did nothing.
+            r
+        } else if req.group {
+            // No one awaits a group command's response.
+            let isd = req.isd;
+            let group = (isd.auth_mode == Some(weft_im::acl::AuthMode::Group))
+                .then(|| isd.subjects.first().map(|g| *g as u16))
+                .flatten();
+            d.out.commands.push(DeviceCommand {
+                ticket: 0,
+                cluster,
+                command,
+                fields: fields.clone(),
+                group,
+                effects,
+                response: r.clone(),
+            });
+            r
+        } else {
+            d.out.commands.push(DeviceCommand {
+                ticket: req.ticket,
+                cluster,
+                command,
+                fields: fields.clone(),
+                group: None,
+                effects,
+                response: r,
+            });
+            Invoked::Deferred
+        };
+        flush(&mut d.out, req);
         r
     }
 

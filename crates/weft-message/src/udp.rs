@@ -156,7 +156,7 @@ mod tests {
             ta.poll(&mut a, Some(limit)).unwrap();
             got.extend(std::iter::from_fn(|| a.poll_event()));
         }
-        assert_eq!(got[0], Event::Acknowledged { exchange: x });
+        assert!(matches!(got[0], Event::Acknowledged { exchange, .. } if exchange == x));
         assert!(matches!(&got[1], Event::Message(m) if m.payload == b"pong"));
     }
 }

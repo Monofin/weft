@@ -908,3 +908,40 @@ fn a_subscription_may_name_many_clusters() {
         .collect();
     assert!(w.subscribe_attributes(0, c, paths, 60).is_some());
 }
+
+// Delivery to each operational peer is counted: acknowledged messages,
+// and, once the peer stops answering, retransmissions and a report MRP
+// gave up on, which ends its subscription.
+// req: CORE-4.12.2.1-002, CORE-8.5-015
+#[test]
+fn delivery_outcomes_are_counted_per_peer() {
+    let (mut w, c) = commissioned();
+    let path = AttributePath::new(0, bi::ID, bi::attr::CONFIGURATION_VERSION);
+    assert!(w.subscribe_attributes(0, c, vec![path], 60).is_some());
+    let before = w.node.peer_delivery();
+    assert_eq!(before.len(), 1, "{before:?}");
+    let d = &before[0];
+    assert_eq!(d.fabric_index, 1);
+    assert!(d.acknowledged > 0);
+    assert_eq!(
+        (d.failed, d.reports_failed, d.subscriptions_ended),
+        (0, 0, 0)
+    );
+    assert!(d.mean_ack().is_some());
+    w.cut_to_node = true;
+    w.advance(Duration::from_secs(3600));
+    let after = w.node.peer_delivery();
+    let d = &after[0];
+    // An empty report goes at each MaxInterval and asks for no answer, so
+    // its failure leaves the subscription in place.
+    assert!(d.failed > 1, "{d:?}");
+    assert_eq!(d.reports_failed, d.failed);
+    assert_eq!(d.subscriptions_ended, 0);
+    let per = u64::from(weft_message::mrp::MRP_MAX_TRANSMISSIONS - 1);
+    assert_eq!(
+        d.retransmissions,
+        before[0].retransmissions + per * d.failed
+    );
+    assert!(d.last_failed.is_some());
+    assert_eq!(d.acknowledged, before[0].acknowledged);
+}

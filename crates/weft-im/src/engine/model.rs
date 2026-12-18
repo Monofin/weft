@@ -53,6 +53,9 @@ pub struct Request<'a> {
     /// commands whose effect depends on more than the invoke privilege
     /// (such as JoinGroup, CORE-11.27.7.1 step 4). Empty for reads.
     pub granted: crate::acl::Granted,
+    /// The command's ticket, for an invoke whose server answers
+    /// [`Invoked::Deferred`]; 0 for other actions.
+    pub ticket: u32,
     effects: Effects,
 }
 
@@ -81,6 +84,7 @@ impl<'a> Request<'a> {
             now,
             session: None,
             granted: crate::acl::Granted::default(),
+            ticket: 0,
             effects: Effects::default(),
         }
     }
@@ -133,6 +137,11 @@ pub enum Invoked {
     Status(StatusIB),
     /// A response command and its fields.
     Response(u32, Value),
+    /// The outcome comes later: the server keeps the request's
+    /// [`Request::ticket`] and the node completes the command with it
+    /// (`Engine::complete_invoke`), as when a bridged device must act
+    /// first. The InvokeResponse waits for every command of the request.
+    Deferred,
 }
 
 /// The server side of one cluster instance. Values are whole attributes;

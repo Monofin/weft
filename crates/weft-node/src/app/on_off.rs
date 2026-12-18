@@ -208,6 +208,7 @@ pub struct Config {
 }
 
 /// An On/Off cluster's state.
+#[derive(Clone)]
 pub struct OnOff {
     pub(crate) features: u32,
     /// OnOff.

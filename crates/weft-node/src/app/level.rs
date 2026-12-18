@@ -297,6 +297,7 @@ impl Ramp {
 }
 
 /// A Level Control cluster's state.
+#[derive(Clone)]
 pub struct Level {
     config: Config,
     /// CurrentLevel when no transition runs, else its value at the end.

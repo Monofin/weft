@@ -410,7 +410,7 @@ fn a_report_that_is_not_delivered_ends_the_subscription() {
     tick(&mut fx, Duration::from_secs(1));
     let _: ReportData = fx.net.only();
     let ex = fx.net.opened.last().unwrap().1;
-    fx.n.exchange_failed(&mut fx.net, ex);
+    assert_eq!(fx.n.exchange_failed(&mut fx.net, ex), 1);
     assert!(fx.n.subscriptions().is_empty());
     // A closed session takes its subscriptions with it.
     let _ = establish(

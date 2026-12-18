@@ -930,18 +930,18 @@ impl SessionManager {
         while let Some(ev) = self.layer.poll_event() {
             match ev {
                 Event::Message(m) => self.on_message(m, now),
-                Event::DeliveryFailed { exchange }
+                Event::DeliveryFailed { exchange, .. }
                     if self.pase.as_ref().is_some_and(|p| p.exchange == exchange) =>
                 {
                     self.fail_pase(None, EstablishFailure::Unreachable, now);
                 }
-                Event::DeliveryFailed { exchange } if self.cases.contains_key(&exchange) => {
+                Event::DeliveryFailed { exchange, .. } if self.cases.contains_key(&exchange) => {
                     self.fail_case(exchange, None, EstablishFailure::Unreachable, now);
                 }
-                Event::DeliveryFailed { exchange } if self.displaced.remove(&exchange) => {
+                Event::DeliveryFailed { exchange, .. } if self.displaced.remove(&exchange) => {
                     self.layer.close_exchange(exchange, now);
                 }
-                Event::Acknowledged { exchange } if self.displaced.contains(&exchange) => {
+                Event::Acknowledged { exchange, .. } if self.displaced.contains(&exchange) => {
                     self.tell_displaced(exchange, now);
                 }
                 Event::SessionKeyExpired { session } if self.secure.contains_key(&session) => {
