@@ -334,6 +334,7 @@ impl Default for Legacy {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Occupancy {
     config: Config,
     occupied: bool,

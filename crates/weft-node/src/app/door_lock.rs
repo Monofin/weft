@@ -1267,6 +1267,11 @@ pub struct Config {
     pub users: Option<Users>,
     /// The ProgrammingPIN credential type, its one slot set locally.
     pub programming_pin: Option<Vec<u8>>,
+    /// The fabric index of the administrator the ProgrammingPIN was set
+    /// up for (by the maker's own setup on that fabric, say), which may
+    /// then modify it with SetCredential; `None` when it was set at the
+    /// lock, which leaves it to the lock alone.
+    pub programming_pin_creator: Option<u8>,
     /// WeekDayAccessSchedules: schedules per user (needs User).
     pub week_day_schedules: Option<u8>,
     /// YearDayAccessSchedules: schedules per user (needs User).
@@ -1325,6 +1330,7 @@ impl Config {
             pin: None,
             users: None,
             programming_pin: None,
+            programming_pin_creator: None,
             week_day_schedules: None,
             year_day_schedules: None,
             holiday_schedules: None,
@@ -1604,6 +1610,24 @@ pub enum Activity {
         /// The credential data.
         data: Vec<u8>,
     },
+    /// An Aliro step-up transaction ([Aliro]) the lock's Aliro stack ran
+    /// with the AliroCredentialIssuerKey at `issuer`, which validated the
+    /// Access Credential. `key` is the endpoint public key of the
+    /// "matter1" data element, when the device returned it: the node adds
+    /// it as an AliroEvictableEndpointKey of the issuer key's user,
+    /// evicting one of that user's evictable keys when no slot is free,
+    /// and tells the application where it went
+    /// ([`DoorLockEffect::CredentialSet`]). `operation`, when the
+    /// transaction also operated the lock, is told as a LockOperation
+    /// naming the new key, or the issuer key when no key was added.
+    AliroStepUp {
+        /// The AliroCredentialIssuerKey credential's index.
+        issuer: u16,
+        /// The new endpoint key (65 bytes), if the device gave one.
+        key: Option<Vec<u8>>,
+        /// LockOperationTypeEnum of what the lock did, if anything.
+        operation: Option<u8>,
+    },
     /// A credential cleared at the lock (an evicted Aliro endpoint key,
     /// say); index 0xFFFE for every one of the type. Users left without
     /// a credential are cleared as by ClearCredential.
@@ -1730,6 +1754,7 @@ enum Verdict {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct DoorLock {
     config: Config,
     features: u32,
@@ -1773,31 +1798,6 @@ pub(crate) struct DoorLock {
     pending: Option<Pending>,
     clock: Option<WallClock>,
     now: u64,
-}
-
-/// Puts back in `cur` each entry that differs between `pre` and `post`
-/// as it was in `pre`; the entries so put back, with their `post` and
-/// `pre` values.
-#[allow(clippy::type_complexity)]
-fn revert<K: Ord + Clone, V: Clone + PartialEq>(
-    cur: &mut BTreeMap<K, V>,
-    pre: &BTreeMap<K, V>,
-    post: &BTreeMap<K, V>,
-) -> Vec<(K, Option<V>, Option<V>)> {
-    let keys: BTreeSet<K> = pre.keys().chain(post.keys()).cloned().collect();
-    let mut out = Vec::new();
-    for k in keys {
-        let (a, b) = (pre.get(&k), post.get(&k));
-        if a == b {
-            continue;
-        }
-        match a {
-            Some(v) => cur.insert(k.clone(), v.clone()),
-            None => cur.remove(&k),
-        };
-        out.push((k, b.cloned(), a.cloned()));
-    }
-    out
 }
 
 fn credential_list(creds: &[(u8, u16)]) -> Value {
@@ -1872,8 +1872,8 @@ impl DoorLock {
                 Cred {
                     data: p.clone(),
                     user: None,
-                    creator: None,
-                    modifier: None,
+                    creator: config.programming_pin_creator,
+                    modifier: config.programming_pin_creator,
                 },
             );
         }
@@ -2330,7 +2330,9 @@ impl DoorLock {
             credentials: creds.clone(),
             pin,
         }));
-        if forced {
+        // A following lock tells of the forced user once the thing has
+        // acted, with the operation.
+        if forced && !self.follows {
             self.alarm(alarm::FORCED_USER, out);
         }
         if op == Operation::Lock {
@@ -2379,6 +2381,9 @@ impl DoorLock {
                     self.op_event(operation::UNLATCH, p.source, p.user, p.who, &p.creds, out);
                     self.pending = Some(p);
                     return;
+                }
+                if p.forced && self.follows {
+                    self.alarm(alarm::FORCED_USER, out);
                 }
                 let op = match (p.forced, p.op) {
                     (true, _) => operation::FORCED_USER_EVENT,
@@ -2671,6 +2676,30 @@ impl DoorLock {
                 user,
                 data,
             } => self.credential_programmed(*src, *kind, *index, *user, data, out),
+            Activity::AliroStepUp {
+                issuer,
+                key,
+                operation: op,
+            } => {
+                if op.is_some_and(|o| !op_ok(o)) {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                let used = self.step_up(*issuer, key.as_deref(), out)?;
+                if let Some(op) = op {
+                    let user = self.creds.get(&used).and_then(|c| c.user);
+                    self.activity(
+                        &Activity::Operated {
+                            operation: *op,
+                            source: source::ALIRO,
+                            user,
+                            credentials: vec![used],
+                        },
+                        now,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
             Activity::CredentialCleared {
                 source: src,
                 kind,
@@ -2904,6 +2933,113 @@ impl DoorLock {
             out,
         );
         Ok(())
+    }
+
+    /// An Aliro step-up (App 5.2.6.9.1): the endpoint key, if any, joins
+    /// the issuer key's user as an evictable key, one of the user's
+    /// evictable keys making room when the user's or the lock's limit is
+    /// reached; with no such key to evict, or no key given, none is
+    /// added. Returns the credential the step-up stands for: the new key,
+    /// or the issuer key.
+    fn step_up(
+        &mut self,
+        issuer: u16,
+        key: Option<&[u8]>,
+        out: &mut Out,
+    ) -> Result<(u8, u16), Status> {
+        let issuer = (credential::ALIRO_CREDENTIAL_ISSUER_KEY, issuer);
+        let Some(user) = self.creds.get(&issuer).and_then(|c| c.user) else {
+            return Err(Status::CONSTRAINT_ERROR);
+        };
+        let kind = credential::ALIRO_EVICTABLE_ENDPOINT_KEY;
+        let Some(key) = key else {
+            return Ok(issuer);
+        };
+        if !self.data_ok(kind, key) {
+            return Err(Status::CONSTRAINT_ERROR);
+        }
+        // The key is already there: nothing to add.
+        if let Some((k, c)) = self
+            .creds
+            .iter()
+            .find(|((k, _), c)| is_endpoint_key(*k) && c.data == key)
+        {
+            return if c.user == Some(user) {
+                Ok(*k)
+            } else {
+                Err(Status::CONSTRAINT_ERROR)
+            };
+        }
+        let per_user = self
+            .config
+            .users
+            .as_ref()
+            .map_or(0, |u| usize::from(u.credentials_per_user));
+        let keys = self
+            .creds
+            .keys()
+            .filter(|(k, _)| is_endpoint_key(*k))
+            .count();
+        let full =
+            self.user_creds(user).len() >= per_user || keys >= usize::from(self.kind_max(kind));
+        if full {
+            let Some(evict) = self
+                .creds
+                .iter()
+                .find(|((k, _), c)| *k == kind && c.user == Some(user))
+                .map(|(k, _)| k.1)
+            else {
+                return Ok(issuer);
+            };
+            // As ClearCredential would, but at the lock: no fabric, source
+            // Aliro; the user keeps the new key, so is not cleared.
+            self.creds.remove(&(kind, evict));
+            out.effects
+                .push(Effect::DoorLock(DoorLockEffect::CredentialCleared {
+                    kind,
+                    index: evict,
+                }));
+            self.user_change(
+                data_type_of(kind),
+                data_operation::CLEAR,
+                source::ALIRO,
+                Some(user),
+                Who::default(),
+                Some(evict),
+                out,
+            );
+        }
+        let max = self.kind_max(kind);
+        let Some(index) = (1..=max).find(|i| !self.creds.contains_key(&(kind, *i))) else {
+            return Ok(issuer);
+        };
+        self.creds.insert(
+            (kind, index),
+            Cred {
+                data: key.to_vec(),
+                user: Some(user),
+                creator: None,
+                modifier: None,
+            },
+        );
+        out.persist = true;
+        out.effects
+            .push(Effect::DoorLock(DoorLockEffect::CredentialSet {
+                kind,
+                index,
+                user: Some(user),
+                data: key.to_vec(),
+            }));
+        self.user_change(
+            data_type_of(kind),
+            data_operation::ADD,
+            source::ALIRO,
+            Some(user),
+            Who::default(),
+            Some(index),
+            out,
+        );
+        Ok((kind, index))
     }
 
     /// Credentials presented at the lock (App 5.2.6.15 for the modes).
@@ -4241,6 +4377,8 @@ impl Part for DoorLock {
             && c.programming_pin
                 .as_ref()
                 .is_none_or(|p| self.data_ok(0, p))
+            && c.programming_pin_creator
+                .is_none_or(|f| c.programming_pin.is_some() && (1..=254).contains(&f))
             && c.users.as_ref().is_none_or(|u| {
                 u.expiring_user_timeout
                     .is_none_or(|t| (1..=2880).contains(&t))
@@ -4571,21 +4709,29 @@ impl Part for DoorLock {
         self.apply_holidays(now, out);
     }
 
-    fn undo_point(&self, now: u64) -> Option<Value> {
-        Some(self.snapshot(now))
+    /// The users, credentials, schedules and Aliro reader settings are
+    /// the node's to keep: a command changes them once the thing has
+    /// taken it. A lock operation is the thing's, shown by its reports.
+    fn keeps(&self, command: u32) -> bool {
+        !matches!(
+            command,
+            cmd::LOCK_DOOR | cmd::UNLOCK_DOOR | cmd::UNLOCK_WITH_TIMEOUT | cmd::UNBOLT_DOOR
+        )
     }
 
-    /// A following lock's thing failed a command: a lock operation is a
-    /// LockOperationError, and what the command changed in the database
-    /// goes back, told by LockUserChange events.
-    fn command_failed(
-        &mut self,
-        command: u32,
-        before: &Value,
-        after: &Value,
-        now: u64,
-        out: &mut Out,
-    ) {
+    /// The operation handed to the thing waits for LockState; a valid
+    /// credential presented ends the count of wrong codes.
+    fn keep_pending(&mut self, ran: &dyn Part) {
+        if let Some(r) = ran.as_any().downcast_ref::<Self>() {
+            self.pending = r.pending.clone();
+            self.wrong = r.wrong;
+            self.lockout_until = r.lockout_until;
+        }
+    }
+
+    /// A following lock's thing failed a lock operation: a
+    /// LockOperationError tells of it.
+    fn command_failed(&mut self, command: u32, now: u64, out: &mut Out) {
         self.now = now;
         if matches!(
             command,
@@ -4607,94 +4753,6 @@ impl Part for DoorLock {
                 out,
             );
         }
-        let parse = |v: &Value| {
-            let mut d = DoorLock::new(self.config.clone());
-            d.now = now;
-            let _ = d.restore_from(v);
-            d
-        };
-        let (pre, post) = (parse(before), parse(after));
-        let users = revert(&mut self.users, &pre.users, &post.users);
-        let creds = revert(&mut self.creds, &pre.creds, &post.creds);
-        let week = revert(&mut self.week, &pre.week, &post.week);
-        let year = revert(&mut self.year, &pre.year, &post.year);
-        let holidays = revert(&mut self.holidays, &pre.holidays, &post.holidays);
-        let undone = |was: bool, now: bool| match (was, now) {
-            (true, false) => data_operation::CLEAR,
-            (false, true) => data_operation::ADD,
-            _ => data_operation::MODIFY,
-        };
-        let who = Who::default();
-        for (k, was, back) in &creds {
-            let user = back.as_ref().or(was.as_ref()).and_then(|c| c.user);
-            let index = (k.0 != credential::PROGRAMMING_PIN).then_some(k.1);
-            let op = undone(was.is_some(), back.is_some());
-            self.user_change(
-                data_type_of(k.0),
-                op,
-                source::UNSPECIFIED,
-                user,
-                who,
-                index,
-                out,
-            );
-        }
-        for (u, was, back) in &users {
-            let op = undone(was.is_some(), back.is_some());
-            let data = data_type::USER_INDEX;
-            self.user_change(data, op, source::UNSPECIFIED, Some(*u), who, Some(*u), out);
-        }
-        for ((u, i), was, back) in &week {
-            let op = undone(was.is_some(), back.is_some());
-            let data = data_type::WEEK_DAY_SCHEDULE;
-            self.user_change(
-                data,
-                op,
-                source::UNSPECIFIED,
-                Some(*u),
-                who,
-                Some((*i).into()),
-                out,
-            );
-        }
-        for ((u, i), was, back) in &year {
-            let op = undone(was.is_some(), back.is_some());
-            let data = data_type::YEAR_DAY_SCHEDULE;
-            self.user_change(
-                data,
-                op,
-                source::UNSPECIFIED,
-                Some(*u),
-                who,
-                Some((*i).into()),
-                out,
-            );
-        }
-        for (i, was, back) in &holidays {
-            let op = undone(was.is_some(), back.is_some());
-            let data = data_type::HOLIDAY_SCHEDULE;
-            self.user_change(
-                data,
-                op,
-                source::UNSPECIFIED,
-                None,
-                who,
-                Some((*i).into()),
-                out,
-            );
-        }
-        if !holidays.is_empty() {
-            self.holiday_changed(now, out);
-        }
-        if pre.aliro != post.aliro {
-            self.aliro = pre.aliro;
-            out.changed.push((ID, attr::ALIRO_READER_VERIFICATION_KEY));
-            out.changed.push((ID, attr::ALIRO_READER_GROUP_IDENTIFIER));
-            if self.has(feature::ALBU) {
-                out.changed.push((ID, attr::ALIRO_GROUP_RESOLVING_KEY));
-            }
-        }
-        out.persist = true;
     }
 
     fn follow_reports(&mut self) {

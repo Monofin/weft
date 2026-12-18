@@ -784,6 +784,7 @@ struct Plan {
     soc: Option<u8>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Evse {
     config: Config,
     state: Option<u8>,
@@ -1530,6 +1531,15 @@ impl Evse {
 }
 
 impl Part for Evse {
+    /// The node works out the charging and discharging it allows (the
+    /// enable times, the currents within the circuit, cable and user
+    /// limits, the targets, SupplyState): its own policy, which the
+    /// thing is told of through effects. A command changes it once the
+    /// thing has taken it.
+    fn keeps(&self, _command: u32) -> bool {
+        true
+    }
+
     fn def(&self) -> &'static ClusterDef {
         &DEF
     }

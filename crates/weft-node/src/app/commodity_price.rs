@@ -455,6 +455,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CommodityPriceCluster {
     config: Config,
     tariff_unit: u8,
@@ -692,6 +693,8 @@ mod tests {
             group: false,
             writer: None,
             granted: Default::default(),
+            fail_safe: None,
+            completing: false,
         }
     }
 

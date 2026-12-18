@@ -365,6 +365,7 @@ pub struct Alarms {
     pub suppressed: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct BooleanStateConfiguration {
     config: Config,
     alarms: Alarms,

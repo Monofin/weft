@@ -474,7 +474,8 @@ fn configuration() {
 }
 
 // A bridged covering that follows its thing's reports: the command waits
-// for the thing, with its fields and its motion.
+// for the thing, with its fields and its motion, and the target is the
+// one the thing reports it took.
 // req: APP-5.3.4.3-001
 #[test]
 fn a_bridged_covering_waits_for_its_thing() {
@@ -510,9 +511,28 @@ fn a_bridged_covering_waits_for_its_thing() {
             wc::ID,
             wc::attr::TARGET_POSITION_LIFT_PERCENT100THS
         ),
-        Ok(u(5000))
+        Ok(Value::Null)
     );
     let now = w.now;
+    w.node
+        .report_attribute(
+            b"blind",
+            wc::ID,
+            wc::attr::TARGET_POSITION_LIFT_PERCENT100THS,
+            u(5000),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        w.read_at(
+            a,
+            c,
+            n,
+            wc::ID,
+            wc::attr::TARGET_POSITION_LIFT_PERCENT100THS
+        ),
+        Ok(u(5000))
+    );
     assert!(w.node.complete_command(cmd.ticket, Ok(()), now).unwrap());
     let done = w.events_of(a, i).into_iter().any(|e| {
         matches!(e, weft_im::engine::client::ClientEvent::InvokeResponse(_, ref r) if status(r).status == Status::SUCCESS)

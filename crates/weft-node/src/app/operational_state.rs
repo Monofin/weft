@@ -556,6 +556,7 @@ struct Operation {
     error: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct OperationalState {
     flavour: &'static Flavour,
     config: Config,

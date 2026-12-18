@@ -651,8 +651,8 @@ fn hold_time() {
 }
 
 // A sensor that keeps its own hold time reports the value it applied:
-// a refused write is put back, the legacy delays follow, and a value
-// outside HoldTimeLimits is refused as a write would be.
+// a write changes nothing until then, the legacy delays follow, and a
+// value outside HoldTimeLimits is refused as a write would be.
 // req: CORE-9.12.4.2-001, APP-2.7.6.3-001
 #[test]
 fn hold_time_as_the_sensor_applied_it() {
@@ -661,11 +661,13 @@ fn hold_time_as_the_sensor_applied_it() {
             .with_occupancy(holding(of::PIR, true))
             .following_reports(),
     );
+    let was = t.rd(occ::ID, occ::attr::HOLD_TIME);
+    assert_ne!(was, Value::Unsigned(60));
     assert_eq!(
         t.write(occ::ID, occ::attr::HOLD_TIME, Value::Unsigned(60)),
         Status::SUCCESS
     );
-    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), Value::Unsigned(60));
+    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), was);
     // The sensor kept 45.
     t.report(occ::ID, occ::attr::HOLD_TIME, Value::Unsigned(45))
         .unwrap();

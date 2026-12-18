@@ -293,6 +293,7 @@ pub enum Action {
     Enable(u32),
 }
 
+#[derive(Clone)]
 pub(crate) struct Alarm {
     flavour: &'static Flavour,
     config: Config,
@@ -520,28 +521,10 @@ impl Part for Alarm {
         Ok(())
     }
 
-    fn undo_point(&self, _now: u64) -> Option<Value> {
-        self.save()
-    }
-
-    /// The thing failed Reset or ModifyEnabledAlarms: Mask and the held
-    /// alarms go back to what they were.
-    fn command_failed(
-        &mut self,
-        _command: u32,
-        before: &Value,
-        _after: &Value,
-        _now: u64,
-        out: &mut Out,
-    ) {
-        let get = |i| crate::fields::get(before, i).and_then(Self::bitmap);
-        if let Some(m) = get(0) {
-            self.set_mask(m & self.config.supported, out);
-        }
-        if let Some(h) = get(2) {
-            self.held = h & self.latch();
-        }
-        self.update(out);
+    /// The node latches alarms itself: Reset frees them once the thing
+    /// has acted. Mask is the appliance's, from its reports.
+    fn keeps(&self, command: u32) -> bool {
+        command == cmd::RESET
     }
 }
 

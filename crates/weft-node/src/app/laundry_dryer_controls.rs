@@ -102,6 +102,7 @@ pub struct Config {
     pub interlock: Option<Interlock>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LaundryDryerControls {
     config: Config,
     supported: Vec<u8>,

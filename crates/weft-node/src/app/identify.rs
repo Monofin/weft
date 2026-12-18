@@ -156,6 +156,7 @@ pub struct Config {
 }
 
 /// An Identify cluster's state.
+#[derive(Clone)]
 pub struct Identify {
     config: Config,
     /// IdentifyTime.

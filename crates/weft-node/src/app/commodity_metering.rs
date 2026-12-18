@@ -156,6 +156,7 @@ impl MeteredQuantity {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CommodityMetering {
     /// The values reported, by attribute; absent is null.
     values: BTreeMap<u32, Value>,

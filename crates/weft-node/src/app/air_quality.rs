@@ -133,6 +133,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct AirQuality {
     config: Config,
     value: u8,

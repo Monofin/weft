@@ -17,19 +17,27 @@ pub mod administrator_commissioning;
 pub mod basic_information;
 pub mod binding;
 pub mod bridged_device;
+pub mod commissioner_control;
+pub mod diagnostic_logs;
+pub mod ecosystem_information;
 pub mod ethernet_diagnostics;
 pub mod general_commissioning;
 pub mod general_diagnostics;
 pub mod group_key_management;
 pub mod groupcast;
 pub mod groups;
+pub mod icd_management;
 pub mod labels;
 pub mod localization;
 pub mod network_commissioning;
 pub mod operational_credentials;
+pub mod ota_provider;
+pub mod ota_requestor;
 pub mod power_source;
 pub mod power_topology;
 pub mod software_diagnostics;
+pub mod time_synchronization;
+pub mod tls;
 
 /// The node core, shared by the cluster servers and the node runtime.
 pub type Shared = Arc<Mutex<NodeCore>>;
@@ -53,6 +61,18 @@ pub struct RootConfig {
     /// Whether the root has the Power Source Configuration cluster
     /// (11.6), which the Root Node device type allows but deprecates.
     pub power_source_configuration: bool,
+    /// The Time Synchronization cluster (11.17), when the node has it.
+    pub time_sync: Option<time_synchronization::Config>,
+    /// The OTA Software Update Requestor cluster (11.20.7) and device type,
+    /// when the node updates itself through it.
+    pub ota_requestor: Option<ota_requestor::Config>,
+    /// The OTA Software Update Provider cluster (11.20.6) and device type,
+    /// when the node serves updates to others.
+    pub ota_provider: Option<ota_provider::Config>,
+    /// TLS Certificate Management (14.4) and, when it has endpoints, TLS
+    /// Client Management (14.5). They need `time_sync` with the NTPClient
+    /// or TimeSyncClient feature.
+    pub tls: Option<tls::Config>,
 }
 
 /// The root node clusters of this crate, ready for endpoint 0. `random`
@@ -110,6 +130,26 @@ pub fn root_clusters(
             },
         )
     };
+    // AnnounceOTAProvider is optional; the node takes it.
+    let ota_req = match cfg.ota_requestor {
+        Some(_) => {
+            let ic = InstanceConfig {
+                commands: [ota_requestor::cmd::ANNOUNCE_OTA_PROVIDER]
+                    .into_iter()
+                    .collect(),
+                events: ota_requestor::EVENTS_SUPPORTED.into_iter().collect(),
+                ..Default::default()
+            };
+            Some((
+                ota_requestor::ID,
+                Cluster {
+                    instance: ClusterInstance::new(&ota_requestor::DEF, &ic, random())?,
+                    server: Some(Box::new(ota_requestor::OtaRequestor::new(core.clone()))),
+                },
+            ))
+        }
+        None => None,
+    };
     let mut make = |def: &'static ClusterDef,
                     feature_map: u32,
                     attributes: Vec<u32>,
@@ -147,6 +187,15 @@ pub fn root_clusters(
                 core.clone(),
                 *sw,
             )),
+        )?);
+    }
+    if cfg.diagnostics.logs {
+        optional.push(make(
+            &diagnostic_logs::DEF,
+            0,
+            vec![],
+            &[],
+            Box::new(diagnostic_logs::DiagnosticLogs::new(core.clone())),
         )?);
     }
     if let Some(eth) = &cfg.diagnostics.ethernet {
@@ -201,6 +250,57 @@ pub fn root_clusters(
             &[],
             Box::new(Localization::new(core.clone(), Which::Unit)),
         )?);
+    }
+    if let Some(ts) = &cfg.time_sync {
+        if !ts.valid() {
+            return Err(ConfigError::Unknown(time_synchronization::ID));
+        }
+        let fm = ts.feature_map();
+        optional.push(make(
+            &time_synchronization::DEF,
+            fm,
+            time_synchronization::OPTIONAL_ATTRIBUTES.to_vec(),
+            &time_synchronization::events(fm),
+            Box::new(time_synchronization::TimeSynchronization::new(core.clone())),
+        )?);
+    }
+    if let Some(r) = ota_req {
+        optional.push(r);
+    }
+    if cfg.ota_provider.is_some() {
+        optional.push(make(
+            &ota_provider::DEF,
+            0,
+            vec![],
+            &[],
+            Box::new(ota_provider::OtaProvider::new(core.clone())),
+        )?);
+    }
+    if let Some(t) = &cfg.tls {
+        let synced = cfg.time_sync.as_ref().is_some_and(|ts| {
+            ts.feature_map()
+                & (time_synchronization::feature::NTPC | time_synchronization::feature::TSC)
+                != 0
+        });
+        if !t.valid() || !synced {
+            return Err(ConfigError::Unknown(tls::CERTIFICATE_MANAGEMENT_ID));
+        }
+        optional.push(make(
+            &tls::CERTIFICATE_MANAGEMENT_DEF,
+            0,
+            vec![],
+            &[],
+            Box::new(tls::TlsCertificateManagement::new(core.clone())),
+        )?);
+        if t.max_endpoints.is_some() {
+            optional.push(make(
+                &tls::CLIENT_MANAGEMENT_DEF,
+                0,
+                vec![],
+                &[],
+                Box::new(tls::TlsClientManagement::new(core.clone())),
+            )?);
+        }
     }
     if cfg.power_source_configuration {
         optional.push(make(

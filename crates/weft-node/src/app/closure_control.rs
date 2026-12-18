@@ -573,6 +573,7 @@ fn in_motion(s: u8) -> bool {
     matches!(s, main_state::MOVING | main_state::WAITING_FOR_MOTION)
 }
 
+#[derive(Clone)]
 pub(crate) struct ClosureControl {
     config: Config,
     main: u8,

@@ -13,8 +13,9 @@ use weft_crypto::spake2p::VerifierValues;
 use weft_crypto::{Drbg, PbkdfParams, SYMMETRIC_KEY_LENGTH_BYTES};
 use weft_message::status::{GeneralCode, StatusReport, opcode, secure_channel_code};
 use weft_message::{
-    Establishment, Event, ExchangeHandle, MessageLayer, MrpParameters, Outgoing, ProtocolId,
-    Received, Role, SecureSessionConfig, SendError, SessionHandle, Transmit,
+    ConnectionHandle, Establishment, Event, ExchangeHandle, Link, MessageLayer, MrpParameters,
+    Outgoing, ProtocolId, Received, Role, SecureSessionConfig, SendError, SessionHandle,
+    StreamOutput, Transmit,
 };
 
 use zeroize::Zeroizing;
@@ -149,6 +150,13 @@ pub enum SessionEvent {
 enum PaseRole {
     Responder(Option<PaseResponder>),
     Initiator(Option<PaseInitiator>),
+}
+
+/// Where a handshake this node starts goes.
+#[derive(Clone, Copy)]
+enum Via {
+    Udp(SocketAddr, MrpParameters),
+    Tcp(ConnectionHandle),
 }
 
 struct PaseAttempt {
@@ -315,6 +323,24 @@ impl SessionManager {
     /// The message layer, for exchanges on established sessions.
     pub fn layer(&mut self) -> &mut MessageLayer {
         &mut self.layer
+    }
+
+    /// Replaces the parameters this node advertises in session
+    /// establishments from now on, as an intermittently connected node
+    /// does when its polling intervals change (Core 9.15.1.2). Sessions
+    /// already established keep what was exchanged.
+    pub fn set_local_parameters(&mut self, params: SessionParameters) {
+        self.local_params = params;
+    }
+
+    /// The parameters this node advertises in session establishment.
+    pub fn local_parameters(&self) -> SessionParameters {
+        self.local_params
+    }
+
+    /// The message layer, to look at.
+    pub fn message_layer(&self) -> &MessageLayer {
+        &self.layer
     }
 
     /// Sets how many secure sessions may be established at once before the
@@ -491,13 +517,59 @@ impl SessionManager {
         known_params: Option<PbkdfParams>,
         now: Instant,
     ) -> Result<(), SendError> {
+        self.start_pase_via(
+            Via::Udp(peer, MrpParameters::default()),
+            passcode,
+            known_params,
+            now,
+        )
+    }
+
+    /// Starts PASE over TCP connection `connection`; the session stays on
+    /// it (4.13.2.2).
+    pub fn start_pase_over(
+        &mut self,
+        connection: ConnectionHandle,
+        passcode: u32,
+        known_params: Option<PbkdfParams>,
+        now: Instant,
+    ) -> Result<(), SendError> {
+        self.start_pase_via(Via::Tcp(connection), passcode, known_params, now)
+    }
+
+    fn open_via(
+        &mut self,
+        via: Via,
+        now: Instant,
+    ) -> Result<(SessionHandle, SocketAddr), SendError> {
+        match via {
+            Via::Udp(peer, mrp) => Ok((self.layer.open_unsecured_session(peer, mrp, now), peer)),
+            Via::Tcp(c) => {
+                let peer = self
+                    .layer
+                    .connection_peer(c)
+                    .ok_or(SendError::NotConnected)?;
+                let s = self
+                    .layer
+                    .open_unsecured_session_over(c, now)
+                    .ok_or(SendError::NotConnected)?;
+                Ok((s, peer))
+            }
+        }
+    }
+
+    fn start_pase_via(
+        &mut self,
+        via: Via,
+        passcode: u32,
+        known_params: Option<PbkdfParams>,
+        now: Instant,
+    ) -> Result<(), SendError> {
         if self.pase.is_some() {
             return Err(SendError::ReliablePending);
         }
         let local_session_id = self.allocate_session_id(now);
-        let unsecured = self
-            .layer
-            .open_unsecured_session(peer, MrpParameters::default(), now);
+        let (unsecured, peer) = self.open_via(via, now)?;
         let exchange = self.layer.new_exchange(unsecured)?;
         let params = self.local_params;
         let (ini, request) = PaseInitiator::start(
@@ -570,12 +642,14 @@ impl SessionManager {
     /// (CORE-4.14.1.2-033, CORE-4.14.1.2-036).
     fn install_pase(
         &mut self,
+        link: Link,
         est: Established,
         role: Role,
         peer: SocketAddr,
         now: Instant,
     ) -> Result<SessionHandle, SendError> {
         let peer_mrp = est.peer_params.map(|p| p.mrp).unwrap_or_default();
+        let est_tcp = est.peer_params.and_then(|p| p.max_tcp_message_size);
         let session = self.layer.add_secure_session(
             SecureSessionConfig {
                 establishment: Establishment::Pase,
@@ -592,6 +666,7 @@ impl SessionManager {
             },
             now,
         )?;
+        self.on_link(session, link, est_tcp);
         self.secure.insert(
             session,
             SecureMeta {
@@ -611,6 +686,21 @@ impl SessionManager {
             peer_params: est.peer_params,
         });
         Ok(session)
+    }
+
+    /// Puts a new secure session on the transport its handshake ran on
+    /// (4.13.2.2), with the peer's MAX_TCP_MESSAGE_SIZE when it gave one.
+    fn on_link(&mut self, session: SessionHandle, link: Link, peer_max_tcp: Option<u32>) {
+        self.layer.set_session_link(session, link);
+        if let Some(n) = peer_max_tcp {
+            self.layer
+                .set_peer_max_tcp_message_size(session, n as usize);
+        }
+    }
+
+    /// The transport of an unsecured session, while it exists.
+    fn link_of(&self, unsecured: SessionHandle) -> Link {
+        self.layer.session_link(unsecured).unwrap_or(Link::Udp)
     }
 
     /// Answers a PBKDFParamRequest that cannot start PASE now with BUSY:
@@ -717,7 +807,8 @@ impl SessionManager {
                 match res.on_pake3(&m.payload) {
                     Ok(est) => {
                         let (ex, peer) = (p.exchange, p.peer);
-                        let installed = self.install_pase(est, Role::Responder, peer, now);
+                        let link = self.link_of(p.unsecured);
+                        let installed = self.install_pase(link, est, Role::Responder, peer, now);
                         match installed {
                             Ok(session) => {
                                 // Out of resources: evict before answering
@@ -797,10 +888,11 @@ impl SessionManager {
                     // Only now may the initiator send application data
                     // (CORE-4.14.1.2-007, CORE-4.14.1.2-030).
                     Ok(est) => {
+                        let link = self.link_of(p.unsecured);
                         self.layer.close_exchange(p.exchange, now);
                         self.layer.remove_session(p.unsecured);
                         if self
-                            .install_pase(est, Role::Initiator, p.peer, now)
+                            .install_pase(link, est, Role::Initiator, p.peer, now)
                             .is_err()
                         {
                             self.events
@@ -944,6 +1036,28 @@ impl SessionManager {
                 Event::Acknowledged { exchange, .. } if self.displaced.contains(&exchange) => {
                     self.tell_displaced(exchange, now);
                 }
+                Event::ConnectionClosed {
+                    connection,
+                    sessions,
+                    exchanges,
+                } => {
+                    // Handshakes on the connection cannot go on.
+                    for x in &exchanges {
+                        if self.pase.as_ref().is_some_and(|p| p.exchange == *x) {
+                            self.fail_pase(None, EstablishFailure::Unreachable, now);
+                        }
+                        if self.cases.contains_key(x) {
+                            self.fail_case(*x, None, EstablishFailure::Unreachable, now);
+                        }
+                        self.displaced.remove(x);
+                    }
+                    self.events
+                        .push_back(SessionEvent::Layer(Event::ConnectionClosed {
+                            connection,
+                            sessions,
+                            exchanges,
+                        }));
+                }
                 Event::SessionKeyExpired { session } if self.secure.contains_key(&session) => {
                     // The session has to be established again
                     // (CORE-4.6.6-005).
@@ -968,6 +1082,28 @@ impl SessionManager {
         peer_mrp: MrpParameters,
         now: Instant,
     ) -> Result<ExchangeHandle, SendError> {
+        self.start_case_via(Via::Udp(peer, peer_mrp), fabric_index, peer_node_id, now)
+    }
+
+    /// Starts CASE as [`SessionManager::start_case`] does, over TCP
+    /// connection `connection`; the session stays on it (4.13.2.2).
+    pub fn start_case_over(
+        &mut self,
+        connection: ConnectionHandle,
+        fabric_index: u8,
+        peer_node_id: u64,
+        now: Instant,
+    ) -> Result<ExchangeHandle, SendError> {
+        self.start_case_via(Via::Tcp(connection), fabric_index, peer_node_id, now)
+    }
+
+    fn start_case_via(
+        &mut self,
+        via: Via,
+        fabric_index: u8,
+        peer_node_id: u64,
+        now: Instant,
+    ) -> Result<ExchangeHandle, SendError> {
         let fabric = self
             .fabrics
             .iter()
@@ -976,7 +1112,7 @@ impl SessionManager {
             .ok_or(SendError::NoSession)?;
         // CORE-4.14.2.3-009, CORE-4.14.2.3-010
         let local_session_id = self.allocate_session_id(now);
-        let unsecured = self.layer.open_unsecured_session(peer, peer_mrp, now);
+        let (unsecured, peer) = self.open_via(via, now)?;
         let exchange = match self.layer.new_exchange(unsecured) {
             Ok(e) => e,
             Err(e) => {
@@ -1079,12 +1215,14 @@ impl SessionManager {
     /// Session Resumption State is kept for next time.
     fn install_case(
         &mut self,
+        link: Link,
         est: CaseEstablished,
         role: Role,
         peer: SocketAddr,
         now: Instant,
     ) -> Result<SessionHandle, SendError> {
         let peer_mrp = est.peer_params.map(|p| p.mrp).unwrap_or_default();
+        let est_tcp = est.peer_params.and_then(|p| p.max_tcp_message_size);
         let session = self.layer.add_secure_session(
             SecureSessionConfig {
                 establishment: Establishment::Case,
@@ -1101,6 +1239,7 @@ impl SessionManager {
             },
             now,
         )?;
+        self.on_link(session, link, est_tcp);
         self.secure.insert(
             session,
             SecureMeta {
@@ -1219,11 +1358,12 @@ impl SessionManager {
             {
                 let res = slot.take().expect("checked");
                 let peer = c.peer;
+                let link = self.link_of(c.unsecured);
                 self.cases.insert(ex, c);
                 match res.on_sigma3(&m.payload, time) {
                     Ok(est) => {
                         self.cases.remove(&ex);
-                        match self.install_case(est, Role::Responder, peer, now) {
+                        match self.install_case(link, est, Role::Responder, peer, now) {
                             Ok(_) => {
                                 // SigmaFinished (CORE-4.14.2.3-092,
                                 // CORE-4.14.2.3-117).
@@ -1254,7 +1394,11 @@ impl SessionManager {
                 match res.on_finished(&sigma_finished()) {
                     Ok(est) => {
                         self.layer.close_exchange(ex, now);
-                        if self.install_case(est, Role::Responder, peer, now).is_err() {
+                        let link = self.link_of(c.unsecured);
+                        if self
+                            .install_case(link, est, Role::Responder, peer, now)
+                            .is_err()
+                        {
                             self.events.push_back(SessionEvent::CaseFailed {
                                 attempt: ex,
                                 target: None,
@@ -1298,7 +1442,8 @@ impl SessionManager {
                 match ini.on_sigma2_resume(&m.payload) {
                     Ok(est) => {
                         let (peer, unsecured) = (c.peer, c.unsecured);
-                        match self.install_case(est, Role::Initiator, peer, now) {
+                        let link = self.link_of(unsecured);
+                        match self.install_case(link, est, Role::Initiator, peer, now) {
                             Ok(_) => {
                                 // CORE-4.14.2.3-116, CORE-4.14.2.3-117
                                 let fin = sigma_finished().encode();
@@ -1329,10 +1474,11 @@ impl SessionManager {
                 let ini = slot.take().expect("checked");
                 match ini.on_finished(&sigma_finished()) {
                     Ok(est) => {
+                        let link = self.link_of(c.unsecured);
                         self.layer.close_exchange(ex, now);
                         self.layer.remove_session(c.unsecured);
                         if self
-                            .install_case(est, Role::Initiator, c.peer, now)
+                            .install_case(link, est, Role::Initiator, c.peer, now)
                             .is_err()
                         {
                             self.events.push_back(SessionEvent::CaseFailed {
@@ -1417,6 +1563,50 @@ impl SessionManager {
     ) {
         self.layer.receive_at(data, from, to, now);
         self.pump(now);
+    }
+
+    /// A TCP connection from `peer` was accepted. Each session and each
+    /// handshake needs at most one, so beyond that many the quietest
+    /// connection no session uses is closed to make room
+    /// (CORE-4.15.2.2-006); `None` when there is none to close, and the
+    /// new connection is to be refused.
+    pub fn accept_connection(
+        &mut self,
+        peer: SocketAddr,
+        now: Instant,
+    ) -> Option<ConnectionHandle> {
+        let cap = self.max_secure_sessions + self.max_pending_case + 1;
+        if self.layer.connections().count() >= cap {
+            if !self.layer.reap_unused_connection(now) {
+                return None;
+            }
+            self.pump(now);
+        }
+        Some(self.layer.add_connection(peer, now))
+    }
+
+    /// A TCP connection this side made to `peer` is up, for
+    /// [`SessionManager::start_case_over`] and
+    /// [`SessionManager::start_pase_over`].
+    pub fn connected(&mut self, peer: SocketAddr, now: Instant) -> ConnectionHandle {
+        self.layer.add_connection(peer, now)
+    }
+
+    /// Processes bytes that arrived on a TCP connection (4.5).
+    pub fn receive_stream(&mut self, connection: ConnectionHandle, data: &[u8], now: Instant) {
+        self.layer.receive_stream(connection, data, now);
+        self.pump(now);
+    }
+
+    /// A TCP connection ended (CORE-4.15.2.2-001).
+    pub fn connection_closed(&mut self, connection: ConnectionHandle, now: Instant) {
+        self.layer.connection_closed(connection, now);
+        self.pump(now);
+    }
+
+    /// The next thing for the TCP driver to do.
+    pub fn poll_stream(&mut self) -> Option<StreamOutput> {
+        self.layer.poll_stream()
     }
 
     /// When [`SessionManager::handle_timeout`] next has work.

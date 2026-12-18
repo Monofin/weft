@@ -393,6 +393,7 @@ pub enum MessageEffect {
     Withdraw([u8; 16]),
 }
 
+#[derive(Clone)]
 struct Queued {
     m: Message,
     /// System Time it was queued at, for a message that starts at once.
@@ -403,6 +404,7 @@ struct Queued {
     completed: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Messages {
     config: Config,
     queue: Vec<Queued>,
@@ -877,39 +879,10 @@ impl Part for Messages {
         }
     }
 
-    fn undo_point(&self, _now: u64) -> Option<Value> {
-        Some(Value::Array(
-            self.queue
-                .iter()
-                .map(|q| Element::anonymous(Value::Bytes(q.m.id.to_vec())))
-                .collect(),
-        ))
-    }
-
-    fn command_failed(
-        &mut self,
-        command: u32,
-        before: &Value,
-        _after: &Value,
-        _now: u64,
-        out: &mut Out,
-    ) {
-        // A thing that would not take a message: it leaves the queue
-        // again. A cancel the thing failed stays done; the node no
-        // longer has the message to give back.
-        if command != cmd::PRESENT_MESSAGES_REQUEST {
-            return;
-        }
-        let Value::Array(kept) = before else { return };
-        let kept: Vec<&Value> = kept.iter().map(|e| &e.value).collect();
-        while let Some(i) = self
-            .queue
-            .iter()
-            .position(|q| !kept.contains(&&Value::Bytes(q.m.id.to_vec())))
-        {
-            self.queue[i].shown = false;
-            self.drop_at(i, out);
-        }
+    /// The node keeps the messages: a message is queued, or cancelled,
+    /// once the thing has taken the request.
+    fn keeps(&self, _command: u32) -> bool {
+        true
     }
 
     fn remove_fabric(&mut self, fabric: u8, out: &mut Out) {

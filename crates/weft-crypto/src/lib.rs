@@ -27,7 +27,7 @@ pub mod spake2p;
 pub use aead::{SymmetricKey, aead_decrypt, aead_encrypt, privacy_decrypt, privacy_encrypt};
 pub use drbg::Drbg;
 pub use ecc::{KeyPair, PublicKey, Signature};
-pub use hashes::{PbkdfParams, Sha256, hash, hmac, kdf, pbkdf};
+pub use hashes::{Digest, PbkdfParams, Sha256, Sha384, Sha512, hash, hmac, kdf, pbkdf};
 
 /// CRYPTO_HASH_LEN_BYTES (3.3).
 pub const HASH_LEN_BYTES: usize = 32;

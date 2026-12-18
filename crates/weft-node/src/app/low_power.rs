@@ -41,6 +41,7 @@ pub static DEF: ClusterDef = ClusterDef {
     events: &[],
 };
 
+#[derive(Clone)]
 pub(crate) struct LowPower;
 
 impl Part for LowPower {

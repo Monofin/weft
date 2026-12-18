@@ -507,6 +507,7 @@ struct Shown {
     unmounted: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct SmokeCoAlarm {
     config: Config,
     smoke: u8,
@@ -952,6 +953,19 @@ impl Part for SmokeCoAlarm {
         }
         out.effects.push(Effect::SmokeCoAlarm(Action::SelfTest));
         status(Status::SUCCESS)
+    }
+
+    /// A test handed to the thing is noted, unseen, so that no second
+    /// one starts before the thing reports it running.
+    fn keep_pending(&mut self, ran: &dyn Part) {
+        if let Some(r) = ran.as_any().downcast_ref::<Self>() {
+            self.test_requested = r.test_requested;
+        }
+    }
+
+    /// The thing would not run the test: another may be asked.
+    fn command_failed(&mut self, _command: u32, _now: u64, _out: &mut Out) {
+        self.test_requested = false;
     }
 
     fn report(

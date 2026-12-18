@@ -433,7 +433,8 @@ fn bad_resource_configs() {
 
 // On a device that follows its thing's reports, ResetCondition goes to
 // the thing and Condition and ChangeIndication are what it reports; the
-// LastChangedTime the reset set goes back if the thing fails it.
+// node stamps LastChangedTime once the thing has done the reset, and not
+// for a reset the thing fails.
 // req: APP-2.8.7.1-001, CORE-9.12.4.1-001, CORE-9.12.4.2-001
 #[test]
 fn a_following_device_resets_at_the_thing() {
@@ -445,6 +446,7 @@ fn a_following_device_resets_at_the_thing() {
     t.clock(900_000_000);
     t.report(HEPA, attr::CONDITION, u(10)).unwrap();
     let (a, c, n) = (t.a, t.c, t.n);
+    let unset = t.get(HEPA, attr::LAST_CHANGED_TIME);
     let i = t.w.start_invoke_at(
         a,
         c,
@@ -462,7 +464,7 @@ fn a_following_device_resets_at_the_thing() {
         vec![Effect::ResetCondition { cluster: HEPA }]
     );
     assert_eq!(t.get(HEPA, attr::CONDITION), u(10));
-    assert_eq!(t.get(HEPA, attr::LAST_CHANGED_TIME), u(900_000_000));
+    assert_eq!(t.get(HEPA, attr::LAST_CHANGED_TIME), unset);
     t.report(HEPA, attr::CONDITION, u(100)).unwrap();
     let now = t.w.now;
     assert!(
@@ -476,6 +478,7 @@ fn a_following_device_resets_at_the_thing() {
     });
     assert!(done);
     assert_eq!(t.get(HEPA, attr::CONDITION), u(100));
+    assert_eq!(t.get(HEPA, attr::LAST_CHANGED_TIME), u(900_000_000));
     // A failed reset leaves LastChangedTime as it was.
     t.clock(900_100_000);
     let i = t.w.start_invoke_at(
@@ -488,7 +491,7 @@ fn a_following_device_resets_at_the_thing() {
         None,
     );
     let cmds = t.w.node.take_commands();
-    assert_eq!(t.get(HEPA, attr::LAST_CHANGED_TIME), u(900_100_000));
+    assert_eq!(t.get(HEPA, attr::LAST_CHANGED_TIME), u(900_000_000));
     let now = t.w.now;
     assert!(
         t.w.node

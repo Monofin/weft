@@ -64,6 +64,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WakeOnLan {
     config: Config,
 }

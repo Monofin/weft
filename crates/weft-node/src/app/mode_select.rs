@@ -210,6 +210,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ModeSelect {
     config: Config,
     current: u8,

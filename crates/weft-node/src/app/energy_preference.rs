@@ -248,6 +248,7 @@ pub struct Config {
     pub low_power: Option<LowPower>,
 }
 
+#[derive(Clone)]
 pub(crate) struct EnergyPreference {
     config: Config,
     balances: Vec<Balance>,

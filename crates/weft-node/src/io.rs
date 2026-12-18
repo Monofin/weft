@@ -8,16 +8,21 @@
 //! the multicast addresses of the node's groups (11.27.5.1) as they
 //! change.
 //!
+//! With a [`TcpServer`] in [`Inputs`], the node also takes Matter over
+//! TCP (4.15) on its port: connections are accepted, their bytes go to
+//! the node, and what the node writes or closes is carried out.
+//!
 //! Signals: SIGTERM and SIGINT shut the node down in order (ShutDown,
 //! 11.1.6.2); SIGUSR1 is the user asking the device to enter
 //! Commissioning Mode (5.7.2); SIGUSR2 goes to the application, for a
 //! change of its own (see [`Application`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSliceMut, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 use std::time::Instant;
 
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn6, recvmsg, setsockopt, sockopt};
@@ -26,6 +31,7 @@ use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use weft_dnssd::Destination;
 use weft_dnssd::responder::{MDNS_GROUP_V6, MDNS_PORT};
+use weft_message::{ConnectionHandle, StreamOutput};
 
 use crate::runtime::{Node, Store};
 
@@ -95,6 +101,222 @@ pub fn sync_multicast(
             joined.insert(a);
         }
     }
+}
+
+/// Binds the Matter TCP listener: IPv6 only, on every interface, on the
+/// same port as UDP (4.15).
+pub fn bind_tcp(port: u16) -> io::Result<TcpListener> {
+    let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    s.set_only_v6(true)?;
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+    s.listen(16)?;
+    s.set_nonblocking(true)?;
+    Ok(s.into())
+}
+
+/// TCP keep-alive probing of an idle connection (4.15.2.1): the total
+/// keep-alive timeout is `time + interval * probes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeepAlive {
+    /// TCP_KEEP_ALIVE_TIME: from the last data to the first probe.
+    pub time: Duration,
+    /// TCP_KEEP_ALIVE_INTERVAL: between probes.
+    pub interval: Duration,
+    /// TCP_KEEP_ALIVE_PROBES: probes unanswered before the connection
+    /// counts as dead.
+    pub probes: u32,
+}
+
+/// How accepted connections are configured (4.15.2.1). Nothing is set by
+/// default: the system's own behaviour applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpSettings {
+    /// Keep-alive probing, for long-lived connections.
+    pub keep_alive: Option<KeepAlive>,
+    /// TCP User Timeout: how long sent data may stay unacknowledged
+    /// before the connection is closed.
+    pub user_timeout: Option<Duration>,
+}
+
+impl TcpSettings {
+    /// Applies the settings to a connection.
+    pub fn apply(&self, stream: &TcpStream) -> io::Result<()> {
+        let s = SockRef::from(stream);
+        if let Some(k) = self.keep_alive {
+            let ka = socket2::TcpKeepalive::new()
+                .with_time(k.time)
+                .with_interval(k.interval)
+                .with_retries(k.probes);
+            s.set_tcp_keepalive(&ka)?;
+        }
+        if let Some(t) = self.user_timeout {
+            s.set_tcp_user_timeout(Some(t))?;
+        }
+        Ok(())
+    }
+}
+
+struct Conn {
+    stream: TcpStream,
+    /// Framed bytes the socket has not taken yet.
+    out: Vec<u8>,
+}
+
+/// Matter over TCP on a listener: carries bytes between the connections
+/// and the node. For a loop of the application's own: poll
+/// [`TcpServer::listener`] and the connections, then call
+/// [`TcpServer::accept`], [`TcpServer::read`] and [`TcpServer::flush`].
+pub struct TcpServer {
+    listener: TcpListener,
+    settings: TcpSettings,
+    conns: BTreeMap<ConnectionHandle, Conn>,
+}
+
+impl TcpServer {
+    /// A server on `listener` (see [`bind_tcp`]).
+    pub fn new(listener: TcpListener, settings: TcpSettings) -> Self {
+        Self {
+            listener,
+            settings,
+            conns: BTreeMap::new(),
+        }
+    }
+
+    /// The listening socket.
+    pub fn listener(&self) -> &TcpListener {
+        &self.listener
+    }
+
+    /// The open connections, and whether each has bytes waiting to be
+    /// written.
+    pub fn streams(&self) -> impl Iterator<Item = (&TcpStream, bool)> {
+        self.conns.values().map(|c| (&c.stream, !c.out.is_empty()))
+    }
+
+    /// Accepts the connections waiting on the listener.
+    pub fn accept<St: Store>(&mut self, node: &mut Node<St>) -> io::Result<()> {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, peer)) => {
+                    let ok = stream.set_nonblocking(true).is_ok()
+                        && stream.set_nodelay(true).is_ok()
+                        && self.settings.apply(&stream).is_ok();
+                    if !ok {
+                        continue;
+                    }
+                    if let Some(h) = node.tcp_accepted(peer, Instant::now())? {
+                        self.conns.insert(
+                            h,
+                            Conn {
+                                stream,
+                                out: Vec::new(),
+                            },
+                        );
+                    }
+                    // Refused: the stream drops here, which closes it.
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // A connection that went before it was taken.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Reads what has arrived on every connection; a connection the peer
+    /// closed or that broke is reported to the node (CORE-4.15.2.2-001).
+    pub fn read<St: Store>(&mut self, node: &mut Node<St>, buf: &mut [u8]) -> io::Result<()> {
+        let handles: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
+        for h in handles {
+            while let Some(c) = self.conns.get_mut(&h) {
+                match c.stream.read(buf) {
+                    Ok(0) => {
+                        self.conns.remove(&h);
+                        node.tcp_closed(h, Instant::now())?;
+                        break;
+                    }
+                    Ok(n) => node.receive_tcp(h, &buf[..n], Instant::now())?,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        self.conns.remove(&h);
+                        node.tcp_closed(h, Instant::now())?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries out what the node asks: messages to write, connections to
+    /// close; then writes what the sockets take.
+    pub fn flush<St: Store>(&mut self, node: &mut Node<St>) -> io::Result<()> {
+        while let Some(o) = node.poll_tcp() {
+            match o {
+                StreamOutput::Send { connection, data } => {
+                    if let Some(c) = self.conns.get_mut(&connection) {
+                        c.out.extend_from_slice(&data);
+                    }
+                }
+                StreamOutput::Close { connection } => {
+                    if let Some(c) = self.conns.remove(&connection) {
+                        let _ = c.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            }
+        }
+        let mut broken = Vec::new();
+        for (h, c) in &mut self.conns {
+            while !c.out.is_empty() {
+                match c.stream.write(&c.out) {
+                    Ok(0) => {
+                        broken.push(*h);
+                        break;
+                    }
+                    Ok(n) => {
+                        c.out.drain(..n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        broken.push(*h);
+                        break;
+                    }
+                }
+            }
+        }
+        for h in broken {
+            self.conns.remove(&h);
+            node.tcp_closed(h, Instant::now())?;
+        }
+        if node.has_tcp_output() {
+            // Closing a broken connection may have asked for more.
+            return self.flush(node);
+        }
+        Ok(())
+    }
+}
+
+/// The TCP server a loop runs with: `given` when there is one; else, for
+/// a node configured as a TCP Server, a listener on the port of its UDP
+/// socket with no settings of its own, so that a node that says it is a
+/// TCP Server always listens (Table 7 of 4.3.4); else none.
+pub fn tcp_listener_for<St: Store>(
+    node: &Node<St>,
+    matter: &UdpSocket,
+    given: Option<TcpServer>,
+) -> io::Result<Option<TcpServer>> {
+    if given.is_some() || !node.tcp_server() {
+        return Ok(given);
+    }
+    let port = matter.local_addr()?.port();
+    Ok(Some(TcpServer::new(
+        bind_tcp(port)?,
+        TcpSettings::default(),
+    )))
 }
 
 /// Binds the Multicast DNS socket of interface `index`.
@@ -258,6 +480,8 @@ pub struct Inputs {
     pub control: Option<ControlPipe>,
     /// Wakes on this go to [`Application::woken`].
     pub wake: Option<WakeReceiver>,
+    /// Matter over TCP, for a node configured with [`crate::runtime::Config::tcp`].
+    pub tcp: Option<TcpServer>,
 }
 
 /// A named pipe an application reads commands from, a line each: made if
@@ -350,7 +574,9 @@ pub fn run_with<St: Store>(
     let Inputs {
         mut control,
         mut wake,
+        tcp,
     } = inputs;
+    let mut tcp = tcp_listener_for(node, matter, tcp)?;
     let mut term = SignalPipe::new(SIGTERM)?;
     let mut int = SignalPipe::new(SIGINT)?;
     let mut usr1 = SignalPipe::new(SIGUSR1)?;
@@ -365,6 +591,9 @@ pub fn run_with<St: Store>(
     let links = watch_interfaces().ok();
     loop {
         send_all(node, matter, mdns);
+        if let Some(t) = &mut tcp {
+            t.flush(node)?;
+        }
         let want: BTreeSet<Ipv6Addr> = node.multicast_addresses().into_iter().collect();
         if want != joined {
             sync_multicast(matter, index, &mut joined, &want);
@@ -398,6 +627,17 @@ pub fn run_with<St: Store>(
             if let Some(w) = &wake {
                 fds.push(PollFd::new(&w.read, PollFlags::IN));
             }
+            if let Some(t) = &tcp {
+                fds.push(PollFd::new(t.listener(), PollFlags::IN));
+                for (s, pending) in t.streams() {
+                    let flags = if pending {
+                        PollFlags::IN | PollFlags::OUT
+                    } else {
+                        PollFlags::IN
+                    };
+                    fds.push(PollFd::new(s, flags));
+                }
+            }
             match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => {}
@@ -408,6 +648,9 @@ pub fn run_with<St: Store>(
         if term.take() | int.take() {
             node.shut_down(now)?;
             send_all(node, matter, mdns);
+            if let Some(t) = &mut tcp {
+                t.flush(node)?;
+            }
             return Ok(Exit::Shutdown);
         }
         if usr1.take() {
@@ -433,6 +676,10 @@ pub fn run_with<St: Store>(
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(t) = &mut tcp {
+            t.accept(node)?;
+            t.read(node, &mut buf)?;
         }
         if let Some((s, _)) = mdns {
             loop {

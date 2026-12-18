@@ -688,6 +688,7 @@ struct State {
     energy: Option<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Pump {
     config: Config,
     state: State,

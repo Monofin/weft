@@ -56,7 +56,13 @@ pub struct Request<'a> {
     /// The command's ticket, for an invoke whose server answers
     /// [`Invoked::Deferred`]; 0 for other actions.
     pub ticket: u32,
+    /// Whether the request came over a transport that carries Large
+    /// Messages (7.7.5), for data shaped by it.
+    pub large_transport: bool,
     effects: Effects,
+    /// Whether a write succeeded without changing the data yet
+    /// ([`Request::defer_change`]).
+    change_deferred: bool,
 }
 
 /// Side effects of a write or invoke.
@@ -85,7 +91,9 @@ impl<'a> Request<'a> {
             session: None,
             granted: crate::acl::Granted::default(),
             ticket: 0,
+            large_transport: false,
             effects: Effects::default(),
+            change_deferred: false,
         }
     }
 
@@ -103,6 +111,20 @@ impl<'a> Request<'a> {
     /// version moves and subscribers hear of it.
     pub fn changed(&mut self, endpoint: u16, cluster: u32, attribute: u32) {
         self.effects.changed.push((endpoint, cluster, attribute));
+    }
+
+    /// The write is accepted but its data has not changed yet: the
+    /// attribute stands for the state of something else (a bridged
+    /// device) that applies the value first, and the data changes when it
+    /// does, by [`Request::changed`] or the node's own report of the
+    /// change. The engine then neither moves the data version nor
+    /// reports the attribute for this write.
+    pub fn defer_change(&mut self) {
+        self.change_deferred = true;
+    }
+
+    pub(crate) fn change_deferred(&self) -> bool {
+        self.change_deferred
     }
 
     pub(crate) fn take(self) -> (Vec<NewEvent>, Vec<(u16, u32, u32)>) {

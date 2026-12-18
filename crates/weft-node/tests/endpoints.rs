@@ -219,7 +219,9 @@ use weft_node::clusters::labels::{self, FixedLabelServer, Label, UserLabelServer
 use weft_node::clusters::operational_credentials as oc;
 use weft_tlv::{Element, Tag};
 
-const ON_OFF_SWITCH: (u32, u16) = (0x0103, 3);
+// A manufacturer's switch type: the bindings and labels here are not
+// about the On/Off Light Switch's own requirements (Identify and so on).
+const ON_OFF_SWITCH: (u32, u16) = (0xFFF1_0103, 1);
 const ON_OFF: u32 = 0x0006;
 
 /// A light switch endpoint with Binding, Fixed Label and User Label.

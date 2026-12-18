@@ -217,6 +217,7 @@ pub enum Target {
     Level(u8),
 }
 
+#[derive(Clone)]
 pub(crate) struct TemperatureControl {
     config: Config,
     setpoint: i16,

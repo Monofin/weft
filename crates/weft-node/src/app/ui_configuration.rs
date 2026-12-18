@@ -116,6 +116,7 @@ pub struct Config {
 }
 
 /// The cluster on an endpoint.
+#[derive(Clone)]
 pub(crate) struct UiConfiguration {
     values: [u8; 3],
     lockout: bool,

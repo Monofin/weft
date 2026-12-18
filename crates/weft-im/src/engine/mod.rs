@@ -112,8 +112,13 @@ pub struct Config {
     /// Chunked Write interactions in progress at once, at least 1.
     pub writes_in_progress: usize,
     /// SUBSCRIPTION_MAX_INTERVAL_PUBLISHER_LIMIT in seconds: 60 minutes
-    /// for a node that is not an ICD (CORE-2.11.2.2-003).
+    /// for a node that is not an ICD (CORE-2.11.2.2-003); for an ICD, the
+    /// greater of that and its IdleModeDuration (CORE-2.11.2.2-002).
     pub max_interval_limit: u16,
+    /// The MaxInterval the publisher would rather use, in seconds, when
+    /// the request allows it: an ICD's IdleModeDuration, so that reports
+    /// do not wake it sooner. 0 takes the requested ceiling.
+    pub preferred_max_interval: u16,
 }
 
 impl Default for Config {
@@ -125,6 +130,7 @@ impl Default for Config {
             reads_per_fabric: 1,
             writes_in_progress: 1,
             max_interval_limit: 3600,
+            preferred_max_interval: 0,
         }
     }
 }
@@ -249,6 +255,8 @@ struct Subscription<X, S> {
     isd: SubjectDescriptor,
     peer_node: Option<u64>,
     fabric_filtered: bool,
+    /// Whether the session carries Large Messages.
+    large_transport: bool,
     attributes: Vec<(u16, u32, u32)>,
     events: Vec<SubEventPath>,
     min_interval: Duration,
@@ -366,6 +374,17 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             .iter()
             .filter(|(_, s)| s.active)
             .map(|(i, _)| *i)
+            .collect()
+    }
+
+    /// The accessing fabric and subjects of each active subscription: what
+    /// an ICD matches its registrations' MonitoredSubject against (Core
+    /// 9.16.5.3).
+    pub fn active_subscribers(&self) -> Vec<(u8, Vec<u64>)> {
+        self.subscriptions
+            .values()
+            .filter(|s| s.active)
+            .map(|s| (s.isd.fabric_index, s.isd.subjects.clone()))
             .collect()
     }
 
@@ -900,6 +919,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         &self,
         isd: &SubjectDescriptor,
         filtered: bool,
+        large: bool,
         target: AttrTarget,
         now: Instant,
     ) -> Result<(Value, u32), Status> {
@@ -915,7 +935,9 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let raw = match c.instance.global(def.id) {
             Some(v) => v,
             None => {
-                let req = Request::new(endpoint, isd, filtered, false, false, self.timestamp(now));
+                let mut req =
+                    Request::new(endpoint, isd, filtered, false, false, self.timestamp(now));
+                req.large_transport = large;
                 match c.server.as_deref() {
                     Some(s) => s.read(&req, def.id)?,
                     None if endpoint == 0 && cluster == access_control::ID => {
@@ -1017,7 +1039,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 continue;
             }
             let path = AttributePath::new(target.endpoint, target.cluster, target.def.id);
-            match self.read_value(isd, fabric_filtered, target, now) {
+            match self.read_value(isd, fabric_filtered, peer.large_transport, target, now) {
                 Ok((data, v)) => attributes.push(AttributeReport::Data(AttributeData {
                     data_version: Some(v),
                     path,
@@ -1265,6 +1287,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             isd: peer.isd.clone(),
             peer_node: peer.peer_node,
             fabric_filtered: r.fabric_filtered,
+            large_transport: peer.large_transport,
             attributes: attribute_paths,
             events: res.event_paths,
             min_interval: Duration::ZERO,
@@ -1361,7 +1384,8 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 // CORE-8.5.3.2-004, -005: floor ≤ MaxInterval ≤
                 // max(limit, ceiling).
                 let (floor, ceiling) = s.requested;
-                let max_interval = ceiling.max(floor).min(limit.max(ceiling));
+                let preferred = self.config.preferred_max_interval;
+                let max_interval = ceiling.max(floor).max(preferred).min(limit.max(ceiling));
                 let sent = t.send(
                     x,
                     Opcode::SubscribeResponse,
@@ -1409,6 +1433,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         s.in_flight = Some(x);
         let isd = s.isd.clone();
         let filtered = s.fabric_filtered;
+        let large = s.large_transport;
         let event_paths = s.events.clone();
         let from = s.next_event;
         let session = s.session;
@@ -1427,7 +1452,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 continue;
             }
             let path = AttributePath::new(e, c, a);
-            match self.read_value(&isd, filtered, target, now) {
+            match self.read_value(&isd, filtered, large, target, now) {
                 Ok((data, v)) => attributes.push(AttributeReport::Data(AttributeData {
                     data_version: Some(v),
                     path,
@@ -1741,10 +1766,14 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         };
         let mut req = Request::new(endpoint, &isd, true, timed, group, ts);
         req.session = peer.context.clone();
+        req.large_transport = peer.large_transport;
         let r = server.write(&mut req, def.id, op);
+        let deferred = req.change_deferred();
         let (events, mut changed) = req.take();
-        if r.is_ok() {
-            // CORE-8.7.3.3-004.
+        if r.is_ok() && !deferred {
+            // CORE-8.7.3.3-004. A write whose data changes later, when the
+            // thing it stands for applies it, changes nothing now: the
+            // data version moves only on a change of data (7.10.3).
             changed.push((endpoint, cluster, def.id));
         }
         self.effects(events, changed);
@@ -2098,6 +2127,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         };
         let mut req = Request::new(e, &isd, true, timed, group, ts);
         req.session = peer.context.clone();
+        req.large_transport = peer.large_transport;
         req.granted = granted;
         req.ticket = ticket;
         let r = server.invoke(&mut req, def.id, fields);

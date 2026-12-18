@@ -380,6 +380,7 @@ fn value(v: Option<f32>) -> Value {
     v.map_or(Value::Null, Value::F32)
 }
 
+#[derive(Clone)]
 pub(crate) struct Concentration {
     config: Config,
     def: &'static ClusterDef,
@@ -395,9 +396,13 @@ pub(crate) struct Concentration {
 }
 
 impl Concentration {
+    /// Within MinMeasuredValue and MaxMeasuredValue, and never below
+    /// zero: no concentration is negative (App 2.1.5.1).
     fn in_range(&self, v: f32) -> bool {
         let n = self.config.numeric.as_ref();
-        n.and_then(|n| n.min).is_none_or(|m| v >= m) && n.and_then(|n| n.max).is_none_or(|m| v <= m)
+        v >= 0.0
+            && n.and_then(|n| n.min).is_none_or(|m| v >= m)
+            && n.and_then(|n| n.max).is_none_or(|m| v <= m)
     }
 
     fn windows(&self) -> [Option<Window>; 2] {
@@ -499,8 +504,8 @@ impl Part for Concentration {
         let c = &self.config;
         let numeric = c.numeric.is_none_or(|n| {
             n.unit <= unit::BQM3
-                && n.min.is_none_or(f32::is_finite)
-                && n.max.is_none_or(f32::is_finite)
+                && n.min.is_none_or(|m| m.is_finite() && m >= 0.0)
+                && n.max.is_none_or(|m| m.is_finite() && m >= 0.0)
                 && match (n.min, n.max) {
                     (Some(lo), Some(hi)) => hi >= lo,
                     _ => true,

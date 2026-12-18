@@ -257,6 +257,7 @@ pub enum Action {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct MicrowaveOvenControl {
     config: Config,
     cook_time: u32,
@@ -709,6 +710,7 @@ mod tests {
 
     /// A stand-in for Microwave Oven Mode (App 8.12): modes 1 (no tags), 2
     /// (Normal) and 3 (Defrost), answering ChangeToMode with `answer`.
+    #[derive(Clone)]
     struct Modes {
         current: u8,
         answer: u64,
@@ -779,6 +781,8 @@ mod tests {
             group: false,
             writer: None,
             granted: Default::default(),
+            fail_safe: None,
+            completing: false,
         }
     }
 

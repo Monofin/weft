@@ -177,6 +177,18 @@ impl NodeCore {
                 c(1, Value::Unsigned(d.operational_seconds(self.now()))),
             ]),
         ));
+        if let Some(ts) = &self.time_sync {
+            m.push(c(20, ts.to_value()));
+        }
+        if let Some(r) = &self.ota_requestor {
+            m.push(c(21, r.to_value()));
+        }
+        if let Some(icd) = &self.icd {
+            m.push(c(22, icd.to_value()));
+        }
+        if let Some(tls) = &self.tls {
+            m.push(c(30, tls.to_value()));
+        }
         let l = &self.localization;
         m.push(c(
             13,
@@ -285,6 +297,18 @@ impl NodeCore {
             self.diagnostics.reboot_count = d.small(0)?;
             self.diagnostics.operational_before = d.uint(1)?;
             self.diagnostics.saved_hours = self.diagnostics.operational_before / 3600;
+        }
+        if let (Some(v), Some(ts)) = (m.get(20), self.time_sync.as_mut()) {
+            ts.restore(v);
+        }
+        if let (Some(v), Some(r)) = (m.get(21), self.ota_requestor.as_mut()) {
+            r.restore(v);
+        }
+        if let (Some(v), Some(icd)) = (m.get(22), self.icd.as_mut()) {
+            icd.restore(v)?;
+        }
+        if let (Some(v), Some(tls)) = (m.get(30), self.tls.as_mut()) {
+            tls.restore(v)?;
         }
         if let Some(v) = m.get(13) {
             // A value the firmware no longer supports gives way to its

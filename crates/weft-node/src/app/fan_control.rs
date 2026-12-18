@@ -350,6 +350,7 @@ pub struct Fan {
     pub direction: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct FanControl {
     config: Config,
     fan: Fan,

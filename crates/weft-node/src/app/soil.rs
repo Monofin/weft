@@ -96,6 +96,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Soil {
     config: Config,
     value: Option<u8>,

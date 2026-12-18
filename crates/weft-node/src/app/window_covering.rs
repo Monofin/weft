@@ -559,6 +559,7 @@ impl Axis {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowCovering {
     config: Config,
     lift: Axis,
@@ -568,6 +569,9 @@ pub(crate) struct WindowCovering {
     /// bits and LiftMovementReversed follow the features and Mode.
     config_status: u8,
     safety: u16,
+    /// Whether the device follows its thing's reports: the targets too
+    /// are the thing's to report.
+    follows: bool,
 }
 
 const REPORTABLE_CONFIG: u8 = config_status::OPERATIONAL
@@ -588,6 +592,7 @@ impl WindowCovering {
             mode: 0,
             config_status,
             safety: 0,
+            follows: false,
         }
     }
 
@@ -892,6 +897,9 @@ impl Part for WindowCovering {
                 | attr::CURRENT_POSITION_LIFT_PERCENTAGE => self.lift_aware(),
                 attr::CURRENT_POSITION_TILT_PERCENT100THS
                 | attr::CURRENT_POSITION_TILT_PERCENTAGE => self.tilt_aware(),
+                // A following device's targets are those the thing took.
+                attr::TARGET_POSITION_LIFT_PERCENT100THS => self.follows && self.lift_aware(),
+                attr::TARGET_POSITION_TILT_PERCENT100THS => self.follows && self.tilt_aware(),
                 attr::OPERATIONAL_STATUS | attr::CONFIG_STATUS | attr::MODE => true,
                 attr::SAFETY_STATUS
                 | attr::NUMBER_OF_ACTUATIONS_LIFT
@@ -931,6 +939,16 @@ impl Part for WindowCovering {
                 };
                 let p = position(scale)?;
                 self.tracked(out, |s| s.tilt.current = p);
+            }
+            attr::TARGET_POSITION_LIFT_PERCENT100THS => {
+                let p = position(1)?;
+                self.tracked(out, |s| s.lift.target = p);
+                return Ok(());
+            }
+            attr::TARGET_POSITION_TILT_PERCENT100THS => {
+                let p = position(1)?;
+                self.tracked(out, |s| s.tilt.target = p);
+                return Ok(());
             }
             attr::OPERATIONAL_STATUS => {
                 let v = plain(63)? as u8;
@@ -972,6 +990,10 @@ impl Part for WindowCovering {
         }
         out.persist = true;
         Ok(())
+    }
+
+    fn follow_reports(&mut self) {
+        self.follows = true;
     }
 
     fn save(&self) -> Option<Value> {

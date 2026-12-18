@@ -35,6 +35,7 @@ Clusters, Device Library, Standard Namespaces), whatever its scope, as
 | 2026-12-18 (Boolean State Configuration, Smoke CO Alarm, Pump, Operational State, Valve, Door Lock, Closures) | 5,773 (47.6%) | 5,185 | 662 | 510 | 12,131 |
 | 2026-12-18 (mode clusters, EVSE, Water Heater, metering, price, tariff, appliances, filters, vendor clusters) | 6,577 (54.2%) | 4,363 | 662 | 528 | 12,131 |
 | 2026-12-18 (Device Energy Management, Energy Preference) | 6,780 (55.9%) | 4,160 | 662 | 528 | 12,131 |
+| 2026-12-18 (no-optimistic-state guard, Time Synchronization, BDX, Diagnostic Logs, media, network infrastructure, OTA, ICD, cameras, TLS, TCP, Service Area, Zone Management, Ecosystem Information, Network Recovery, remaining device types) | 7,684 (63.3%) | 3,355 | 467 | 624 | 12,131 |
 
 Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi
 transports, and robot vacuums) are still to be done, after the rest.

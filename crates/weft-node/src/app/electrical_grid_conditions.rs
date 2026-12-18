@@ -231,6 +231,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ElectricalGridConditions {
     config: Config,
     local_generation: Option<bool>,

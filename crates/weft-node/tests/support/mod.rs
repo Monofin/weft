@@ -336,6 +336,10 @@ impl Fx {
             diagnostics: Default::default(),
             localization: Default::default(),
             power_source_configuration: false,
+            time_sync: None,
+            ota_requestor: None,
+            ota_provider: None,
+            tls: None,
         };
         let mut v = 100;
         for (id, c) in root_clusters(&core, &cfg, || {

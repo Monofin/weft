@@ -841,6 +841,7 @@ impl Context for Ctx<'_> {
 
 /// The values and behaviour of a set of manufacturer-specific elements on
 /// one cluster.
+#[derive(Clone)]
 pub(crate) struct Store {
     cluster: u32,
     def: &'static ClusterDef,
@@ -1171,6 +1172,7 @@ fn entry_fabric(v: &Value) -> Option<u8> {
 }
 
 /// A manufacturer's own cluster on an endpoint.
+#[derive(Clone)]
 pub(crate) struct VendorPart {
     feature_map: u32,
     store: Store,

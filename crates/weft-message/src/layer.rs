@@ -8,6 +8,14 @@
 //! [`MessageLayer::poll_transmit`] and events for the upper layer from
 //! [`MessageLayer::poll_event`]. Every timer it keeps is one the spec sets:
 //! the MRP retransmission timer and MRP_STANDALONE_ACK_TIMEOUT.
+//!
+//! TCP (4.5, 4.15) goes through the same layer: the driver announces each
+//! connection with [`MessageLayer::add_connection`], feeds its bytes to
+//! [`MessageLayer::receive_stream`], reports its end with
+//! [`MessageLayer::connection_closed`], and carries out what
+//! [`MessageLayer::poll_stream`] asks: framed messages to write and
+//! connections to close. A session is bound to the transport it was
+//! established on (4.13.2.2), and a session over TCP never uses MRP.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -75,6 +83,73 @@ impl ExchangeHandle {
     /// exchange, and nothing can be sent on it (4.10.4: no exchange
     /// state is kept for group messages that need no response).
     pub const GROUP: Self = Self(u64::MAX);
+}
+
+/// A TCP connection in the message layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConnectionHandle(u64);
+
+impl ConnectionHandle {
+    /// A number that names the connection for as long as the layer lives;
+    /// never reused.
+    pub fn id(self) -> u64 {
+        self.0
+    }
+}
+
+/// The size of the Message Length field that precedes each message on a
+/// TCP stream (4.5.1).
+pub const TCP_LENGTH_FIELD_SIZE: usize = 4;
+
+/// The default MAX_TCP_MESSAGE_SIZE of the session parameters (4.13.1):
+/// the largest message, framing excluded, a node takes over TCP unless it
+/// says otherwise.
+pub const DEFAULT_MAX_TCP_MESSAGE_SIZE: usize = 64000;
+
+/// Prefixes a message with its Message Length for a stream (4.5.1): four
+/// octets, little-endian, not counting themselves.
+pub fn frame_for_stream(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TCP_LENGTH_FIELD_SIZE + message.len());
+    out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+    out.extend_from_slice(message);
+    out
+}
+
+/// How a session's messages travel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// UDP datagrams, with MRP for reliability.
+    Udp,
+    /// A TCP connection, which is reliable by itself.
+    Tcp(ConnectionHandle),
+    /// The TCP connection the session ran on has gone. The session is
+    /// kept but carries nothing until the peer reaches it again over a
+    /// new connection (CORE-4.15.1-002).
+    Lost,
+}
+
+/// What the layer asks of the TCP driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamOutput {
+    /// Write these bytes, already framed, to the connection.
+    Send {
+        /// The connection.
+        connection: ConnectionHandle,
+        /// The framed message.
+        data: Vec<u8>,
+    },
+    /// Close the connection.
+    Close {
+        /// The connection.
+        connection: ConnectionHandle,
+    },
+}
+
+struct Connection {
+    peer: SocketAddr,
+    inbound: Vec<u8>,
+    /// When a message last went either way.
+    active: Instant,
 }
 
 /// Initiator or responder, of a session (4.13.2.1, 4.13.3.1) or of an
@@ -146,6 +221,9 @@ enum SessionKind {
 
 struct Session {
     kind: SessionKind,
+    link: Link,
+    /// The largest message the peer takes over TCP.
+    peer_max_tcp: usize,
     peer_address: SocketAddr,
     peer_mrp: MrpParameters,
     session_timestamp: Instant,
@@ -269,6 +347,9 @@ pub enum DropReason {
     /// An unsolicited message the exchange layer does not take
     /// (4.10.5.2), including unregistered protocols (CORE-4.10.3.1-001).
     Unsolicited,
+    /// A message for a session that runs on another transport: a session
+    /// stays on the transport it was established on (4.13.2.2).
+    WrongTransport,
 }
 
 /// A group message delivered to the upper layer, with its Groupcast
@@ -370,6 +451,17 @@ pub enum Event {
         /// The session.
         session: SessionHandle,
     },
+    /// A TCP connection ended (CORE-4.15.2.2-001). The exchanges listed
+    /// are gone (CORE-4.15.2.2-002); of the sessions listed, the
+    /// unsecured ones are gone and the secure ones are [`Link::Lost`].
+    ConnectionClosed {
+        /// The connection.
+        connection: ConnectionHandle,
+        /// The sessions that ran on it.
+        sessions: Vec<SessionHandle>,
+        /// The exchanges that were open on it.
+        exchanges: Vec<ExchangeHandle>,
+    },
     /// A received message was dropped.
     Dropped {
         /// Why.
@@ -402,6 +494,9 @@ pub enum SendError {
     SessionIdInUse,
     /// No operational group key for the group (CORE-4.16.2-002).
     NoGroupKey,
+    /// The session's TCP connection is gone; the peer has to reach the
+    /// session again first (CORE-4.15.1-002).
+    NotConnected,
 }
 
 impl core::fmt::Display for SendError {
@@ -427,6 +522,12 @@ pub struct MessageLayer {
     events: VecDeque<Event>,
     group_keys: Vec<GroupKey>,
     group_peers: PeerTable,
+    /// Added to every retransmission timeout: an intermittently connected
+    /// sender's fast polling interval (CORE-4.12.2.1-005).
+    ack_wait_extra: Duration,
+    connections: HashMap<ConnectionHandle, Connection>,
+    stream: VecDeque<StreamOutput>,
+    max_tcp_message: usize,
 }
 
 impl MessageLayer {
@@ -453,7 +554,271 @@ impl MessageLayer {
             events: VecDeque::new(),
             group_keys: Vec::new(),
             group_peers: PeerTable::new(PeerLimits::default()),
+            connections: HashMap::new(),
+            stream: VecDeque::new(),
+            max_tcp_message: DEFAULT_MAX_TCP_MESSAGE_SIZE,
+            ack_wait_extra: Duration::ZERO,
         }
+    }
+
+    /// Sets what every retransmission timeout is lengthened by: an
+    /// intermittently connected node gives its fast polling interval, as
+    /// an acknowledgement may wait that long to reach it in Active Mode
+    /// (CORE-4.12.2.1-005). Zero for a node that is always listening.
+    pub fn set_ack_wait_extra(&mut self, extra: Duration) {
+        self.ack_wait_extra = extra;
+    }
+
+    /// Datagrams waiting for [`MessageLayer::poll_transmit`].
+    pub fn pending_transmits(&self) -> usize {
+        self.transmits.len()
+    }
+
+    /// The peer address a session sends to.
+    pub fn peer_address(&self, session: SessionHandle) -> Option<SocketAddr> {
+        self.sessions.get(&session).map(|s| s.peer_address)
+    }
+
+    /// Sends one message outside any session and exchange: unsecured, with
+    /// Session ID 0, no Source or Destination Node ID, the next value of
+    /// the Global Unencrypted Message Counter, a fresh Exchange ID with
+    /// the I flag set, and no acknowledgement asked for. A sessionless
+    /// notification such as the ICD Check-In message (Core 9.15.1.3) goes
+    /// this way.
+    pub fn send_sessionless(
+        &mut self,
+        to: SocketAddr,
+        protocol: ProtocolId,
+        opcode: u8,
+        payload: &[u8],
+    ) -> Result<u32, SendError> {
+        let ph = PayloadHeader {
+            initiator: true,
+            reliable: false,
+            ack: None,
+            opcode,
+            exchange_id: self.next_exchange_id,
+            protocol,
+        };
+        let mut plain = Vec::with_capacity(8 + payload.len());
+        ph.encode(&mut plain);
+        plain.extend_from_slice(payload);
+        if 8 + plain.len() > MAX_UDP_MESSAGE_SIZE {
+            return Err(SendError::TooLarge);
+        }
+        self.next_exchange_id = self.next_exchange_id.wrapping_add(1);
+        let counter = self.unencrypted_counter.advance().value;
+        let h = MessageHeader {
+            session_id: 0,
+            session_type: SessionType::Unicast,
+            privacy: false,
+            control: false,
+            counter,
+            source: None,
+            destination: Destination::None,
+        };
+        self.transmits.push_back(Transmit {
+            to,
+            data: encode_unsecured(&h, &plain),
+        });
+        Ok(counter)
+    }
+
+    // ----- TCP connections (4.5, 4.15) ---------------------------------------
+
+    /// Sets the largest message, framing excluded, this node takes over
+    /// TCP (4.15.2.3). It applies to TCP only: UDP keeps its own limit
+    /// (CORE-4.15.2.3-002).
+    pub fn set_max_tcp_message_size(&mut self, size: usize) {
+        self.max_tcp_message = size;
+    }
+
+    /// The largest message this node takes over TCP.
+    pub fn max_tcp_message_size(&self) -> usize {
+        self.max_tcp_message
+    }
+
+    /// Records the largest message the peer of `session` takes over TCP,
+    /// from its MAX_TCP_MESSAGE_SIZE session parameter.
+    pub fn set_peer_max_tcp_message_size(&mut self, session: SessionHandle, size: usize) {
+        if let Some(s) = self.sessions.get_mut(&session) {
+            s.peer_max_tcp = size;
+        }
+    }
+
+    /// A TCP connection to or from `peer` is up: one the driver accepted
+    /// or one it made.
+    pub fn add_connection(&mut self, peer: SocketAddr, now: Instant) -> ConnectionHandle {
+        let c = ConnectionHandle(self.handle());
+        self.connections.insert(
+            c,
+            Connection {
+                peer,
+                inbound: Vec::new(),
+                active: now,
+            },
+        );
+        c
+    }
+
+    /// Closes the connection no session uses that has been quiet longest,
+    /// to make room (CORE-4.15.2.2-006). Whether there was one.
+    pub fn reap_unused_connection(&mut self, now: Instant) -> bool {
+        let victim = self
+            .connections
+            .iter()
+            .filter(|(h, _)| !self.connection_in_use(**h))
+            .min_by_key(|(h, c)| (c.active, **h))
+            .map(|(h, _)| *h);
+        match victim {
+            Some(h) => {
+                self.close_connection(h, now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The peer at the other end of a connection.
+    pub fn connection_peer(&self, connection: ConnectionHandle) -> Option<SocketAddr> {
+        self.connections.get(&connection).map(|c| c.peer)
+    }
+
+    /// The connections that are up.
+    pub fn connections(&self) -> impl Iterator<Item = ConnectionHandle> + '_ {
+        self.connections.keys().copied()
+    }
+
+    /// Whether any session or exchange still uses the connection: one
+    /// that does not can be reaped (CORE-4.15.2.2-006).
+    pub fn connection_in_use(&self, connection: ConnectionHandle) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.link == Link::Tcp(connection))
+    }
+
+    /// How a session's messages travel.
+    pub fn session_link(&self, session: SessionHandle) -> Option<Link> {
+        self.sessions.get(&session).map(|s| s.link)
+    }
+
+    /// Puts a session on a transport: a session established over an
+    /// unsecured session stays on that session's transport (4.13.2.2).
+    pub fn set_session_link(&mut self, session: SessionHandle, link: Link) {
+        if let Some(s) = self.sessions.get_mut(&session) {
+            s.link = link;
+        }
+    }
+
+    /// The largest message, its header and MIC included, a session can
+    /// carry: the UDP limit, or what the peer takes over TCP.
+    pub fn max_message_size(&self, session: SessionHandle) -> Option<usize> {
+        let s = self.sessions.get(&session)?;
+        Some(match s.link {
+            Link::Udp => MAX_UDP_MESSAGE_SIZE,
+            Link::Tcp(_) | Link::Lost => s.peer_max_tcp,
+        })
+    }
+
+    /// Bytes arrived on a connection. Each whole message is processed as
+    /// it completes (4.7.2). A Message Length beyond what this node takes
+    /// closes the connection (CORE-4.15.2.3-001).
+    pub fn receive_stream(&mut self, connection: ConnectionHandle, data: &[u8], now: Instant) {
+        let Some(c) = self.connections.get_mut(&connection) else {
+            return;
+        };
+        c.inbound.extend_from_slice(data);
+        c.active = now;
+        loop {
+            let Some(c) = self.connections.get_mut(&connection) else {
+                return;
+            };
+            let peer = c.peer;
+            if c.inbound.len() < TCP_LENGTH_FIELD_SIZE {
+                return;
+            }
+            let mut len = [0u8; TCP_LENGTH_FIELD_SIZE];
+            len.copy_from_slice(&c.inbound[..TCP_LENGTH_FIELD_SIZE]);
+            let len = u32::from_le_bytes(len) as usize;
+            if len > self.max_tcp_message {
+                // The message is never read, so its exchange is unknown
+                // and no Status Report can be addressed to it.
+                self.dropped(DropReason::TooLarge, peer);
+                self.close_connection(connection, now);
+                return;
+            }
+            if c.inbound.len() < TCP_LENGTH_FIELD_SIZE + len {
+                return;
+            }
+            let message: Vec<u8> = c
+                .inbound
+                .drain(..TCP_LENGTH_FIELD_SIZE + len)
+                .skip(TCP_LENGTH_FIELD_SIZE)
+                .collect();
+            self.process(&message, peer, None, Some(connection), now);
+        }
+    }
+
+    /// Closes a connection from this side, for example one no session
+    /// uses any more (CORE-4.15.2.2-006): the driver is asked to close it,
+    /// and the upper layer hears of it as of a connection the peer closed.
+    pub fn close_connection(&mut self, connection: ConnectionHandle, now: Instant) {
+        self.connection_closed(connection, now);
+    }
+
+    /// The connection has ended: the peer closed it, or it broke. This
+    /// side's end is closed too (CORE-4.15.2.2-001), the exchanges on it
+    /// end (CORE-4.15.2.2-002), unsecured sessions on it go, and secure
+    /// sessions on it are kept as [`Link::Lost`] (CORE-4.15.1-002). The
+    /// upper layer hears of it in [`Event::ConnectionClosed`].
+    pub fn connection_closed(&mut self, connection: ConnectionHandle, _now: Instant) {
+        if self.connections.remove(&connection).is_none() {
+            return;
+        }
+        self.stream.push_back(StreamOutput::Close { connection });
+        let mut sessions: Vec<SessionHandle> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.link == Link::Tcp(connection))
+            .map(|(h, _)| *h)
+            .collect();
+        sessions.sort();
+        let mut exchanges: Vec<ExchangeHandle> = self
+            .exchanges
+            .iter()
+            .filter(|(_, e)| sessions.contains(&e.session))
+            .map(|(h, _)| *h)
+            .collect();
+        exchanges.sort();
+        for x in &exchanges {
+            self.drop_exchange(*x);
+        }
+        for h in &sessions {
+            let unsecured = matches!(
+                self.sessions.get(h).map(|s| &s.kind),
+                Some(SessionKind::Unsecured(_))
+            );
+            if unsecured {
+                self.remove_session(*h);
+            } else if let Some(s) = self.sessions.get_mut(h) {
+                s.link = Link::Lost;
+            }
+        }
+        self.events.push_back(Event::ConnectionClosed {
+            connection,
+            sessions,
+            exchanges,
+        });
+    }
+
+    /// The next thing for the TCP driver to do.
+    pub fn poll_stream(&mut self) -> Option<StreamOutput> {
+        self.stream.pop_front()
+    }
+
+    /// Whether [`MessageLayer::poll_stream`] has something.
+    pub fn has_stream_output(&self) -> bool {
+        !self.stream.is_empty()
     }
 
     /// Sets the size of the Group Peer State table. Records already made
@@ -548,6 +913,28 @@ impl MessageLayer {
         peer_mrp: MrpParameters,
         now: Instant,
     ) -> SessionHandle {
+        self.open_unsecured(peer_address, Link::Udp, peer_mrp, now)
+    }
+
+    /// Opens an unsecured session as its initiator over TCP connection
+    /// `connection`: the session established on it stays on it
+    /// (4.13.2.2). `None` if there is no such connection.
+    pub fn open_unsecured_session_over(
+        &mut self,
+        connection: ConnectionHandle,
+        now: Instant,
+    ) -> Option<SessionHandle> {
+        let peer = self.connections.get(&connection)?.peer;
+        Some(self.open_unsecured(peer, Link::Tcp(connection), MrpParameters::default(), now))
+    }
+
+    fn open_unsecured(
+        &mut self,
+        peer_address: SocketAddr,
+        link: Link,
+        peer_mrp: MrpParameters,
+        now: Instant,
+    ) -> SessionHandle {
         let eph = loop {
             let mut b = [0u8; 8];
             self.drbg.generate(&mut b, &[]);
@@ -570,6 +957,8 @@ impl MessageLayer {
             h,
             Session {
                 kind,
+                link,
+                peer_max_tcp: DEFAULT_MAX_TCP_MESSAGE_SIZE,
                 peer_address,
                 peer_mrp,
                 session_timestamp: now,
@@ -606,6 +995,8 @@ impl MessageLayer {
             h,
             Session {
                 kind: SessionKind::Secure(Box::new(secure)),
+                link: Link::Udp,
+                peer_max_tcp: DEFAULT_MAX_TCP_MESSAGE_SIZE,
                 peer_address,
                 peer_mrp,
                 session_timestamp: now,
@@ -689,6 +1080,9 @@ impl MessageLayer {
     /// Exchange ID (CORE-4.10.2-001, CORE-4.10.2-003, CORE-4.10.4-001).
     pub fn new_exchange(&mut self, session: SessionHandle) -> Result<ExchangeHandle, SendError> {
         let s = self.sessions.get(&session).ok_or(SendError::NoSession)?;
+        if s.link == Link::Lost {
+            return Err(SendError::NotConnected);
+        }
         if matches!(s.kind, SessionKind::Secure(_)) {
             let open = self
                 .exchanges
@@ -758,9 +1152,14 @@ impl MessageLayer {
             .sessions
             .get_mut(&session)
             .ok_or(SendError::NoSession)?;
+        // The UDP limit (CORE-4.4.4-001), or over TCP what the peer takes.
+        let limit = match s.link {
+            Link::Udp => MAX_UDP_MESSAGE_SIZE,
+            Link::Tcp(_) | Link::Lost => s.peer_max_tcp,
+        };
         let (data, counter) = match &mut s.kind {
             SessionKind::Unsecured(u) => {
-                if 16 + plain.len() > MAX_UDP_MESSAGE_SIZE {
+                if 16 + plain.len() > limit {
                     return Err(SendError::TooLarge);
                 }
                 // CORE-4.6.6-001
@@ -784,7 +1183,7 @@ impl MessageLayer {
                 if sec.expired {
                     return Err(SendError::KeyExpired);
                 }
-                if 8 + plain.len() + 16 > MAX_UDP_MESSAGE_SIZE {
+                if 8 + plain.len() + 16 > limit {
                     return Err(SendError::TooLarge);
                 }
                 // CORE-4.6.6-002
@@ -834,6 +1233,36 @@ impl MessageLayer {
         if e.retransmission.is_some() {
             return Err(SendError::ReliablePending);
         }
+        let session = e.session;
+        let link = self
+            .sessions
+            .get(&session)
+            .ok_or(SendError::NoSession)?
+            .link;
+        if let Link::Tcp(connection) = link {
+            // TCP is reliable by itself: no R flag, no acknowledgements,
+            // no retransmission (CORE-4.12.4-002, CORE-4.15-001).
+            let ph = PayloadHeader {
+                initiator: e.role == Role::Initiator,
+                reliable: false,
+                ack: None,
+                opcode: msg.opcode,
+                exchange_id: e.id,
+                protocol: msg.protocol,
+            };
+            let (data, _, _) = self.encode(session, &ph, msg.payload, now)?;
+            if let Some(c) = self.connections.get_mut(&connection) {
+                c.active = now;
+            }
+            self.stream.push_back(StreamOutput::Send {
+                connection,
+                data: frame_for_stream(&data),
+            });
+            return Ok(());
+        }
+        if link == Link::Lost {
+            return Err(SendError::NotConnected);
+        }
         let ph = PayloadHeader {
             initiator: e.role == Role::Initiator,
             reliable: msg.reliable,
@@ -842,11 +1271,10 @@ impl MessageLayer {
             exchange_id: e.id,
             protocol: msg.protocol,
         };
-        let session = e.session;
         let (data, to, counter) = self.encode(session, &ph, msg.payload, now)?;
         if msg.reliable {
             let interval = self.interval(session, now);
-            let deadline = now + backoff(interval, 0, self.random_unit());
+            let deadline = now + backoff(interval, 0, self.random_unit()) + self.ack_wait_extra;
             let e = self.exchanges.get_mut(&exchange).expect("checked above");
             e.retransmission = Some(Retransmission {
                 counter,
@@ -996,7 +1424,8 @@ impl MessageLayer {
                 continue;
             }
             let interval = self.interval(session, now);
-            let deadline = now + backoff(interval, send_count, self.random_unit());
+            let deadline =
+                now + backoff(interval, send_count, self.random_unit()) + self.ack_wait_extra;
             let r = self
                 .exchanges
                 .get_mut(&h)
@@ -1031,6 +1460,19 @@ impl MessageLayer {
         if data.len() > max_received_size(&from) {
             return self.dropped(DropReason::TooLarge, from);
         }
+        self.process(data, from, to, None, now);
+    }
+
+    /// Message reception (4.7.2) of one message, from a datagram (`via`
+    /// `None`) or from a TCP connection.
+    fn process(
+        &mut self,
+        data: &[u8],
+        from: SocketAddr,
+        to: Option<IpAddr>,
+        via: Option<ConnectionHandle>,
+        now: Instant,
+    ) {
         // Step 1: validity checks.
         let fixed = match FixedHeader::parse(data).and_then(|f| f.check_addressing().map(|()| f)) {
             Ok(f) => f,
@@ -1038,18 +1480,23 @@ impl MessageLayer {
         };
         // Steps 2 and 3: security, then counter processing.
         let (session, header, payload, duplicate) = if fixed.is_unsecured() {
-            match self.receive_unsecured(data, fixed, from, now) {
+            match self.receive_unsecured(data, fixed, from, via, now) {
                 Ok(v) => v,
                 Err(r) => return self.dropped(r, from),
             }
         } else if fixed.session_type() == SessionType::Group {
+            if via.is_some() {
+                // Group messages are multicast datagrams only.
+                return self.dropped(DropReason::WrongTransport, from);
+            }
             return self.receive_group(data, fixed, from, to);
         } else {
-            match self.receive_secure(data, fixed) {
+            match self.receive_secure(data, fixed, via) {
                 Ok(v) => v,
                 Err(r) => return self.dropped(r, from),
             }
         };
+        let stream = via.is_some();
         let (ph, at) = match PayloadHeader::decode(&payload) {
             Ok(v) => v,
             Err(e) => return self.dropped(DropReason::Invalid(e), from),
@@ -1067,8 +1514,10 @@ impl MessageLayer {
             .exchange_index
             .get(&(session, ph.exchange_id, our_role))
             .copied();
-        // Received acknowledgement processing (4.12.5.2.1).
-        if let Some(acked) = ph.ack {
+        // Received acknowledgement processing (4.12.5.2.1); over TCP
+        // there is no MRP to acknowledge (CORE-4.15-001).
+        let reliable = ph.reliable && !stream;
+        if let Some(acked) = ph.ack.filter(|_| !stream) {
             self.process_ack(session, matched, acked, now);
         }
         let standalone_ack =
@@ -1089,7 +1538,7 @@ impl MessageLayer {
                     false,
                 )
             }
-            None if ph.reliable => (
+            None if reliable => (
                 Some(self.create_exchange(session, ph.exchange_id, our_role)),
                 false,
                 true,
@@ -1097,7 +1546,7 @@ impl MessageLayer {
             None => (None, false, false),
         };
         // Standalone acknowledgement processing (4.12.5.2.2).
-        if ph.reliable {
+        if reliable {
             let ex = exchange.expect("an exchange exists for every reliable message");
             if duplicate || ephemeral {
                 // An immediate standalone ack, for duplicates too
@@ -1200,6 +1649,7 @@ impl MessageLayer {
         data: &[u8],
         fixed: FixedHeader,
         from: SocketAddr,
+        via: Option<ConnectionHandle>,
         now: Instant,
     ) -> Result<(SessionHandle, MessageHeader, Vec<u8>, bool), DropReason> {
         if fixed.privacy() {
@@ -1222,9 +1672,13 @@ impl MessageLayer {
         });
         let session = match (found, header.source) {
             (Some(h), _) => h,
-            (None, Some(src)) => self.new_unsecured_responder(src, from, now),
+            (None, Some(src)) => self.new_unsecured_responder(src, from, via, now),
             (None, None) => return Err(DropReason::NoUnsecuredSession),
         };
+        let expected = via.map_or(Link::Udp, Link::Tcp);
+        if self.sessions[&session].link != expected {
+            return Err(DropReason::WrongTransport);
+        }
         let s = self.sessions.get_mut(&session).expect("present");
         let SessionKind::Unsecured(u) = &mut s.kind else {
             unreachable!("unsecured")
@@ -1243,6 +1697,7 @@ impl MessageLayer {
         &mut self,
         eph: u64,
         from: SocketAddr,
+        via: Option<ConnectionHandle>,
         now: Instant,
     ) -> SessionHandle {
         let responders: Vec<(SessionHandle, Instant)> = self
@@ -1274,6 +1729,8 @@ impl MessageLayer {
             h,
             Session {
                 kind,
+                link: via.map_or(Link::Udp, Link::Tcp),
+                peer_max_tcp: DEFAULT_MAX_TCP_MESSAGE_SIZE,
                 peer_address: from,
                 peer_mrp: MrpParameters::default(),
                 session_timestamp: now,
@@ -1403,6 +1860,7 @@ impl MessageLayer {
         &mut self,
         data: &[u8],
         fixed: FixedHeader,
+        via: Option<ConnectionHandle>,
     ) -> Result<(SessionHandle, MessageHeader, Vec<u8>, bool), DropReason> {
         let session = *self
             .secure_by_local_id
@@ -1424,7 +1882,22 @@ impl MessageLayer {
             crate::security::OpenError::Frame(f) => DropReason::Invalid(f),
             _ => DropReason::SecurityFailed,
         })?;
+        // A session stays on its transport (4.13.2.2). A TCP session whose
+        // connection went is reached again by an authentic, new message
+        // over a new connection (CORE-4.15.1-002); a replay never moves it.
+        let ok = match (s.link, via) {
+            (Link::Udp, None) => true,
+            (Link::Tcp(c), Some(v)) if c == v => true,
+            (Link::Tcp(_) | Link::Lost, Some(_)) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(DropReason::WrongTransport);
+        }
         let duplicate = sec.reception.check_and_record(opened.header.counter);
+        if let (Some(v), false) = (via, duplicate) {
+            s.link = Link::Tcp(v);
+        }
         Ok((session, opened.header, opened.payload, duplicate))
     }
 }

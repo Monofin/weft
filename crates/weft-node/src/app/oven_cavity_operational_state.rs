@@ -95,6 +95,7 @@ fn phases_allowed(v: &Value) -> bool {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct OvenCavity {
     base: OperationalState,
     config: Config,
@@ -165,19 +166,22 @@ impl Part for OvenCavity {
         self.base.restore(saved)
     }
 
-    fn undo_point(&self, now: u64) -> Option<Value> {
-        self.base.undo_point(now)
+    fn keeps(&self, command: u32) -> bool {
+        self.base.keeps(command)
     }
 
-    fn command_failed(
-        &mut self,
-        command: u32,
-        before: &Value,
-        after: &Value,
-        now: u64,
-        out: &mut Out,
-    ) {
-        self.base.command_failed(command, before, after, now, out)
+    fn base(&self) -> Option<u32> {
+        Some(os::ID)
+    }
+
+    fn keep_pending(&mut self, ran: &dyn Part) {
+        if let Some(r) = ran.as_any().downcast_ref::<Self>() {
+            self.base.keep_pending(&r.base);
+        }
+    }
+
+    fn command_failed(&mut self, command: u32, now: u64, out: &mut Out) {
+        self.base.command_failed(command, now, out)
     }
 }
 

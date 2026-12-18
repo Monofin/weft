@@ -476,6 +476,7 @@ fn unit_range_ok(unit: u8, r: Option<(i16, i16)>) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct ClosureDimension {
     config: Config,
     current: Option<DimensionState>,

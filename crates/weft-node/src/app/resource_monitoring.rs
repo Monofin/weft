@@ -342,6 +342,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ResourceMonitoring {
     config: Config,
     condition: u8,
@@ -590,27 +591,10 @@ impl Part for ResourceMonitoring {
         Ok(())
     }
 
-    fn undo_point(&self, _now: u64) -> Option<Value> {
-        Some(Value::Structure(vec![ctx(
-            0,
-            super::opt_u(self.last_changed),
-        )]))
-    }
-
-    /// The thing failed a reset: LastChangedTime goes back.
-    fn command_failed(
-        &mut self,
-        _command: u32,
-        before: &Value,
-        _after: &Value,
-        _now: u64,
-        out: &mut Out,
-    ) {
-        if let Some(v) =
-            crate::fields::get(before, 0).and_then(|v| Self::last_changed_value(v).ok())
-        {
-            self.set_last_changed(v, out);
-        }
+    /// LastChangedTime is the node's to stamp, once the thing has
+    /// reset its resource.
+    fn keeps(&self, command: u32) -> bool {
+        command == cmd::RESET_CONDITION
     }
 }
 

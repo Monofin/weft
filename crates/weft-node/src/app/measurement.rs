@@ -319,6 +319,7 @@ fn reading(v: &Value) -> Result<Option<i32>, Status> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Measurement {
     config: Config,
     value: Option<i32>,

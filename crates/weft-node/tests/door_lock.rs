@@ -3007,22 +3007,25 @@ fn a_door_lock_needs_acl_extensions() {
 
 // ----- a bridged lock's thing failing -------------------------------------
 
-// On a lock that follows its thing, a command the thing fails is undone:
-// a credential set or cleared goes back, told by a LockUserChange event,
-// and a lock operation is a LockOperationError whose user is not used
-// up; a later change at the lock is not taken for the failed command.
+// On a lock that follows its thing, a command the thing fails changes
+// nothing: a credential set or cleared is not, no LockUserChange tells of
+// it, and a lock operation is a LockOperationError whose user is not used
+// up; a later change at the lock is not taken for the failed command. A
+// command the thing takes changes the database once it completes.
 // req: APP-5.2.10.10.5-182, APP-5.2.11.1.1-024, APP-5.2.11.1.1-025, APP-5.2.11.1.1-039, APP-5.2.11.1.1-040, APP-5.2.11.1.1-041, APP-5.2.6.4.6-048
 #[test]
-fn a_command_the_thing_fails_is_undone() {
+fn a_command_the_thing_fails_changes_nothing() {
     let mut t = setup_with(device(keypad()).following_reports());
     t.report(attr::LOCK_STATE, u(lock_state::LOCKED.into()));
     t.add_user(1, Some(user_type::DISPOSABLE));
     let (a, c, n) = (t.a, t.c, t.n);
     let run = |t: &mut T, command: u32, fields: Value, response: Option<u32>| {
+        let changes = t.events(event::LOCK_USER_CHANGE).len();
         let i =
             t.w.start_invoke_timed_at(a, c, n, dl::ID, command, fields, response);
         let cmds = t.w.node.take_commands();
         assert_eq!(cmds.len(), 1);
+        assert_eq!(t.events(event::LOCK_USER_CHANGE).len(), changes);
         let now = t.w.now;
         assert!(
             t.w.node
@@ -3033,6 +3036,7 @@ fn a_command_the_thing_fails_is_undone() {
             matches!(e, weft_im::engine::client::ClientEvent::InvokeResponse(_, ref r) if support::status(r).status == Status::FAILURE)
         });
         assert!(failed);
+        assert_eq!(t.events(event::LOCK_USER_CHANGE).len(), changes);
     };
     let set = st(vec![
         (0, u(data_operation::ADD.into())),
@@ -3053,11 +3057,6 @@ fn a_command_the_thing_fails_is_undone() {
         st(vec![(0, cred(credential::PIN, 1))]),
     ));
     assert_eq!(field(&r, 0), Value::Bool(false));
-    let ch = t.last(event::LOCK_USER_CHANGE);
-    assert_eq!(field(&ch, 0), u(data_type::PIN.into()));
-    assert_eq!(field(&ch, 1), u(data_operation::CLEAR.into()));
-    assert_eq!(field(&ch, 2), u(source::UNSPECIFIED.into()));
-    assert_eq!(field(&ch, 6), u(1));
     // Taken this time.
     let i = t.w.start_invoke_timed_at(
         a,
@@ -3069,12 +3068,22 @@ fn a_command_the_thing_fails_is_undone() {
         Some(cmd::SET_CREDENTIAL_RESPONSE),
     );
     let cmds = t.w.node.take_commands();
+    // Nothing yet: the thing has not taken it.
+    let r = ok(t.call(
+        cmd::GET_CREDENTIAL_STATUS,
+        st(vec![(0, cred(credential::PIN, 1))]),
+    ));
+    assert_eq!(field(&r, 0), Value::Bool(false));
     let now = t.w.now;
     t.w.node
         .complete_command(cmds[0].1.ticket, Ok(()), now)
         .unwrap();
     assert!(!t.w.events_of(a, i).is_empty());
-    // A clear the thing fails: the credential is back.
+    let ch = t.last(event::LOCK_USER_CHANGE);
+    assert_eq!(field(&ch, 0), u(data_type::PIN.into()));
+    assert_eq!(field(&ch, 1), u(data_operation::ADD.into()));
+    assert_eq!(field(&ch, 6), u(1));
+    // A clear the thing fails: the credential stays.
     run(
         &mut t,
         cmd::CLEAR_CREDENTIAL,
@@ -3143,4 +3152,211 @@ fn the_configuration_register_tells_the_defaults() {
     c.default_configuration_register = Some(0xFFFF);
     let mut t = setup(c);
     assert_eq!(t.rd(attr::DEFAULT_CONFIGURATION_REGISTER), u(0b0000_0111));
+}
+
+// A ProgrammingPIN set up for an administrator's fabric: that fabric may
+// modify it as the programming user, keeping it its creator and becoming
+// its last modifier, with a LockUserChange; another fabric may not.
+// req: APP-5.2.10.10.5-127, APP-5.2.10.10.5-128, APP-5.2.10.10.5-129
+#[test]
+fn the_programming_pin_is_modified_by_its_fabric() {
+    let modify = data_operation::MODIFY;
+    let set = |t: &mut T, code: &[u8]| {
+        t.set_cred(
+            modify,
+            credential::PROGRAMMING_PIN,
+            0,
+            code,
+            None,
+            None,
+            Some(user_type::PROGRAMMING),
+        )
+    };
+    let status = |t: &mut T| {
+        ok(t.call(
+            cmd::GET_CREDENTIAL_STATUS,
+            st(vec![(0, cred(credential::PROGRAMMING_PIN, 0))]),
+        ))
+    };
+    // Set up for a fabric not this one.
+    let mut c = keypad();
+    c.programming_pin_creator = Some(2);
+    let mut t = setup(c);
+    assert_eq!(field(&set(&mut t, b"8888"), 0), u(INVALID));
+    assert_eq!(field(&status(&mut t), 2), u(2));
+    assert!(t.events(event::LOCK_USER_CHANGE).is_empty());
+    // Set up for this one.
+    let mut c = keypad();
+    c.programming_pin_creator = Some(1);
+    let mut t = setup(c);
+    let who = Some((1, t.admin));
+    assert_eq!(field(&set(&mut t, b"8888"), 0), u(0));
+    assert_eq!(field(&status(&mut t), 2), u(1));
+    assert_eq!(field(&status(&mut t), 3), u(1));
+    assert_eq!(
+        t.last(event::LOCK_USER_CHANGE),
+        user_change(data_type::PROGRAMMING_CODE, modify, None, who, None)
+    );
+    // The new code is the one the keypad takes as the programming user's.
+    assert!(t.effects().contains(&DoorLockEffect::CredentialSet {
+        kind: credential::PROGRAMMING_PIN,
+        index: 0,
+        user: None,
+        data: b"8888".to_vec(),
+    }));
+    // A creator without a ProgrammingPIN, or out of range, does not build.
+    let mut c = keypad();
+    c.programming_pin = None;
+    c.programming_pin_creator = Some(1);
+    assert!(world().node.device(device(c)).is_err());
+    let mut c = keypad();
+    c.programming_pin_creator = Some(0);
+    assert!(world().node.device(device(c)).is_err());
+}
+
+// An Aliro step-up: the new endpoint key joins the issuer key's user as
+// an evictable key, with a LockUserChange of source Aliro; when the
+// user's slots are full one of its evictable keys makes room, and with
+// none to evict no key is added. A lock operation the step-up made
+// names the new key, or the issuer key when none was added.
+// req: APP-5.2.6.4.6-013, APP-5.2.6.4.6-014, APP-5.2.6.4.6-015, APP-5.2.6.4.6-016, APP-5.2.6.4.6-017, APP-5.2.6.4.6-018
+#[test]
+fn an_aliro_step_up_adds_an_endpoint_key() {
+    let mut c = keypad();
+    c.aliro = Some(dl::Aliro {
+        group_sub_identifier: [1; 16],
+        expedited_versions: vec![],
+        issuer_keys: 1,
+        endpoint_keys: 2,
+        ble_uwb: None,
+    });
+    let mut t = setup(c);
+    let issuer = credential::ALIRO_CREDENTIAL_ISSUER_KEY;
+    let evictable = credential::ALIRO_EVICTABLE_ENDPOINT_KEY;
+    let keys = data_type::ALIRO_EVICTABLE_ENDPOINT_KEY;
+    let aliro = source::ALIRO;
+    t.add_user(1, None);
+    let r = t.set_cred(data_operation::ADD, issuer, 1, &key(1), Some(1), None, None);
+    assert_eq!(field(&r, 0), u(0));
+    t.effects();
+    let changes = |t: &T| t.events(event::LOCK_USER_CHANGE).len();
+    let before = changes(&t);
+    // The device returned no "matter1" element: no key, and the
+    // operation names the issuer key.
+    t.activity(Activity::AliroStepUp {
+        issuer: 1,
+        key: None,
+        operation: Some(operation::UNLOCK),
+    })
+    .unwrap();
+    assert_eq!(changes(&t), before);
+    assert_eq!(
+        t.last(event::LOCK_OPERATION),
+        lock_event(
+            operation::UNLOCK,
+            aliro,
+            Some(1),
+            None,
+            creds(&[(issuer, 1)])
+        )
+    );
+    // With a key: added for user 1, and the operation names it.
+    t.activity(Activity::AliroStepUp {
+        issuer: 1,
+        key: Some(key(2)),
+        operation: Some(operation::LOCK),
+    })
+    .unwrap();
+    assert_eq!(
+        t.events(event::LOCK_USER_CHANGE)[before].1,
+        local_change(keys, data_operation::ADD, aliro, Some(1), Some(1))
+    );
+    assert_eq!(
+        t.last(event::LOCK_OPERATION),
+        lock_event(
+            operation::LOCK,
+            aliro,
+            Some(1),
+            None,
+            creds(&[(evictable, 1)])
+        )
+    );
+    assert_eq!(t.lock_state(), u(lock_state::LOCKED.into()));
+    assert!(t.effects().contains(&DoorLockEffect::CredentialSet {
+        kind: evictable,
+        index: 1,
+        user: Some(1),
+        data: key(2),
+    }));
+    assert_eq!(
+        field(&t.get_user(1), 6),
+        creds(&[(issuer, 1), (evictable, 1)])
+    );
+    // The user's two slots are full: the old evictable key makes room.
+    t.activity(Activity::AliroStepUp {
+        issuer: 1,
+        key: Some(key(3)),
+        operation: None,
+    })
+    .unwrap();
+    let ev = t.events(event::LOCK_USER_CHANGE);
+    assert_eq!(
+        ev[ev.len() - 2].1,
+        local_change(keys, data_operation::CLEAR, aliro, Some(1), Some(1))
+    );
+    assert_eq!(
+        ev[ev.len() - 1].1,
+        local_change(keys, data_operation::ADD, aliro, Some(1), Some(1))
+    );
+    let r = ok(t.call(
+        cmd::GET_CREDENTIAL_STATUS,
+        st(vec![(0, cred(evictable, 1))]),
+    ));
+    assert_eq!(field(&r, 5), Value::Bytes(key(3)));
+    assert!(t.effects().contains(&DoorLockEffect::CredentialCleared {
+        kind: evictable,
+        index: 1,
+    }));
+    // A non-evictable key in its place: full, and nothing to evict.
+    assert_eq!(
+        t.status(cmd::CLEAR_CREDENTIAL, st(vec![(0, cred(evictable, 1))])),
+        Status::SUCCESS
+    );
+    let r = t.set_cred(
+        data_operation::ADD,
+        credential::ALIRO_NON_EVICTABLE_ENDPOINT_KEY,
+        1,
+        &key(4),
+        Some(1),
+        None,
+        None,
+    );
+    assert_eq!(field(&r, 0), u(0));
+    let before = changes(&t);
+    t.activity(Activity::AliroStepUp {
+        issuer: 1,
+        key: Some(key(5)),
+        operation: Some(operation::UNLOCK),
+    })
+    .unwrap();
+    assert_eq!(changes(&t), before);
+    assert_eq!(
+        t.last(event::LOCK_OPERATION),
+        lock_event(
+            operation::UNLOCK,
+            aliro,
+            Some(1),
+            None,
+            creds(&[(issuer, 1)])
+        )
+    );
+    // An issuer key the lock does not have.
+    assert!(
+        t.activity(Activity::AliroStepUp {
+            issuer: 2,
+            key: None,
+            operation: None,
+        })
+        .is_err()
+    );
 }

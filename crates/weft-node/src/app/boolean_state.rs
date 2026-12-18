@@ -79,6 +79,7 @@ pub struct Config {
     pub state: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct BooleanState {
     config: Config,
     state: bool,

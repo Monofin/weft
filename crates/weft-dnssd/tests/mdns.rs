@@ -417,6 +417,7 @@ fn txt_answer_brings_srv_and_addresses() {
 
 /// RFC 6762, 6: an answer of unique records only goes at once, and the
 /// same record is not multicast twice within a second.
+// req: CORE-13.6.6-001
 #[test]
 fn unique_answers_and_rate_limit() {
     let (mut l, _) = published();

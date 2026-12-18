@@ -20,8 +20,8 @@ use weft_im::model::event::EventLog;
 use weft_im::*;
 use weft_message::layer::MAX_UDP_MESSAGE_SIZE;
 use weft_message::{
-    Establishment, Event, ExchangeHandle, MessageLayer, MrpParameters, Outgoing, ProtocolId,
-    SessionHandle,
+    ConnectionHandle, Establishment, Event, ExchangeHandle, MessageLayer, MrpParameters, Outgoing,
+    ProtocolId, SessionHandle, StreamOutput,
 };
 use weft_node::clusters::{general_commissioning as gc, operational_credentials as oc};
 use weft_node::factory::FactoryData;
@@ -89,8 +89,13 @@ impl Transport<ExchangeHandle, SessionHandle> for Glue<'_> {
     fn close(&mut self, x: ExchangeHandle) {
         self.sm.layer().close_exchange(x, self.now);
     }
-    fn max_payload(&self, _: ExchangeHandle) -> usize {
-        MAX_UDP_MESSAGE_SIZE - 52
+    fn max_payload(&self, x: ExchangeHandle) -> usize {
+        // Over TCP, what the peer takes less the same headers.
+        let l = self.sm.message_layer();
+        l.exchange_session(x)
+            .filter(|s| matches!(l.session_link(*s), Some(weft_message::Link::Tcp(_))))
+            .and_then(|s| l.max_message_size(s))
+            .map_or(MAX_UDP_MESSAGE_SIZE - 52, |m| m - 52)
     }
 }
 
@@ -111,6 +116,7 @@ impl Admin {
     fn new(n: u16, now: Instant) -> Self {
         let mut layer = MessageLayer::new(Drbg::new(format!("admin {n}").as_bytes()));
         layer.register_protocol(ProtocolId::INTERACTION_MODEL);
+        layer.register_protocol(ProtocolId::BDX);
         let mut sm = SessionManager::new(layer, SessionParameters::local());
         sm.set_chain_time(ChainTime::Trusted(AT));
         let (log, _) = EventLog::new(0, 1, 1024);
@@ -232,6 +238,10 @@ pub struct World {
     pub drop_opcode: Option<u8>,
     /// The node's configuration, kept across restarts.
     pub config: NodeConfig,
+    /// TCP connections: the admin, its end, the node's end.
+    pub tcp: Vec<(usize, ConnectionHandle, ConnectionHandle)>,
+    /// Every framed TCP write the node made, delivered or not.
+    pub tcp_sniff: Vec<Vec<u8>>,
 }
 
 impl World {
@@ -269,6 +279,8 @@ impl World {
             sniff: Vec::new(),
             drop_opcode: None,
             config,
+            tcp: Vec::new(),
+            tcp_sniff: Vec::new(),
         }
     }
 
@@ -324,11 +336,82 @@ impl World {
                 }
                 self.admins[i].process(now);
             }
+            moved |= self.pump_tcp();
             while self.node.poll_mdns_transmit().is_some() {}
             if !moved {
                 break;
             }
         }
+    }
+
+    /// Carries TCP bytes and closes both ways; whether anything moved.
+    fn pump_tcp(&mut self) -> bool {
+        let now = self.now;
+        let mut moved = false;
+        while let Some(o) = self.node.poll_tcp() {
+            moved = true;
+            match o {
+                StreamOutput::Send { connection, data } => {
+                    self.tcp_sniff.push(data.clone());
+                    if let Some(&(a, mine, _)) = self.tcp.iter().find(|t| t.2 == connection) {
+                        self.admins[a].sm.receive_stream(mine, &data, now);
+                        self.admins[a].process(now);
+                    }
+                }
+                StreamOutput::Close { connection } => {
+                    if let Some(i) = self.tcp.iter().position(|t| t.2 == connection) {
+                        let (a, mine, _) = self.tcp.remove(i);
+                        self.admins[a].sm.connection_closed(mine, now);
+                        self.admins[a].process(now);
+                    }
+                }
+            }
+        }
+        for i in 0..self.admins.len() {
+            while let Some(o) = self.admins[i].sm.poll_stream() {
+                moved = true;
+                match o {
+                    StreamOutput::Send { connection, data } => {
+                        if let Some(&(_, _, theirs)) = self.tcp.iter().find(|t| t.1 == connection) {
+                            self.node.receive_tcp(theirs, &data, now).unwrap();
+                        }
+                    }
+                    StreamOutput::Close { connection } => {
+                        if let Some(j) = self.tcp.iter().position(|t| t.1 == connection) {
+                            let (_, _, theirs) = self.tcp.remove(j);
+                            self.node.tcp_closed(theirs, now).unwrap();
+                        }
+                    }
+                }
+            }
+            self.admins[i].process(now);
+        }
+        moved
+    }
+
+    /// A TCP connection from admin `a` to the node: the admin's end, or
+    /// `None` if the node refused it.
+    pub fn connect_tcp(&mut self, a: usize) -> Option<ConnectionHandle> {
+        let now = self.now;
+        let from = self.admins[a].addr;
+        let theirs = self.node.tcp_accepted(from, now).unwrap()?;
+        let mine = self.admins[a].sm.connected(node_addr(), now);
+        self.tcp.push((a, mine, theirs));
+        self.pump();
+        Some(mine)
+    }
+
+    /// CASE from admin `a` to `node_id` over a new TCP connection.
+    pub fn case_tcp(&mut self, a: usize, node_id: u64) -> Option<SessionHandle> {
+        let c = self.connect_tcp(a)?;
+        self.admins[a].events.clear();
+        let now = self.now;
+        self.admins[a].sm.start_case_over(c, 1, node_id, now).ok()?;
+        self.pump();
+        self.admins[a].events.iter().find_map(|e| match e {
+            SessionEvent::CaseEstablished { session, .. } => Some(*session),
+            _ => None,
+        })
     }
 
     /// Moves time on by `d`, running every timer due on the way.
@@ -719,6 +802,35 @@ impl World {
             }
         }
         Err(Status::FAILURE)
+    }
+
+    /// Reads attribute paths (wildcards and flags allowed): every report,
+    /// in order.
+    pub fn read_paths(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        paths: Vec<AttributePath>,
+    ) -> Vec<AttributeReport> {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        let req = ReadRequest {
+            attribute_requests: paths,
+            fabric_filtered: true,
+            ..Default::default()
+        };
+        let i = ad.im.client.read(&mut t, s, &req).expect("read");
+        self.finish(a, i)
+            .into_iter()
+            .flat_map(|e| match e {
+                ClientEvent::Report { attributes, .. } => attributes,
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
     /// Subscribes to every event of endpoint 0's `cluster`; the

@@ -482,6 +482,7 @@ impl Range {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ElectricalPower {
     config: Config,
     mode: u8,

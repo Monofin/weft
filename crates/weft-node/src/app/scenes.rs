@@ -406,6 +406,7 @@ impl Default for Info {
 }
 
 /// A Scenes Management cluster's state: the Scene Table.
+#[derive(Clone)]
 pub struct Scenes {
     config: Config,
     table: Vec<Entry>,
@@ -1402,6 +1403,8 @@ mod tests {
             group,
             writer: None,
             granted: Default::default(),
+            fail_safe: None,
+            completing: false,
         };
         d.scenes_invoke(cmd::ADD_SCENE, &add, &call(true), &|_| true);
         assert!(d.scenes.as_ref().unwrap().table.is_empty());

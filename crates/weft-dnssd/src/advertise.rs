@@ -250,6 +250,20 @@ impl CommissionableAdvertiser {
         Ok(())
     }
 
+    /// Replaces the session parameter keys (SII, SAI, SAT and ICD) the
+    /// records carry, as an intermittently connected node does when its
+    /// operating mode or intervals change (Core 9.15.1.6). Refused when
+    /// a value is out of range; the old keys stay then.
+    pub fn set_common(&mut self, common: crate::matter::CommonTxt) -> Result<(), AdvertiseError> {
+        let old = self.identity.common;
+        self.identity.common = common;
+        if let Err(e) = self.txt(CommissioningMode::Basic, false).to_txt() {
+            self.identity.common = old;
+            return Err(AdvertiseError::Txt(e));
+        }
+        Ok(())
+    }
+
     /// The current instance name.
     pub fn instance(&self) -> &str {
         &self.instance

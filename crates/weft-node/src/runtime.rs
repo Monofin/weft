@@ -36,7 +36,8 @@ use weft_im::model::event::{EventLog, NewEvent, Timestamp};
 use weft_im::{Opcode, Priority};
 use weft_message::layer::MAX_UDP_MESSAGE_SIZE;
 use weft_message::{
-    Establishment, Event, ExchangeHandle, MessageLayer, Outgoing, ProtocolId, SessionHandle,
+    ConnectionHandle, Establishment, Event, ExchangeHandle, Link, MessageLayer, Outgoing,
+    ProtocolId, SessionHandle, StreamOutput,
 };
 use weft_onboarding::CommissioningFlow;
 use weft_session::{SessionEvent, SessionManager, SessionParameters};
@@ -46,6 +47,8 @@ use zeroize::Zeroizing;
 use crate::app;
 use crate::clusters::actions::{self as act, ActionError, ActionState, Actions};
 use crate::clusters::bridged_device::{self, BridgedDevice};
+use crate::clusters::commissioner_control as cctrl;
+use crate::clusters::ecosystem_information as eco;
 use crate::clusters::general_diagnostics as gd;
 use crate::clusters::power_source::{self, PowerSource};
 use crate::clusters::power_topology::{self, PowerTopology};
@@ -56,6 +59,11 @@ use crate::diagnostics::{FaultKind, Platform};
 use crate::endpoints::{self, Allocation, Exposed};
 use crate::factory::FactoryData;
 use crate::persist::{Corrupt, Fields, c};
+
+mod bdx_glue;
+mod ota_glue;
+pub use bdx_glue::BDX_MAX_BLOCK;
+pub use ota_glue::{OTA_BLOCK, OTA_DOWNLOAD_IDLE};
 
 fn v6(a: std::net::IpAddr) -> Option<std::net::Ipv6Addr> {
     match a {
@@ -71,6 +79,24 @@ pub const ROOT_NODE_DEVICE_TYPE: (u32, u16) = (0x0016, 5);
 /// The protocol and capability conditions of the node (DEV 1.1.3,
 /// 1.1.4): an always-on Ethernet node with IPv6 over UDP.
 pub const NODE_PROTOCOLS: [&str; 5] = ["Ethernet", "IP", "UDP", "IPv6", "Active"];
+
+/// The Universal Group ID of the All non-ICD Nodes group (2.5.4.1).
+pub const ALL_NON_ICD_NODES: u16 = 0xFFFE;
+
+/// What an ICD reports of its state (Core 9.15.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcdStatus {
+    /// Idle or Active Mode.
+    pub mode: crate::icd::Mode,
+    /// The polling interval the network interface is to use now: the Fast
+    /// Polling interval in Active Mode, the Slow Polling interval in Idle
+    /// Mode (9.15.1.1).
+    pub polling: Duration,
+    /// Operating as SIT or LIT (9.16.6.9).
+    pub operating_mode: crate::icd::OperatingMode,
+    /// The ICD Counter.
+    pub counter: u32,
+}
 
 /// The largest IM payload a message carries over UDP: the UDP message
 /// limit less the largest secure unicast message header (24 octets with
@@ -356,6 +382,17 @@ pub struct Config {
     /// and the required acknowledgement bits, from the Enhanced Setup Flow.
     /// `None`: the node offers no terms.
     pub terms: Option<(u16, u16)>,
+    /// The node as an Intermittently Connected Device (Core 9.15), with
+    /// the ICD Management cluster on its root endpoint (9.16). `None`: the
+    /// node is always active, as a mains-powered bridge is.
+    pub icd: Option<crate::icd::IcdConfig>,
+    /// Matter over TCP (4.15): the node is a TCP Server on [`Config::port`],
+    /// says so in SUPPORTED_TRANSPORTS and in the T key of its operational
+    /// services, and takes messages over TCP up to this size, framing
+    /// excluded (MAX_TCP_MESSAGE_SIZE, 4.13.1). `None`: UDP only. The
+    /// driver of the node then listens: [`crate::io::run_with`] does when
+    /// given a listener.
+    pub tcp: Option<usize>,
 }
 
 /// Request paths the node accepts in one subscription by default.
@@ -384,6 +421,10 @@ impl Config {
                 diagnostics: Default::default(),
                 localization: Default::default(),
                 power_source_configuration: false,
+                time_sync: None,
+                ota_requestor: None,
+                ota_provider: None,
+                tls: None,
             },
             engine: EngineConfig {
                 subscriptions_per_fabric: SUBSCRIPTIONS_PER_FABRIC,
@@ -402,6 +443,8 @@ impl Config {
             acl_extension: false,
             group_limits: crate::groups::GroupLimits::default(),
             terms: None,
+            icd: None,
+            tcp: None,
         }
     }
 }
@@ -420,6 +463,8 @@ pub enum StartError {
     /// The engine's limits are below the minima the node reports, or
     /// below those of 2.11.
     Limits,
+    /// The ICD configuration breaks the rules of Core 9.15 or 9.16.
+    Icd(crate::icd::IcdConfigError),
 }
 
 impl std::fmt::Display for StartError {
@@ -430,6 +475,7 @@ impl std::fmt::Display for StartError {
             Self::Corrupt(e) => write!(f, "stored state: {}", e.0),
             Self::Io(e) => write!(f, "store: {e}"),
             Self::Limits => write!(f, "engine limits below the reported capability minima"),
+            Self::Icd(e) => write!(f, "ICD configuration: {e:?}"),
         }
     }
 }
@@ -488,9 +534,21 @@ impl Transport<ExchangeHandle, SessionHandle> for Glue<'_> {
         self.sessions.layer().close_exchange(exchange, self.now);
     }
 
-    fn max_payload(&self, _exchange: ExchangeHandle) -> usize {
-        MAX_IM_PAYLOAD
+    fn max_payload(&self, exchange: ExchangeHandle) -> usize {
+        max_im_payload(self.sessions.message_layer(), exchange)
     }
+}
+
+/// The largest IM payload an exchange carries: [`MAX_IM_PAYLOAD`] over
+/// UDP, and over TCP what the peer takes less the same headers and MIC.
+fn max_im_payload(layer: &MessageLayer, exchange: ExchangeHandle) -> usize {
+    layer
+        .exchange_session(exchange)
+        .filter(|s| matches!(layer.session_link(*s), Some(Link::Tcp(_))))
+        .and_then(|s| layer.max_message_size(s))
+        .map_or(MAX_IM_PAYLOAD, |m| {
+            m.saturating_sub(24 + 12 + 16).max(MAX_IM_PAYLOAD)
+        })
 }
 
 // ----- Multicast DNS --------------------------------------------------------
@@ -505,6 +563,9 @@ struct Mdns {
     operational: BTreeMap<String, ServiceSpec>,
     /// When the advertiser's decision changes by itself next.
     next_change: Option<Instant>,
+    /// Resolves the operational addresses of ICD Check-In destinations
+    /// (Core 9.15.1.3).
+    querier: weft_dnssd::Querier,
 }
 
 impl Mdns {
@@ -591,6 +652,12 @@ pub enum ExposeError {
     /// The entity's endpoint has no Power Topology cluster, or the
     /// endpoints were refused (11.8.5).
     PowerTopology(Option<crate::clusters::power_topology::TopologyError>),
+    /// The entity's endpoint has no Ecosystem Information cluster, or the
+    /// directory was refused (9.17).
+    Ecosystem(Option<clusters::ecosystem_information::DirectoryError>),
+    /// The entity's endpoint has no Commissioner Control cluster, or no
+    /// approval is pending for the request (11.26).
+    Commissioner,
 }
 
 /// The Identify cluster (App 1.2).
@@ -625,6 +692,26 @@ fn device_of(e: &mut Endpoint) -> Option<app::SharedDevice> {
             .downcast_mut::<app::Server>()
             .map(|s| s.device().clone())
     })
+}
+
+/// The Commissioner Control server of an endpoint.
+fn commissioner_of(e: &mut Endpoint) -> Option<&mut cctrl::CommissionerControl> {
+    e.clusters
+        .get_mut(&cctrl::ID)?
+        .server
+        .as_deref_mut()?
+        .as_any_mut()?
+        .downcast_mut::<cctrl::CommissionerControl>()
+}
+
+/// The Ecosystem Information server of an endpoint.
+fn ecosystem_of(e: &mut Endpoint) -> Option<&mut eco::EcosystemInformation> {
+    e.clusters
+        .get_mut(&eco::ID)?
+        .server
+        .as_deref_mut()?
+        .as_any_mut()?
+        .downcast_mut::<eco::EcosystemInformation>()
 }
 
 /// The Bridged Device Basic Information server of an endpoint.
@@ -694,6 +781,8 @@ pub struct Node<St: Store> {
     mdns: Option<Mdns>,
     store: St,
     port: u16,
+    /// Whether the node is a TCP Server (4.15).
+    tcp: bool,
     flow: CommissioningFlow,
     lock_or_barrier: bool,
     /// The PASE session established in the open window, which holds off
@@ -729,6 +818,8 @@ pub struct Node<St: Store> {
     power_due: Option<Instant>,
     /// When an application cluster next has something to do.
     app_due: Option<Instant>,
+    /// When the Time Synchronization cluster next has something to do.
+    time_due: Option<Instant>,
     /// The platform's wall clock (App 4.3.4.2).
     clock: Option<app::WallClock>,
     /// The Primary Device Type, when the configuration names it.
@@ -737,17 +828,32 @@ pub struct Node<St: Store> {
     effects: Vec<(u16, app::Effect)>,
     /// Commands handed to the application and not yet taken.
     commands: Vec<(u16, app::DeviceCommand)>,
-    /// The responses of commands taken and not yet completed, by ticket.
-    /// Commands handed to the application, by ticket: the response on
-    /// success, and where and how to undo the command on failure.
-    #[allow(clippy::type_complexity)]
-    awaiting: BTreeMap<
-        u32,
-        (
-            weft_im::engine::model::Invoked,
-            Option<(u16, u32, u32, (Value, Value))>,
-        ),
-    >,
+    /// Commands handed to the application and not yet completed, by
+    /// ticket: the response on success, and the endpoint and the command
+    /// as the node runs it again on completion.
+    awaiting: BTreeMap<u32, (weft_im::engine::model::Invoked, u16, app::Replay)>,
+    /// BDX transfers (11.22).
+    bdx: bdx_glue::Bdx,
+    /// OTA Software Update work (11.20).
+    ota: ota_glue::Ota,
+    /// ICD: whether something holds the node in Active Mode, as of the
+    /// last round.
+    icd_held: bool,
+    /// ICD: the last address each client node spoke from, by fabric and
+    /// Node ID, for Check-In messages.
+    icd_addresses: BTreeMap<(u8, u64), SocketAddr>,
+    /// ICD: Check-In messages waiting for their destination's address.
+    icd_pending: Vec<(weft_dnssd::QueryId, Vec<u8>)>,
+    /// ICD: the session parameters and DNS-SD keys in use.
+    icd_published: Option<(weft_message::MrpParameters, weft_dnssd::matter::CommonTxt)>,
+}
+
+/// `t` in microseconds since the Matter epoch; none before it.
+fn epoch_us(t: std::time::SystemTime) -> Option<u64> {
+    let unix = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(unix.as_micros())
+        .ok()?
+        .checked_sub(946_684_800_000_000)
 }
 
 fn now_event(
@@ -805,6 +911,30 @@ impl<St: Store> Node<St> {
         core.diagnostics.matter_interface = cfg.root.interface.clone();
         core.localization_config = cfg.root.localization.clone();
         core.localization = crate::diagnostics::Localization::defaults(&cfg.root.localization);
+        core.time_sync = cfg
+            .root
+            .time_sync
+            .clone()
+            .map(clusters::time_synchronization::TimeSync::new);
+        let mut drbg = Drbg::new(b"weft-node runtime");
+        core.ota_requestor = cfg
+            .root
+            .ota_requestor
+            .clone()
+            .map(clusters::ota_requestor::Requestor::new);
+        core.ota_provider = cfg.root.ota_provider.map(|c| {
+            let mut secret = [0u8; 16];
+            drbg.generate(&mut secret, &[]);
+            clusters::ota_provider::Provider::new(c, secret)
+        });
+        if let Some(ic) = &cfg.icd {
+            ic.validate().map_err(StartError::Icd)?;
+            let mut b = [0u8; 4];
+            Drbg::new(b"weft-node icd counter").generate(&mut b, &[]);
+            let initial = crate::icd::Icd::initial_counter(u32::from_le_bytes(b));
+            core.icd = Some(crate::icd::Icd::new(ic.clone(), initial, now));
+        }
+        core.tls = cfg.root.tls.map(clusters::tls::Tls::new);
         let state = match store.load().map_err(StartError::Io)? {
             Some(r) => decode_state(&r).map_err(StartError::Corrupt)?,
             None => State::default(),
@@ -814,8 +944,7 @@ impl<St: Store> Node<St> {
             // A start with saved state is a reboot (11.12.6.2).
             core.diagnostics.reboot_count = core.diagnostics.reboot_count.saturating_add(1);
         }
-        let boot_reason = cfg.root.diagnostics.boot_reason;
-        let mut drbg = Drbg::new(b"weft-node runtime");
+        let mut boot_reason = cfg.root.diagnostics.boot_reason;
         let software_version = core.info.software_version;
         let core: Shared = Arc::new(Mutex::new(core));
 
@@ -828,6 +957,33 @@ impl<St: Store> Node<St> {
             full_family: true,
             ..Default::default()
         };
+        // TimeSyncClient: the node is a Time Synchronization client too
+        // (Core 11.17.5.4).
+        if cfg
+            .root
+            .time_sync
+            .as_ref()
+            .is_some_and(|t| t.time_sync_client)
+        {
+            ep0.client_clusters
+                .insert(clusters::time_synchronization::ID);
+        }
+        // The OTA Requestor and Provider device types go on the root
+        // endpoint, and each is a client of the other's cluster (11.20).
+        if cfg.root.ota_requestor.is_some() {
+            ep0.device_types.push((
+                crate::device_types::OTA_REQUESTOR.id,
+                crate::device_types::OTA_REQUESTOR.revision,
+            ));
+            ep0.client_clusters.insert(clusters::ota_provider::ID);
+        }
+        if cfg.root.ota_provider.is_some() {
+            ep0.device_types.push((
+                crate::device_types::OTA_PROVIDER.id,
+                crate::device_types::OTA_PROVIDER.revision,
+            ));
+            ep0.client_clusters.insert(clusters::ota_requestor::ID);
+        }
         // The Auxiliary feature: Groupcast generates AuxiliaryACL entries
         // (9.10.4.3, 11.27.10).
         let acl_features = access_control::feature::AUXILIARY
@@ -855,6 +1011,27 @@ impl<St: Store> Node<St> {
         for (id, cl) in root_clusters(&core, &cfg.root, || 0).map_err(StartError::Cluster)? {
             ep0.clusters.insert(id, cl);
         }
+        if let Some(ic) = &cfg.icd {
+            use clusters::icd_management as icdm;
+            let instance = ClusterInstance::new(
+                &icdm::DEF,
+                &InstanceConfig {
+                    feature_map: ic.feature_map(),
+                    attributes: icdm::optional_attributes(ic).into_iter().collect(),
+                    commands: icdm::optional_commands().into_iter().collect(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .map_err(StartError::Cluster)?;
+            ep0.clusters.insert(
+                icdm::ID,
+                Cluster {
+                    instance,
+                    server: Some(Box::new(icdm::IcdManagement::new(core.clone()))),
+                },
+            );
+        }
         descriptor::install(&mut ep0, 0).map_err(StartError::Cluster)?;
         // CORE-9.2.11-002: a firmware update that changed what the root
         // endpoint offers is a configuration change.
@@ -877,11 +1054,36 @@ impl<St: Store> Node<St> {
         acl.state.acl = state.acl;
         acl.extensions = state.extensions;
         let (log, reserved) = EventLog::new(state.event_number, cfg.event_step, cfg.event_capacity);
-        let engine = Engine::new(model, acl, log, cfg.engine, now);
+        let mut engine_cfg = cfg.engine;
+        if let Some(ic) = &cfg.icd {
+            // CORE-2.11.2.2-002: an ICD's limit is the greater of its
+            // IdleModeDuration and an hour; it would rather report no more
+            // often than it wakes anyway.
+            let imd = u16::try_from(ic.idle_mode_duration).unwrap_or(u16::MAX);
+            engine_cfg.max_interval_limit = engine_cfg.max_interval_limit.max(imd);
+            engine_cfg.preferred_max_interval = imd;
+        }
+        let engine = Engine::new(model, acl, log, engine_cfg, now);
 
         let mut layer = MessageLayer::new(Drbg::new(b"weft-node message layer"));
         layer.register_protocol(ProtocolId::INTERACTION_MODEL);
-        let local = SessionParameters::local();
+        layer.register_protocol(ProtocolId::BDX);
+        let mut local = SessionParameters::local();
+        let icd_published = clusters::lock(&core)
+            .icd
+            .as_ref()
+            .map(|i| (i.mrp(), i.txt()));
+        if let (Some((mrp, _)), Some(ic)) = (icd_published, &cfg.icd) {
+            local.mrp = mrp;
+            layer.set_ack_wait_extra(ic.fast_polling);
+        }
+        if let Some(max) = cfg.tcp {
+            // A TCP Server, never a client: the node starts no sessions
+            // (Table 7; CORE-4.13.1-007).
+            local.supported_transports = weft_dnssd::matter::transport::TCP_SERVER;
+            local.max_tcp_message_size = Some(u32::try_from(max).unwrap_or(u32::MAX));
+            layer.set_max_tcp_message_size(max);
+        }
         let mrp = local.mrp;
         let sessions = SessionManager::new(layer, local);
 
@@ -898,13 +1100,17 @@ impl<St: Store> Node<St> {
                         product_id: Some(product_id),
                     }),
                     device_type: cfg.device_type,
-                    common: CommonTxt::from_mrp(&mrp),
+                    common: icd_published.map_or(CommonTxt::from_mrp(&mrp), |(_, t)| t),
                     ..Default::default()
                 },
                 advertiser: None,
                 commissionable: None,
                 operational: BTreeMap::new(),
                 next_change: None,
+                querier: weft_dnssd::Querier::new(
+                    cfg.icd.as_ref().map_or(0, |i| i.interface_index),
+                    Drbg::new(b"weft-node querier"),
+                ),
             }
         });
 
@@ -915,6 +1121,7 @@ impl<St: Store> Node<St> {
             mdns,
             store,
             port: cfg.port,
+            tcp: cfg.tcp.is_some(),
             flow,
             lock_or_barrier: cfg.lock_or_barrier,
             pase: None,
@@ -947,12 +1154,24 @@ impl<St: Store> Node<St> {
             reports_pending: BTreeSet::new(),
             power_due: None,
             app_due: None,
+            time_due: None,
             clock: None,
             primary_device_type: cfg.device_type,
             effects: Vec::new(),
             commands: Vec::new(),
             awaiting: BTreeMap::new(),
+            bdx: Default::default(),
+            ota: Default::default(),
+            icd_held: false,
+            icd_addresses: BTreeMap::new(),
+            icd_pending: Vec::new(),
+            icd_published,
         };
+        // An image this node applied is running now.
+        if node.ota_started() {
+            boot_reason = crate::diagnostics::BootReason::SoftwareUpdateCompleted;
+            node.core().diagnostics.config.boot_reason = boot_reason;
+        }
         // 7.14.1.1: the reservation is stored before any number is used.
         node.save().map_err(StartError::Io)?;
         node.engine.emit(now_event(
@@ -1034,14 +1253,70 @@ impl<St: Store> Node<St> {
         to: Option<std::net::IpAddr>,
         now: Instant,
     ) -> io::Result<()> {
+        // A message reaching an ICD is network activity (9.15.1.6).
+        if let Some(icd) = self.core().icd.as_mut() {
+            icd.activity(now);
+        }
         self.sessions.receive_at(data, from, to, now);
         self.pump(now)
+    }
+
+    /// A TCP connection to the node's port was accepted from `peer`: the
+    /// handle names it in [`Self::receive_tcp`], [`Self::tcp_closed`] and
+    /// [`Self::poll_tcp`].
+    /// `None`: the node has no room for it, and the driver closes it.
+    pub fn tcp_accepted(
+        &mut self,
+        peer: SocketAddr,
+        now: Instant,
+    ) -> io::Result<Option<ConnectionHandle>> {
+        let c = self.sessions.accept_connection(peer, now);
+        self.pump(now)?;
+        Ok(c)
+    }
+
+    /// Whether the node is a TCP Server ([`Config::tcp`]): it says so in
+    /// its T key and session parameters, so its driver has to listen.
+    pub fn tcp_server(&self) -> bool {
+        self.tcp
+    }
+
+    /// Bytes arrived on a TCP connection.
+    pub fn receive_tcp(
+        &mut self,
+        connection: ConnectionHandle,
+        data: &[u8],
+        now: Instant,
+    ) -> io::Result<()> {
+        self.sessions.receive_stream(connection, data, now);
+        self.pump(now)
+    }
+
+    /// A TCP connection ended: the peer closed it or it broke
+    /// (CORE-4.15.2.2-001).
+    pub fn tcp_closed(&mut self, connection: ConnectionHandle, now: Instant) -> io::Result<()> {
+        self.sessions.connection_closed(connection, now);
+        self.pump(now)
+    }
+
+    /// The next thing for the TCP driver to do: write a framed message,
+    /// or close a connection.
+    pub fn poll_tcp(&mut self) -> Option<StreamOutput> {
+        self.sessions.poll_stream()
+    }
+
+    /// Whether [`Self::poll_tcp`] has something.
+    pub fn has_tcp_output(&self) -> bool {
+        self.sessions.message_layer().has_stream_output()
     }
 
     /// A Multicast DNS datagram arrived.
     pub fn receive_mdns(&mut self, data: &[u8], from: SocketAddr, now: Instant) -> io::Result<()> {
         if let Some(m) = &mut self.mdns {
             m.responder.receive(data, from, now);
+            if !self.icd_pending.is_empty() {
+                m.querier.receive(data, from, now);
+            }
         }
         self.pump(now)
     }
@@ -1050,11 +1325,20 @@ impl<St: Store> Node<St> {
     pub fn poll_timeout(&self) -> Option<Instant> {
         let core = self.core().poll_timeout();
         let mdns = self.mdns.as_ref().and_then(|m| {
-            [m.responder.poll_timeout(), m.next_change]
-                .into_iter()
-                .flatten()
-                .min()
+            [
+                m.responder.poll_timeout(),
+                m.next_change,
+                m.querier.poll_timeout(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         });
+        let icd = self
+            .core()
+            .icd
+            .as_ref()
+            .and_then(|i| i.poll_timeout(self.icd_held));
         [
             self.sessions.poll_timeout(),
             self.engine.poll_timeout(),
@@ -1063,6 +1347,10 @@ impl<St: Store> Node<St> {
             self.actions_due,
             self.power_due,
             self.app_due,
+            self.time_due,
+            self.bdx_due(),
+            self.ota_due(),
+            icd,
         ]
         .into_iter()
         .flatten()
@@ -1086,10 +1374,12 @@ impl<St: Store> Node<St> {
         self.engine.handle_timeout(&mut t, now);
         if let Some(m) = &mut self.mdns {
             m.responder.handle_timeout(now);
+            m.querier.handle_timeout(now);
         }
         if self.actions_due.is_some_and(|d| d <= now) {
             self.run_actions(now);
         }
+        self.bdx_tick(now);
         if self.app_due.is_some_and(|d| d <= now) {
             let ms = self.ms(now);
             for (_, d) in self.devices() {
@@ -1123,8 +1413,16 @@ impl<St: Store> Node<St> {
         let ms = self.ms(now);
         let removals = std::mem::take(&mut self.core().scene_removals);
         let mut due = None::<u64>;
-        for (n, d) in self.devices() {
+        let devices = self.devices();
+        // The Thread networks of the node's border routers, for the
+        // directories wherever they are (App 10.4.5.2).
+        let thread_networks: Vec<Vec<u8>> = devices
+            .iter()
+            .filter_map(|(_, d)| app::lock(d).thread_network())
+            .collect();
+        for (n, d) in devices {
             let mut d = app::lock(&d);
+            d.node_thread_networks(&thread_networks);
             for (fabric, ep, group) in &removals {
                 if *ep == n {
                     d.groups_removed(*fabric, *group);
@@ -1133,6 +1431,9 @@ impl<St: Store> Node<St> {
             let out = d.take_out(ms);
             due = [due, d.next_due()].into_iter().flatten().min();
             drop(d);
+            if let Some(b) = out.breadcrumb {
+                self.core().write_breadcrumb(b);
+            }
             let changed: Vec<_> = out.changed.into_iter().map(|(c, a)| (n, c, a)).collect();
             self.engine.changed_all(&changed);
             for (c, e, p, data) in out.events {
@@ -1152,8 +1453,8 @@ impl<St: Store> Node<St> {
             self.effects.extend(out.effects.into_iter().map(|e| (n, e)));
             for c in out.commands {
                 if c.ticket != 0 {
-                    let undo = c.undo.clone().map(|u| (n, c.cluster, c.command, u));
-                    self.awaiting.insert(c.ticket, (c.response.clone(), undo));
+                    self.awaiting
+                        .insert(c.ticket, (c.response.clone(), n, c.replay.clone()));
                 }
                 self.commands.push((n, c));
             }
@@ -1210,7 +1511,11 @@ impl<St: Store> Node<St> {
 
     /// The next Multicast DNS datagram to send.
     pub fn poll_mdns_transmit(&mut self) -> Option<weft_dnssd::Transmit> {
-        self.mdns.as_mut().and_then(|m| m.responder.poll_transmit())
+        self.mdns.as_mut().and_then(|m| {
+            m.responder
+                .poll_transmit()
+                .or_else(|| m.querier.poll_transmit())
+        })
     }
 
     /// The user asked the device to enter Commissioning Mode, as a
@@ -1239,6 +1544,9 @@ impl<St: Store> Node<St> {
             let mut c = self.core();
             c.set_now(now);
             c.factory_reset();
+        }
+        for (_, d) in self.devices() {
+            app::lock(&d).factory_reset();
         }
         // 9.13.5.3: the UniqueIDs generated for bridged devices change.
         self.drbg.generate(&mut self.entity_secret, &[]);
@@ -1344,12 +1652,13 @@ impl<St: Store> Node<St> {
         let digest = endpoints::digest(&endpoint);
         let mut trial = self.allocation.clone();
         let number = trial.address(key).ok_or(ExposeError::NoAddress)?;
-        let node = crate::device_types::node_conditions(&self.engine.model, &NODE_PROTOCOLS);
+        let node = crate::device_types::node_conditions(&self.engine.model, &self.node_protocols());
         let mut violations =
             crate::device_types::check(&self.engine.model, number, &endpoint, &node);
         if let Some(p) = self.primary_device_type {
             violations.extend(crate::device_types::check_primary(p, &endpoint));
         }
+        violations.extend(self.name_clash(&mut endpoint));
         if !violations.is_empty() {
             return Err(ExposeError::DeviceType(violations));
         }
@@ -1398,6 +1707,31 @@ impl<St: Store> Node<St> {
         Ok(number)
     }
 
+    /// DEV 10.5.7: a Content App's ApplicationName that a sibling Content
+    /// App has already.
+    fn name_clash(&mut self, e: &mut Endpoint) -> Option<crate::device_types::Violation> {
+        let content_app = crate::device_types::CONTENT_APP.id;
+        let is_app = |x: &Endpoint| x.device_types.iter().any(|&(t, _)| t == content_app);
+        if !is_app(e) {
+            return None;
+        }
+        let name = |x: &mut Endpoint| device_of(x).and_then(|d| app::lock(&d).application_name());
+        let mine = name(e)?;
+        let parent = e.parent;
+        let clash = self
+            .engine
+            .model
+            .endpoints
+            .iter_mut()
+            .filter(|(n, x)| **n != 0 && x.parent == parent && is_app(x))
+            .any(|(_, x)| name(x).as_ref() == Some(&mine));
+        clash.then_some(crate::device_types::Violation::NotUnique {
+            device_type: content_app,
+            cluster: app::application_basic::ID,
+            name: "ApplicationName",
+        })
+    }
+
     /// The parts the device types of an exposed entity's endpoint need
     /// below it, such as the Electrical Sensor of an Electrical Meter (DEV
     /// 14.8.3): what is missing. Parts are exposed after the endpoint they
@@ -1407,7 +1741,7 @@ impl<St: Store> Node<St> {
         key: &[u8],
     ) -> Result<Vec<crate::device_types::Violation>, ExposeError> {
         let n = self.entity(key)?;
-        let node = crate::device_types::node_conditions(&self.engine.model, &NODE_PROTOCOLS);
+        let node = crate::device_types::node_conditions(&self.engine.model, &self.node_protocols());
         Ok(crate::device_types::check_parts(
             &self.engine.model,
             n,
@@ -1608,6 +1942,130 @@ impl<St: Store> Node<St> {
                 self.pump(now).map_err(ExposeError::Io)
             }
         }
+    }
+
+    /// A Commissioner Control cluster (11.26) for the endpoint of the
+    /// Aggregator that commissions devices onto the node's fabrics, as
+    /// Fabric Synchronization needs (Core 12.6.3, DEV 11.2).
+    pub fn commissioner_control(
+        &self,
+        config: cctrl::Config,
+    ) -> Result<Cluster, weft_im::model::cluster::ConfigError> {
+        cctrl::cluster(self.core.clone(), config)
+    }
+
+    /// What clients asked of the Commissioner Control clusters of the
+    /// exposed endpoints, for the application to carry out: each with the
+    /// cluster's endpoint.
+    pub fn take_commissioner_requests(&mut self) -> Vec<(u16, cctrl::CommissionerRequest)> {
+        let mut out = Vec::new();
+        for (&n, e) in self.engine.model.endpoints.iter_mut() {
+            if let Some(c) = commissioner_of(e) {
+                out.extend(c.take_requests().into_iter().map(|r| (n, r)));
+            }
+        }
+        out
+    }
+
+    /// The application's answer to a request for commissioning approval:
+    /// the CommissioningRequestResult event, for the requester's fabric
+    /// (11.26.7.1). Once approved, the client may ask for the window.
+    pub fn commissioning_approval(
+        &mut self,
+        key: &[u8],
+        request: cctrl::RequestKey,
+        approval: cctrl::Approval,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let c = commissioner_of(e).ok_or(ExposeError::Commissioner)?;
+        if !c.approve(request, approval) {
+            return Err(ExposeError::Commissioner);
+        }
+        let mut ev = self.event_at(
+            n,
+            cctrl::ID,
+            cctrl::event::COMMISSIONING_REQUEST_RESULT,
+            Priority::Info,
+            cctrl::result_event(request, approval),
+            now,
+        );
+        ev.fabric = Some(request.fabric);
+        self.engine.emit(ev);
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
+    /// What the ecosystem shows `fabric` of the devices behind an exposed
+    /// Bridged Node, on its Ecosystem Information cluster (9.17): checked,
+    /// with the locations no device is in dropped and the edit times the
+    /// application leaves out stamped with the node's UTC time. An empty
+    /// directory shows the fabric nothing, as when the user shares no
+    /// names or locations with it.
+    pub fn set_ecosystem_directory(
+        &mut self,
+        key: &[u8],
+        fabric: u8,
+        directory: eco::EcosystemDirectory,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        if self.core().fabrics.get(fabric).is_none() {
+            return Err(ExposeError::Ecosystem(Some(eco::DirectoryError::Fabric)));
+        }
+        let endpoints: eco::Endpoints = self
+            .engine
+            .model
+            .endpoints
+            .iter()
+            .map(|(&n, e)| (n, e.device_types.clone()))
+            .collect();
+        let mut directory = directory;
+        directory.fill_device_types(&endpoints);
+        directory
+            .check(&endpoints)
+            .map_err(|e| ExposeError::Ecosystem(Some(e)))?;
+        let now_us = self.clock.map(|c| c.utc_ms_at(self.ms(now)) * 1000);
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let changed = ecosystem_of(e)
+            .ok_or(ExposeError::Ecosystem(None))?
+            .set(fabric, directory, now_us);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let all: Vec<_> = changed.iter().map(|&a| (n, eco::ID, a)).collect();
+        self.engine.changed_all(&all);
+        self.dirty = true;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
+    /// What an exposed Bridged Node's Ecosystem Information cluster shows
+    /// `fabric`, edit times included.
+    pub fn ecosystem_directory(
+        &mut self,
+        key: &[u8],
+        fabric: u8,
+    ) -> Result<eco::EcosystemDirectory, ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        Ok(ecosystem_of(e)
+            .ok_or(ExposeError::Ecosystem(None))?
+            .directory(fabric))
     }
 
     /// The bridge deems a change on a bridged device a change of its
@@ -2018,17 +2476,178 @@ impl<St: Store> Node<St> {
     /// from it in seconds, while the platform's time is synchronized; or
     /// `None` when it is not (App 4.3.4.2, 4.3.4.3). Set it again when the
     /// time zone, daylight saving time or the time itself is corrected.
+    ///
+    /// With the Time Synchronization cluster this is a synchronization of
+    /// SecondsGranularity from an unnamed source, or the loss of time;
+    /// [`Self::time_synchronized`] says more. The offset is then used
+    /// only without the TimeZone feature, whose tables decide otherwise.
     pub fn set_wall_clock(
         &mut self,
         time: Option<(std::time::SystemTime, i32)>,
         now: Instant,
     ) -> io::Result<()> {
         let ms = self.ms(now);
+        let has_cluster = {
+            let mut c = self.core();
+            let t = time.and_then(|(utc, off)| Some((epoch_us(utc)?, off)));
+            match &mut c.time_sync {
+                Some(ts) => {
+                    ts.platform_clock(ms, t);
+                    if let Some((u, _)) = t {
+                        c.last_known_good_at_least(u / 1_000_000);
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if has_cluster {
+            return self.pump(now);
+        }
         self.clock = time.and_then(|(utc, offset)| app::WallClock::new(utc, offset, ms));
         for (_, d) in self.devices() {
             app::lock(&d).set_clock(self.clock, ms);
         }
         self.pump(now)
+    }
+
+    /// Installs the platform's time sources, which the Time
+    /// Synchronization cluster asks for the time (11.17.13).
+    pub fn set_time_platform(
+        &mut self,
+        platform: Box<dyn clusters::time_synchronization::TimePlatform>,
+        now: Instant,
+    ) -> io::Result<()> {
+        if let Some(ts) = &mut self.core().time_sync {
+            ts.set_platform(platform);
+        }
+        self.pump(now)
+    }
+
+    /// The platform synchronized the node's time: UTC `utc`, which it
+    /// vouches for to `granularity`, from `source` (11.17.8.2, 11.17.8.3).
+    /// Ignored without the Time Synchronization cluster.
+    pub fn time_synchronized(
+        &mut self,
+        utc: std::time::SystemTime,
+        granularity: clusters::time_synchronization::Granularity,
+        source: clusters::time_synchronization::TimeSource,
+        now: Instant,
+    ) -> io::Result<()> {
+        let ms = self.ms(now);
+        let Some(u) = epoch_us(utc) else {
+            return self.pump(now);
+        };
+        let s = {
+            let mut c = self.core();
+            c.time_sync
+                .as_mut()
+                .map(|ts| ts.synchronized(ms, u, granularity, source))
+        };
+        if let Some(s) = s {
+            self.core().last_known_good_at_least(s);
+        }
+        self.pump(now)
+    }
+
+    /// The platform could not get the time from any source (11.17.10.4,
+    /// 11.17.10.5).
+    pub fn time_sync_failed(
+        &mut self,
+        failure: clusters::time_synchronization::SyncFailure,
+        now: Instant,
+    ) -> io::Result<()> {
+        let ms = self.ms(now);
+        if let Some(ts) = &mut self.core().time_sync {
+            ts.failed(ms, failure);
+        }
+        self.pump(now)
+    }
+
+    /// What a TLS client connection to TLS Endpoint `id` of fabric
+    /// `fabric` uses (14.5.7.1): the hostname and port, the root that
+    /// authenticates the server, and the client chain and key when the
+    /// endpoint names client certificate details. `None` when there is
+    /// no such endpoint, or its client certificate is not provisioned.
+    pub fn tls_endpoint(&self, fabric: u8, id: u16) -> Option<clusters::tls::EndpointMaterial> {
+        self.core().tls.as_ref()?.material(fabric, id)
+    }
+
+    /// Counts a user of TLS Endpoint `id` of `fabric` in (`true`) or out
+    /// (`false`): its ReferenceCount (14.5.4.2.6), which keeps the
+    /// endpoint from being removed while it is in use. Whether the count
+    /// moved. Users that hold an endpoint across a restart count
+    /// themselves in again, as the count starts at 0.
+    pub fn tls_endpoint_in_use(
+        &mut self,
+        fabric: u8,
+        id: u16,
+        in_use: bool,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let moved = {
+            let mut c = self.core();
+            let moved = c
+                .tls
+                .as_mut()
+                .is_some_and(|t| t.reference(fabric, id, in_use));
+            c.tls_flush();
+            moved
+        };
+        self.pump(now)?;
+        Ok(moved)
+    }
+
+    /// Whether the platform runs an NTP server on port 123 now
+    /// (NTPServerAvailable, 11.17.8.10).
+    pub fn set_ntp_server_available(&mut self, running: bool, now: Instant) -> io::Result<()> {
+        if let Some(ts) = &mut self.core().time_sync {
+            ts.set_ntp_server(running);
+        }
+        self.pump(now)
+    }
+
+    /// Brings the Time Synchronization cluster up to `now`: its events,
+    /// its changes, and the wall clock of the application clusters.
+    /// Whether it recorded anything.
+    fn pump_time(&mut self, now: Instant) -> bool {
+        let ms = self.ms(now);
+        let (events, clock, due) = {
+            let mut c = self.core();
+            let Some(ts) = &mut c.time_sync else {
+                return false;
+            };
+            ts.tick(ms);
+            let events = ts.take_events();
+            let clock = ts.take_clock_changed().then(|| ts.wall_clock(ms));
+            let due = ts.next_due(ms);
+            c.time_sync_flush();
+            (events, clock, due)
+        };
+        self.time_due = due.map(|d| now + Duration::from_millis(d.saturating_sub(ms)));
+        let busy = !events.is_empty();
+        for (e, data) in events {
+            let ev = NewEvent {
+                priority: Priority::Info,
+                endpoint: clusters::ROOT,
+                cluster: clusters::time_synchronization::ID,
+                event: e,
+                timestamp: self.engine.timestamp(now),
+                fabric: None,
+                data,
+            };
+            self.engine.emit(ev);
+        }
+        if let Some(clock) = clock {
+            let wall = clock.map(|(utc_ms, off)| app::WallClock::from_epoch_ms(utc_ms, off, ms));
+            if wall != self.clock {
+                self.clock = wall;
+                for (_, d) in self.devices() {
+                    app::lock(&d).set_clock(wall, ms);
+                }
+            }
+        }
+        busy
     }
 
     /// How reliable messages to each operational peer have fared since
@@ -2070,6 +2689,27 @@ impl<St: Store> Node<St> {
         }))
     }
 
+    /// The fail-safe expired: commands that waited within it end with
+    /// TIMEOUT (App 10.3.6.4).
+    fn fail_safe_expired(&mut self, now: Instant) {
+        let ms = self.ms(now);
+        let mut ended = Vec::new();
+        for (n, d) in self.devices() {
+            for (cluster, command) in app::lock(&d).fail_safe_expired(ms) {
+                ended.push((n, cluster, command));
+            }
+        }
+        let tickets: Vec<u32> = self
+            .awaiting
+            .iter()
+            .filter(|(_, (_, n, r))| ended.contains(&(*n, r.cluster, r.command)))
+            .map(|(t, _)| *t)
+            .collect();
+        for t in tickets {
+            let _ = self.complete_command(t, Err(weft_im::Status::TIMEOUT), now);
+        }
+    }
+
     /// Commands for devices that follow their thing's reports
     /// ([`app::Device::following_reports`]), by endpoint, in order: the
     /// application carries out each one's effects and then completes it
@@ -2082,30 +2722,69 @@ impl<St: Store> Node<St> {
     /// `Ok` once the thing acted (the client gets the command's usual
     /// response), or the status to answer with when it could not (FAILURE
     /// or TIMEOUT, say). The attributes change by the thing's reports, not
-    /// by this. Returns false for a ticket no client still awaits: its
-    /// exchange or session ended, or it was completed before.
+    /// by this, but for the data the node keeps of the command itself (a
+    /// door lock's users, the countdown of Identify): that changes now, on
+    /// success only. Returns false for a ticket no client still awaits:
+    /// its exchange or session ended, or it was completed before.
     pub fn complete_command(
         &mut self,
         ticket: u32,
         outcome: Result<(), weft_im::Status>,
         now: Instant,
     ) -> io::Result<bool> {
-        let Some((response, undo)) = self.awaiting.remove(&ticket) else {
+        self.finish_command(
+            ticket,
+            outcome.map(|()| None).map_err(weft_im::StatusIB::new),
+            now,
+        )
+    }
+
+    /// Completes a command from [`Node::take_commands`] that the thing
+    /// refused with a status of the command's cluster (an Administrator
+    /// Commissioning command a bridged node refused as Busy, say):
+    /// `status` as the thing gave it, cluster-specific code included.
+    /// Returns false for a ticket no client awaits.
+    pub fn complete_command_status(
+        &mut self,
+        ticket: u32,
+        status: weft_im::StatusIB,
+        now: Instant,
+    ) -> io::Result<bool> {
+        if status.status == weft_im::Status::SUCCESS && status.cluster_status.is_none() {
+            return self.complete_command(ticket, Ok(()), now);
+        }
+        self.finish_command(ticket, Err(status), now)
+    }
+
+    /// Completes a command handed to the application: on success with
+    /// the thing's own response fields when it gave them, else with the
+    /// node's response (from the run that changed the data the node
+    /// keeps, when there was one).
+    fn finish_command(
+        &mut self,
+        ticket: u32,
+        outcome: Result<Option<Value>, weft_im::StatusIB>,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let Some((mut response, n, replay)) = self.awaiting.remove(&ticket) else {
             return Ok(false);
         };
-        let outcome = match outcome {
-            Ok(()) => response,
-            Err(s) => {
-                // What the command changed of the node's own state goes
-                // back: the thing did not take it.
-                if let Some((n, cluster, command, undo)) = undo {
-                    let ms = self.ms(now);
-                    if let Some(d) = self.engine.model.endpoints.get_mut(&n).and_then(device_of) {
-                        app::lock(&d).command_failed(cluster, command, &undo, ms);
-                    }
-                }
-                weft_im::engine::model::Invoked::Status(weft_im::StatusIB::new(s))
+        let ms = self.ms(now);
+        if let Some(d) = self.engine.model.endpoints.get_mut(&n).and_then(device_of) {
+            let again = app::lock(&d).completed(&replay, outcome.is_ok(), ms);
+            if let Some(again) = again {
+                response = again;
             }
+        }
+        let outcome = match outcome {
+            Ok(Some(fields)) => match response {
+                weft_im::engine::model::Invoked::Response(id, _) => {
+                    weft_im::engine::model::Invoked::Response(id, fields)
+                }
+                r => r,
+            },
+            Ok(None) => response,
+            Err(s) => weft_im::engine::model::Invoked::Status(s),
         };
         let mut t = Glue {
             sessions: &mut self.sessions,
@@ -2131,17 +2810,13 @@ impl<St: Store> Node<St> {
         fields: Value,
         now: Instant,
     ) -> io::Result<bool> {
-        let Some((weft_im::engine::model::Invoked::Response(id, _), undo)) =
-            self.awaiting.get(&ticket)
-        else {
+        if !matches!(
+            self.awaiting.get(&ticket),
+            Some((weft_im::engine::model::Invoked::Response(..), ..))
+        ) {
             return Ok(false);
-        };
-        let (id, undo) = (*id, undo.clone());
-        self.awaiting.insert(
-            ticket,
-            (weft_im::engine::model::Invoked::Response(id, fields), undo),
-        );
-        self.complete_command(ticket, Ok(()), now)
+        }
+        self.finish_command(ticket, Ok(Some(fields)), now)
     }
 
     /// What the application is to do to the things its endpoints stand
@@ -2267,6 +2942,32 @@ impl<St: Store> Node<St> {
         self.pump(now).map_err(ExposeError::Io)
     }
 
+    /// What the camera behind an entity did, for its WebRTC Transport
+    /// Provider or Requestor, Push AV Stream Transport or Chime cluster
+    /// ([`app::camera::Activity`]): an activity for a cluster the
+    /// entity lacks, or one the cluster refuses (an unknown session),
+    /// is [`ExposeError::InvalidValue`].
+    pub fn camera_activity(
+        &mut self,
+        key: &[u8],
+        activity: app::camera::Activity,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        app::lock(&d)
+            .camera_activity(&activity, ms)
+            .map_err(|_| ExposeError::InvalidValue)?;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
     /// The tariff behind an entity's Commodity Tariff cluster, as its
     /// provider published it, whole; or `None` when no tariff is
     /// available. A tariff that breaks the cluster's rules is refused
@@ -2373,6 +3074,270 @@ impl<St: Store> Node<St> {
             .count()
     }
 
+    // ----- Intermittently Connected Device (Core 9.15) ------------------
+
+    /// The node-wide conditions of the Device Library its own transport
+    /// gives (DEV 1.1.3, 1.1.4): SIT or LIT for an ICD, Active otherwise.
+    pub fn node_protocols(&self) -> Vec<&'static str> {
+        let mut p: Vec<&'static str> = NODE_PROTOCOLS.to_vec();
+        if let Some(icd) = &self.core().icd {
+            let tag = if icd.config.long_idle_time {
+                "LIT"
+            } else {
+                "SIT"
+            };
+            for x in &mut p {
+                if *x == "Active" {
+                    *x = tag;
+                }
+            }
+        }
+        p
+    }
+
+    /// The ICD's state; `None` for a node that is not an ICD. The platform
+    /// polls its radio at [`IcdStatus::polling`].
+    pub fn icd_status(&self) -> Option<IcdStatus> {
+        self.core().icd.as_ref().map(|i| IcdStatus {
+            mode: i.mode(),
+            polling: i.polling(),
+            operating_mode: i.operating_mode(),
+            counter: i.counter(),
+        })
+    }
+
+    /// The user's Active Mode trigger happened, such as the button the
+    /// UserActiveModeTriggerHint names (9.15.1.4): the ICD becomes active,
+    /// and the clients' missed Check-In counts start again (9.15.1.3).
+    /// Nothing for a node that is not an ICD.
+    pub fn icd_user_active_mode_trigger(&mut self, now: Instant) -> io::Result<()> {
+        if let Some(icd) = self.core().icd.as_mut() {
+            icd.user_active_mode_trigger(now);
+        }
+        self.pump(now)
+    }
+
+    /// With DynamicSitLitSupport, chooses LIT operation (when a client is
+    /// registered) or SIT operation (9.15.1.6), as a smoke alarm might on
+    /// losing and regaining line power. False when the node lacks the
+    /// feature.
+    pub fn set_icd_operating_mode(&mut self, lit: bool, now: Instant) -> io::Result<bool> {
+        let done = self
+            .core()
+            .icd
+            .as_mut()
+            .is_some_and(|i| i.set_prefer_lit(lit));
+        self.pump(now)?;
+        Ok(done)
+    }
+
+    /// Changes the ICD's polling intervals at run time (9.15.1.6): the Fast
+    /// Polling interval, the Slow Polling interval of its configured
+    /// operation and that of a LIT ICD operating as SIT. Session
+    /// parameters and DNS-SD keys follow. False when the values break
+    /// 9.15's rules or the node is not an ICD.
+    pub fn set_icd_polling(
+        &mut self,
+        fast: Duration,
+        slow: Duration,
+        sit_slow: Duration,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let done = self
+            .core()
+            .icd
+            .as_mut()
+            .is_some_and(|i| i.set_polling(fast, slow, sit_slow).is_ok());
+        self.pump(now)?;
+        Ok(done)
+    }
+
+    /// A CASE message from a peer: an ICD remembers where the peer spoke
+    /// from, for Check-In messages, and clears the missed counts of the
+    /// registrations it answers for.
+    fn icd_heard(&mut self, fabric: u8, node: u64, subjects: &[u64], from: SocketAddr) {
+        let mut c = self.core();
+        let Some(icd) = c.icd.as_mut() else {
+            return;
+        };
+        icd.client_seen(fabric, subjects);
+        drop(c);
+        self.icd_addresses.insert((fabric, node), from);
+    }
+
+    /// Whether something keeps an ICD active: an open commissioning window
+    /// or an armed fail-safe (CORE-11.19.8.1-023), or exchanges with
+    /// messages still to acknowledge or acknowledgements to send
+    /// (9.15.1.1).
+    fn icd_hold(&mut self) -> bool {
+        let busy = self.sessions.layer().poll_timeout().is_some();
+        let c = self.core();
+        busy || c.window().is_some() || c.fail_safe_armed()
+    }
+
+    /// The ICD's round: the mode timers, Check-In messages on each wake,
+    /// attribute changes, and the session parameters and DNS-SD keys of
+    /// the current operating mode.
+    fn icd_step(&mut self, now: Instant) {
+        if self.core().icd.is_none() {
+            return;
+        }
+        self.icd_resolved();
+        let held = self.icd_hold();
+        let sending = self.sessions.layer().pending_transmits() > 0;
+        let woke = {
+            let mut c = self.core();
+            let icd = c.icd.as_mut().expect("checked above");
+            if sending {
+                icd.activity(now);
+            }
+            icd.handle_timeout(now, held);
+            icd.take_woke()
+        };
+        if woke {
+            self.send_check_ins(now);
+        }
+        self.icd_held = self.icd_hold();
+        let (changes, persist) = {
+            let mut c = self.core();
+            let icd = c.icd.as_mut().expect("checked above");
+            (icd.take_changes(), icd.take_persist())
+        };
+        let changes: Vec<_> = changes
+            .into_iter()
+            .map(|a| (clusters::ROOT, clusters::icd_management::ID, a))
+            .collect();
+        self.engine.changed_all(&changes);
+        if persist {
+            self.dirty = true;
+        }
+        self.icd_publish(now);
+    }
+
+    /// Sends the Check-In messages due on a wake (9.15.1.3), each to the
+    /// address the client last spoke from, or to the one Operational
+    /// Discovery resolves for it.
+    fn send_check_ins(&mut self, now: Instant) {
+        // Lookups of the last wake that never finished are given up.
+        if let Some(m) = &mut self.mdns {
+            for (q, _) in self.icd_pending.drain(..) {
+                m.querier.stop(q);
+            }
+        }
+        let subscribers = self.engine.active_subscribers();
+        let due = {
+            let mut c = self.core();
+            let icd = c.icd.as_mut().expect("an ICD");
+            icd.due_check_ins(now, |r| subscribers.iter().any(|(f, s)| r.monitors(*f, s)))
+        };
+        let mut sent = false;
+        for ci in due {
+            if let Some(to) = self.check_in_address(ci.fabric, ci.node) {
+                sent |= self
+                    .sessions
+                    .layer()
+                    .send_sessionless(
+                        to,
+                        ProtocolId::SECURE_CHANNEL,
+                        weft_message::status::opcode::ICD_CHECK_IN,
+                        &ci.payload,
+                    )
+                    .is_ok();
+                continue;
+            }
+            let cfid = self
+                .core()
+                .fabrics
+                .get(ci.fabric)
+                .map(|f| u64::from_be_bytes(f.credentials().compressed_fabric_id()));
+            let (Some(cfid), Some(m)) = (cfid, &mut self.mdns) else {
+                continue;
+            };
+            let instance = weft_dnssd::matter::operational_instance_name(cfid, ci.node);
+            if let Ok(name) = Name::parse(&format!("{instance}._matter._tcp.local")) {
+                let q = m.querier.resolve(name, now);
+                self.icd_pending.push((q, ci.payload));
+            }
+        }
+        if sent && let Some(icd) = self.core().icd.as_mut() {
+            // The threshold runs from the Check-In message (9.15.1.6).
+            icd.activity(now);
+        }
+    }
+
+    /// Where a Check-In message to `node` on `fabric` goes: the peer
+    /// address of a CASE session with it, or where it last spoke from.
+    fn check_in_address(&mut self, fabric: u8, node: u64) -> Option<SocketAddr> {
+        let session = self
+            .sessions_where(|_, i| {
+                i.establishment == Establishment::Case
+                    && i.fabric_index == fabric
+                    && i.peer_node_id == node
+            })
+            .into_iter()
+            .next();
+        session
+            .and_then(|s| self.sessions.layer().peer_address(s))
+            .or_else(|| self.icd_addresses.get(&(fabric, node)).copied())
+    }
+
+    /// Sends the Check-In messages whose destination Operational
+    /// Discovery has resolved.
+    fn icd_resolved(&mut self) {
+        let Some(m) = &mut self.mdns else {
+            return;
+        };
+        let mut ready = Vec::new();
+        while let Some(e) = m.querier.poll_event() {
+            if let weft_dnssd::QuerierEvent::Resolved { query, service } = e
+                && let Some(a) = service.addresses.first()
+                && let Some(i) = self.icd_pending.iter().position(|(q, _)| *q == query)
+            {
+                let (q, payload) = self.icd_pending.remove(i);
+                m.querier.stop(q);
+                let mut to = *a;
+                to.set_port(service.port);
+                ready.push((SocketAddr::V6(to), payload));
+            }
+        }
+        for (to, payload) in ready {
+            let _ = self.sessions.layer().send_sessionless(
+                to,
+                ProtocolId::SECURE_CHANNEL,
+                weft_message::status::opcode::ICD_CHECK_IN,
+                &payload,
+            );
+        }
+    }
+
+    /// Brings the session parameters, the retransmission allowance and the
+    /// DNS-SD keys in line with the ICD's current operating mode and
+    /// intervals (9.15.1.2, 9.15.1.6).
+    fn icd_publish(&mut self, now: Instant) {
+        let (want, fast) = {
+            let c = self.core();
+            let Some(icd) = c.icd.as_ref() else {
+                return;
+            };
+            ((icd.mrp(), icd.txt()), icd.config.fast_polling)
+        };
+        if self.icd_published == Some(want) {
+            return;
+        }
+        self.icd_published = Some(want);
+        let mut p = self.sessions.local_parameters();
+        p.mrp = want.0;
+        self.sessions.set_local_parameters(p);
+        self.sessions.layer().set_ack_wait_extra(fast);
+        if let Some(m) = &mut self.mdns {
+            m.identity.common = want.1;
+            if let Some(a) = &mut m.advertiser {
+                let _ = a.set_common(want.1);
+            }
+        }
+        self.operational_advertising(now);
+    }
+
     // ----- the work -----------------------------------------------------
 
     /// Carries out everything that follows from the last input, until
@@ -2393,11 +3358,13 @@ impl<St: Store> Node<St> {
         let peers = weft_message::group::PeerLimits::for_groups_clusters(self.groups_instances());
         self.sessions.layer().set_group_peer_limits(peers);
         loop {
-            let mut busy = false;
+            let mut busy = self.pump_time(now);
             while let Some(e) = self.sessions.poll_event() {
                 busy = true;
+                self.ota_session_event(&e, now);
                 self.session_event(e, now);
             }
+            busy |= self.pump_ota(now);
             let actions = self.core().take_actions();
             for a in actions {
                 busy = true;
@@ -2441,6 +3408,7 @@ impl<St: Store> Node<St> {
         self.pump_devices(now);
         self.schedule_actions(now);
         self.power_sources_changed();
+        self.icd_step(now);
         let chain_time = self.core().chain_time();
         self.sessions.set_chain_time(chain_time);
         self.advertise(now);
@@ -2511,7 +3479,11 @@ impl<St: Store> Node<St> {
             local_node: (fabric_index != 0 && info.local_node_id != 0)
                 .then_some(info.local_node_id),
             peer_node: case.then_some(peer_node_id),
-            large_transport: false,
+            // Only TCP carries Large Messages (7.7.5).
+            large_transport: matches!(
+                self.sessions.message_layer().session_link(session),
+                Some(Link::Tcp(_))
+            ),
             group: None,
             context: Some(SessionContext {
                 id: session.id(),
@@ -2530,6 +3502,7 @@ impl<St: Store> Node<St> {
             }
             SessionEvent::PaseFailed(_) => self.core().pase_failed(),
             SessionEvent::SessionClosed { session, .. } => {
+                self.bdx_session_closed(session, now);
                 self.engine.session_closed(session);
                 if self.pase == Some(session) {
                     self.pase = None;
@@ -2540,6 +3513,9 @@ impl<St: Store> Node<St> {
                 }
             }
             SessionEvent::Layer(Event::Message(r)) => {
+                if self.bdx_message(&r, now) {
+                    return;
+                }
                 if r.protocol != ProtocolId::INTERACTION_MODEL {
                     self.sessions.layer().close_exchange(r.exchange, now);
                     return;
@@ -2552,6 +3528,9 @@ impl<St: Store> Node<St> {
                 };
                 self.im_received = self.im_received.saturating_add(1);
                 self.refresh_load();
+                if r.peer_node_id != 0 && r.fabric_index != 0 {
+                    self.icd_heard(r.fabric_index, r.peer_node_id, &peer.isd.subjects, r.from);
+                }
                 let mut t = Glue {
                     sessions: &mut self.sessions,
                     now,
@@ -2560,6 +3539,7 @@ impl<St: Store> Node<St> {
                 };
                 self.engine
                     .receive(&mut t, r.exchange, &peer, r.opcode, &r.payload, now);
+                self.start_log_transfers(r.session, now);
             }
             SessionEvent::Layer(Event::GroupMessage(g)) => self.group_message(g, now),
             SessionEvent::Layer(Event::GroupDropped(d)) => {
@@ -2584,6 +3564,13 @@ impl<St: Store> Node<St> {
                 }
             }
             SessionEvent::Layer(Event::DeliveryFailed { exchange, session }) => {
+                if self.bdx_delivery_failed(exchange, now) {
+                    if let Some(d) = self.delivery_of(session) {
+                        d.failed += 1;
+                        d.last_failed = Some(now);
+                    }
+                    return;
+                }
                 let report = self.reports_pending.remove(&exchange);
                 let mut t = Glue {
                     sessions: &mut self.sessions,
@@ -2606,6 +3593,7 @@ impl<St: Store> Node<St> {
                 transmissions,
                 elapsed,
             }) => {
+                self.bdx_acknowledged(exchange, now);
                 self.reports_pending.remove(&exchange);
                 if let Some(d) = self.delivery_of(session) {
                     d.acknowledged += 1;
@@ -2618,6 +3606,24 @@ impl<St: Store> Node<St> {
             }
             SessionEvent::Layer(Event::SessionKeyExpired { session }) => {
                 self.sessions.close_session(session, now);
+            }
+            SessionEvent::Layer(Event::ConnectionClosed { exchanges, .. }) => {
+                // The application hears of it: every exchange that ran on
+                // the connection has ended (CORE-4.15.2.2-001,
+                // CORE-4.15.2.2-002).
+                for x in exchanges {
+                    if self.bdx_delivery_failed(x, now) {
+                        continue;
+                    }
+                    self.reports_pending.remove(&x);
+                    let mut t = Glue {
+                        sessions: &mut self.sessions,
+                        now,
+                        sent: &mut self.im_sent,
+                        reports: &mut self.reports_pending,
+                    };
+                    self.engine.exchange_failed(&mut t, x);
+                }
             }
             _ => {}
         }
@@ -2710,6 +3716,7 @@ impl<St: Store> Node<St> {
 
     fn action(&mut self, a: Action, now: Instant) {
         match a {
+            Action::FailSafeExpired => self.fail_safe_expired(now),
             Action::WindowChanged => {
                 self.sync_pase_window();
                 self.window_advertising(now);
@@ -2784,9 +3791,15 @@ impl<St: Store> Node<St> {
     fn groups_changed(&mut self, now: Instant, events: bool) {
         let (members, keys, aux, admin) = {
             let mut c = self.core();
+            let icd = c.icd.is_some();
             let mut members = BTreeMap::new();
             for (f, g) in c.groups.fabrics() {
                 for m in &g.members {
+                    // CORE-2.5.4.1-001: an ICD is never a member of the
+                    // All non-ICD Nodes group.
+                    if icd && m.group == ALL_NON_ICD_NODES {
+                        continue;
+                    }
                     members.insert((f, m.group), m.endpoints.clone());
                 }
             }
@@ -2859,8 +3872,12 @@ impl<St: Store> Node<St> {
     pub fn multicast_addresses(&self) -> Vec<std::net::Ipv6Addr> {
         let c = self.core();
         let (per, iana) = c.groups.mcast_groups();
+        let icd = c.icd.is_some();
         let mut out: Vec<std::net::Ipv6Addr> = per
             .into_iter()
+            // CORE-2.5.4.1-001: an ICD does not listen for the All
+            // non-ICD Nodes group.
+            .filter(|(_, g)| !(icd && *g == ALL_NON_ICD_NODES))
             .filter_map(|(f, g)| {
                 c.fabrics
                     .get(f)
@@ -2945,6 +3962,12 @@ impl<St: Store> Node<St> {
         };
         let txt = OperationalTxt {
             common: m.identity.common,
+            // T: a TCP Server (4.3.4, Table 7).
+            transports: if self.tcp {
+                weft_dnssd::matter::transport::TCP_SERVER
+            } else {
+                0
+            },
             ..Default::default()
         };
         let want: BTreeMap<String, ServiceSpec> = ids
@@ -2963,8 +3986,29 @@ impl<St: Store> Node<St> {
             m.operational.remove(&s.instance);
         }
         for (k, s) in want {
-            if !m.operational.contains_key(&k) && m.responder.register(s.clone(), now).is_ok() {
-                m.operational.insert(k, s);
+            match m.operational.get(&k) {
+                None => {
+                    if m.responder.register(s.clone(), now).is_ok() {
+                        m.operational.insert(k, s);
+                    }
+                }
+                // New keys, such as an ICD's on a change of operating mode
+                // (CORE-9.15.1.6-023, -024), go out as an update.
+                Some(old) if *old != s => {
+                    if m.responder
+                        .update(
+                            &s.service,
+                            &s.instance,
+                            s.subtypes.clone(),
+                            s.txt.clone(),
+                            now,
+                        )
+                        .is_ok()
+                    {
+                        m.operational.insert(k, s);
+                    }
+                }
+                Some(_) => {}
             }
         }
     }

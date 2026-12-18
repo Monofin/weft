@@ -264,7 +264,7 @@ pub enum Gesture {
 }
 
 /// Where a momentary switch is in its cycle.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cycle {
     /// Presses counted in this cycle; 0 when idle.
     count: u8,
@@ -281,6 +281,7 @@ struct Cycle {
     released_from: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct Switch {
     config: Config,
     position: u8,

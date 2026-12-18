@@ -116,6 +116,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MeterIdentification {
     config: Config,
     /// The values reported, by attribute; absent is null.

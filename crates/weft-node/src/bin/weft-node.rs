@@ -8,8 +8,11 @@
 //!     [--passcode N] [--discriminator N] [--software-version N]
 //!     [--software-version-string S] [--hardware-version N]
 //! weft-node run --dir DIR --interface NAME [--port N] [--utc-offset S] [--terms V:BITS]
-//!     [--demo bridge [--app-pipe FIFO]]
+//!     [--tcp on|off] [--demo bridge [--app-pipe FIFO]]
 //! ```
+//!
+//! The node takes Matter over TCP on its port as well as UDP unless
+//! `--tcp off` is given.
 //!
 //! Certificates and keys may be DER or PEM. `--test-cd-key` and
 //! `--test-cd-cert` sign a test Certification Declaration for the vendor
@@ -311,7 +314,20 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         };
         cfg.terms = Some((n(v)?, n(b)?));
     }
+    let tcp = match a.get("tcp").map(String::as_str) {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(o) => return Err(format!("--tcp {o}: on or off")),
+    };
+    if tcp {
+        cfg.tcp = Some(weft_message::layer::DEFAULT_MAX_TCP_MESSAGE_SIZE);
+    }
     let matter = io::bind_matter(cfg.port).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
+    let tcp = tcp
+        .then(|| io::bind_tcp(cfg.port))
+        .transpose()
+        .map_err(|e| format!("TCP port {}: {e}", cfg.port))?
+        .map(|l| io::TcpServer::new(l, io::TcpSettings::default()));
     let mdns = io::bind_mdns(iface.index).map_err(|e| format!("mDNS on {ifname}: {e}"))?;
     let mut node = Node::new(
         factory,
@@ -343,7 +359,16 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     );
     let mdns = Some((&mdns, iface.index));
     match a.get("demo").map(String::as_str) {
-        None => io::run(&mut node, &matter, mdns),
+        None => io::run_with(
+            &mut node,
+            &matter,
+            mdns,
+            &mut io::NoApplication,
+            io::Inputs {
+                tcp,
+                ..Default::default()
+            },
+        ),
         Some("bridge") => {
             let mut app =
                 DemoBridge::start(&mut node, Instant::now()).map_err(|e| e.to_string())?;
@@ -360,6 +385,7 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 io::Inputs {
                     control,
                     wake: None,
+                    tcp,
                 },
             )
         }

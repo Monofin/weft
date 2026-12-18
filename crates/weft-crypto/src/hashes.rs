@@ -1,9 +1,8 @@
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Digest;
 
 use crate::{Error, HASH_LEN_BYTES, PBKDF_ITERATIONS_MAX, PBKDF_ITERATIONS_MIN};
 
-pub use sha2::Sha256;
+pub use sha2::{Digest, Sha256, Sha384, Sha512};
 
 /// Crypto_Hash (3.3): SHA-256 as defined in FIPS 180-4 (CORE-3.3-001).
 pub fn hash(message: &[u8]) -> [u8; HASH_LEN_BYTES] {

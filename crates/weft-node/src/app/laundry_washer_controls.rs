@@ -155,6 +155,7 @@ pub struct Config {
     pub interlock: Option<Interlock>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LaundryWasherControls {
     config: Config,
     speeds: Vec<String>,

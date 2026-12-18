@@ -757,6 +757,7 @@ impl Config {
 
 // ----- the cluster ---------------------------------------------------------
 
+#[derive(Clone)]
 pub(crate) struct ModeBase {
     kind: &'static Kind,
     config: Config,

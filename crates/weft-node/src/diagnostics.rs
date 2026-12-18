@@ -329,6 +329,47 @@ pub trait Platform: Send {
     fn software(&mut self) -> SoftwareMetrics {
         SoftwareMetrics::default()
     }
+
+    /// The diagnostic logs kept for `intent` (11.11), oldest entry first;
+    /// none when there are no logs of that kind. A refusal answers the
+    /// request with Busy or Denied.
+    fn diagnostic_logs(&mut self, intent: LogIntent) -> Result<Vec<LogEntry>, LogRefusal> {
+        let _ = intent;
+        Ok(Vec::new())
+    }
+}
+
+/// IntentEnum of the Diagnostic Logs cluster (11.11.4.1): why a client
+/// wants the logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LogIntent {
+    /// EndUserSupport.
+    EndUserSupport = 0,
+    /// NetworkDiag.
+    NetworkDiag = 1,
+    /// CrashLogs.
+    CrashLogs = 2,
+}
+
+/// One diagnostic log entry, as the platform keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogEntry {
+    /// The entry's bytes; the node sends entries back to back.
+    pub data: Vec<u8>,
+    /// When it was logged, microseconds since the Matter epoch, if the
+    /// platform has a wall clock.
+    pub utc_us: Option<u64>,
+    /// When it was logged, microseconds since the node last booted.
+    pub since_boot_us: Option<u64>,
+}
+
+/// Why the platform will not give its logs now (11.11.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogRefusal {
+    /// Busy: the client may ask again later.
+    Busy,
+    /// Denied.
+    Denied,
 }
 
 /// A platform that reports nothing.
@@ -382,6 +423,9 @@ pub struct DiagnosticsConfig {
     pub software: Option<SoftwareFeatures>,
     /// Ethernet Network Diagnostics, when the node has it.
     pub ethernet: Option<EthernetFeatures>,
+    /// Whether the node has the Diagnostic Logs cluster (11.11); the logs
+    /// come from [`Platform::diagnostic_logs`].
+    pub logs: bool,
 }
 
 impl DiagnosticsConfig {
@@ -423,6 +467,12 @@ pub struct Diagnostics {
     pub ethernet: Ethernet,
     /// EventTrigger values accepted, for the application.
     pub triggers: Vec<u64>,
+    /// RetrieveLogsRequests waiting for the runtime to start their BDX
+    /// transfer (11.11.5.1).
+    pub log_requests: Vec<crate::clusters::diagnostic_logs::Pending>,
+    /// Whether a log transfer is under way; another request meanwhile is
+    /// answered Busy.
+    pub log_transfer: bool,
 }
 
 impl Diagnostics {
@@ -443,6 +493,8 @@ impl Diagnostics {
             software: Software::default(),
             ethernet: Ethernet::default(),
             triggers: Vec::new(),
+            log_requests: Vec::new(),
+            log_transfer: false,
         }
     }
 

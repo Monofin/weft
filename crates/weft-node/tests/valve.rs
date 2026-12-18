@@ -62,8 +62,21 @@ fn endpoint(w: &mut World, d: Device) -> u16 {
     w.node.expose(b"thing", e, now).unwrap()
 }
 
+/// A node with the Time Synchronization cluster, which the TimeSync
+/// feature needs (APP-4.6.4.1-002).
+fn timed_world() -> World {
+    let mut cfg = weft_node::runtime::Config::new("eth0");
+    cfg.root.time_sync = Some(Default::default());
+    World::configured(
+        CommissioningFlow::Standard,
+        cfg,
+        weft_node::runtime::MemoryStore::default(),
+        std::time::Instant::now(),
+    )
+}
+
 fn setup(d: Device) -> T {
-    let mut w = World::new(CommissioningFlow::Standard);
+    let mut w = timed_world();
     let a = w.admin();
     let (_, s) = w.commission(a, NODE);
     let n = endpoint(&mut w, d);

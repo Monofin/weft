@@ -597,6 +597,29 @@ pub static DIMMABLE_PLUG_IN_UNIT: DeviceTypeDef = simple(
     &LIGHTING_ELEMENTS,
 );
 
+/// Mounted On/Off Control (DEV 5.3): the on/off plug's requirements, for
+/// a load controller wired in place, and a superset of that plug.
+pub static MOUNTED_ON_OFF_CONTROL: DeviceTypeDef = simple(
+    0x010F,
+    "Mounted On/Off Control",
+    3,
+    Some(0x010A),
+    &ON_OFF_LIGHTING_CLUSTERS,
+    &LIGHTING_ELEMENTS,
+);
+
+/// Mounted Dimmable Load Control (DEV 5.4): the dimmable plug's
+/// requirements, for a dimmer wired in place, and a superset of that
+/// plug.
+pub static MOUNTED_DIMMABLE_LOAD_CONTROL: DeviceTypeDef = simple(
+    0x0110,
+    "Mounted Dimmable Load Control",
+    3,
+    Some(0x010B),
+    &DIMMABLE_CLUSTERS,
+    &LIGHTING_ELEMENTS,
+);
+
 /// Meter Reference Point (DEV 14.6). Its parts (DEV 14.6.6) are checked
 /// apart ([`check_parts`]), as is the Time Synchronization cluster its
 /// condition requirement puts on the root node (DEV 14.6.4).
@@ -657,6 +680,28 @@ pub static ELECTRICAL_UTILITY_METER: DeviceTypeDef = simple(
     &[],
 );
 
+/// Solar Power (DEV 14.3). Always a composition: its parts are checked
+/// apart ([`check_composition`]).
+pub static SOLAR_POWER: DeviceTypeDef =
+    simple(0x0017, "Solar Power", 1, None, &[s(0x0003, "O")], &[]);
+
+/// Battery Storage (DEV 14.4). Always a composition: its parts are
+/// checked apart ([`check_composition`]).
+pub static BATTERY_STORAGE: DeviceTypeDef =
+    simple(0x0018, "Battery Storage", 2, None, &[s(0x0003, "O")], &[]);
+
+/// Heat Pump (DEV 14.5). Always a composition: its parts, and the
+/// Thermostat devices or client it needs, are checked apart
+/// ([`check_composition`]).
+pub static HEAT_PUMP: DeviceTypeDef = simple(
+    0x0309,
+    "Heat Pump",
+    1,
+    None,
+    &[s(0x0003, "O"), c(0x0201, "O")],
+    &[],
+);
+
 /// Water Valve (DEV 5.6).
 pub static WATER_VALVE: DeviceTypeDef = simple(
     0x0042,
@@ -668,6 +713,93 @@ pub static WATER_VALVE: DeviceTypeDef = simple(
         s(0x0081, "M"),
         s(0x0404, "O"),
         c(0x0404, "O"),
+    ],
+    &[],
+);
+
+/// Irrigation System (DEV 5.7): made of Water Valve endpoints, which
+/// [`check_parts`] checks, each tagged when there are several.
+pub static IRRIGATION_SYSTEM: DeviceTypeDef = simple(
+    0x0040,
+    "Irrigation System",
+    1,
+    None,
+    &[
+        s(0x0003, "O"),
+        s(0x0060, "O"),
+        s(0x0404, "O"),
+        c(0x0404, "O"),
+    ],
+    &[],
+);
+
+/// On/Off Light Switch (DEV 6.1).
+pub static ON_OFF_LIGHT_SWITCH: DeviceTypeDef = simple(
+    0x0103,
+    "On/Off Light Switch",
+    4,
+    None,
+    &[
+        s(0x0003, "M"),
+        c(0x0003, "M"),
+        c(0x0004, "O"),
+        c(0x0006, "M"),
+        c(0x0062, "O"),
+    ],
+    &[],
+);
+
+/// Dimmer Switch (DEV 6.2).
+pub static DIMMER_SWITCH: DeviceTypeDef = simple(
+    0x0104,
+    "Dimmer Switch",
+    4,
+    Some(0x0103),
+    &[
+        s(0x0003, "M"),
+        c(0x0003, "M"),
+        c(0x0004, "O"),
+        c(0x0006, "M"),
+        c(0x0008, "M"),
+        c(0x0062, "O"),
+    ],
+    &[],
+);
+
+/// Color Dimmer Switch (DEV 6.3).
+pub static COLOR_DIMMER_SWITCH: DeviceTypeDef = simple(
+    0x0105,
+    "Color Dimmer Switch",
+    4,
+    Some(0x0104),
+    &[
+        s(0x0003, "M"),
+        c(0x0003, "M"),
+        c(0x0004, "O"),
+        c(0x0006, "M"),
+        c(0x0008, "M"),
+        c(0x0062, "O"),
+        c(0x0300, "M"),
+    ],
+    &[],
+);
+
+/// Control Bridge (DEV 6.4).
+pub static CONTROL_BRIDGE: DeviceTypeDef = simple(
+    0x0840,
+    "Control Bridge",
+    4,
+    None,
+    &[
+        s(0x0003, "M"),
+        c(0x0003, "M"),
+        c(0x0004, "M"),
+        c(0x0006, "M"),
+        c(0x0008, "M"),
+        c(0x0062, "M"),
+        c(0x0300, "M"),
+        c(0x0400, "O"),
+        c(0x0406, "O"),
     ],
     &[],
 );
@@ -988,6 +1120,36 @@ pub static DOOR_LOCK_CONTROLLER: DeviceTypeDef = simple(
     &[],
 );
 
+/// Window Covering Controller (DEV 8.4).
+pub static WINDOW_COVERING_CONTROLLER: DeviceTypeDef = simple(
+    0x0203,
+    "Window Covering Controller",
+    5,
+    None,
+    &[
+        s(0x0003, "O"),
+        c(0x0003, "O"),
+        c(0x0004, "Active, O"),
+        c(0x0102, "M"),
+    ],
+    &[],
+);
+
+/// Thermostat Controller (DEV 9.4).
+pub static THERMOSTAT_CONTROLLER: DeviceTypeDef = simple(
+    0x030A,
+    "Thermostat Controller",
+    2,
+    None,
+    &[
+        c(0x0003, "O"),
+        c(0x0004, "O"),
+        c(0x0062, "O"),
+        c(0x0201, "M"),
+    ],
+    &[],
+);
+
 /// EVSE (DEV 14.1). Its composition (DEV 14.1.6) is checked apart, by
 /// [`check_composition`]: the Energy EVSE Mode cluster is another
 /// cluster's to serve.
@@ -1250,8 +1412,294 @@ pub static ROOM_AIR_CONDITIONER: DeviceTypeDef = simple(
     ],
 );
 
+/// Basic Video Player (DEV 10.2), with the PhysicalInputs condition.
+/// Content Control is provisional and so never required.
+pub static BASIC_VIDEO_PLAYER: DeviceTypeDef = simple(
+    0x0028,
+    "Basic Video Player",
+    2,
+    None,
+    &[
+        s(0x0006, "M"),
+        s(0x0097, "[Rev >= v2]"),
+        s(0x0503, "O"),
+        s(0x0504, "O"),
+        s(0x0505, "O"),
+        s(0x0506, "M"),
+        s(0x0507, "PhysicalInputs"),
+        s(0x0508, "O"),
+        s(0x0509, "M"),
+        s(0x050B, "O"),
+        s(0x050F, "P, [Rev >= v2]"),
+    ],
+    &[],
+);
+
+/// Casting Video Player (DEV 10.3), with the ContentAppPlatform and
+/// PhysicalInputs conditions.
+pub static CASTING_VIDEO_PLAYER: DeviceTypeDef = simple(
+    0x0023,
+    "Casting Video Player",
+    2,
+    None,
+    &[
+        s(0x0006, "M"),
+        s(0x0097, "[Rev >= v2]"),
+        s(0x0503, "O"),
+        s(0x0504, "O"),
+        s(0x0505, "O"),
+        s(0x0506, "M"),
+        s(0x0507, "PhysicalInputs"),
+        s(0x0508, "O"),
+        s(0x0509, "M"),
+        s(0x050A, "M"),
+        s(0x050B, "O"),
+        s(0x050C, "ContentAppPlatform"),
+        s(0x050E, "O"),
+        s(0x050F, "P, [Rev >= v2]"),
+    ],
+    &[feature(0x050C, "ApplicationPlatform", "M")],
+);
+
+/// Speaker (DEV 10.4): On/Off mutes, Level Control sets the volume.
+pub static SPEAKER: DeviceTypeDef = simple(
+    0x0022,
+    "Speaker",
+    1,
+    None,
+    &[s(0x0006, "M"), s(0x0008, "M")],
+    &[],
+);
+
+/// Content App (DEV 10.5), with the ObserverClient condition.
+pub static CONTENT_APP: DeviceTypeDef = simple(
+    0x0024,
+    "Content App",
+    2,
+    None,
+    &[
+        s(0x0504, "O"),
+        s(0x0505, "O"),
+        s(0x0506, "O"),
+        s(0x0509, "M"),
+        s(0x050A, "O"),
+        s(0x050C, "M"),
+        s(0x050D, "M"),
+        s(0x050E, "O"),
+        c(0x0510, "ObserverClient"),
+    ],
+    &[feature(0x050C, "ApplicationPlatform", "X")],
+);
+
+/// Casting Video Client (DEV 10.6).
+pub static CASTING_VIDEO_CLIENT: DeviceTypeDef = simple(
+    0x0029,
+    "Casting Video Client",
+    2,
+    None,
+    &[
+        c(0x0006, "M"),
+        c(0x0008, "O"),
+        c(0x0097, "O"),
+        c(0x0503, "O"),
+        c(0x0504, "O"),
+        c(0x0505, "O"),
+        c(0x0506, "O"),
+        c(0x0507, "O"),
+        c(0x0508, "O"),
+        c(0x0509, "M"),
+        c(0x050A, "M"),
+        c(0x050B, "O"),
+        c(0x050C, "O"),
+        c(0x050D, "M"),
+        c(0x050E, "O"),
+        c(0x050F, "P, O"),
+        s(0x0510, "O"),
+    ],
+    &[],
+);
+
+/// Video Remote Control (DEV 10.7).
+pub static VIDEO_REMOTE_CONTROL: DeviceTypeDef = simple(
+    0x002A,
+    "Video Remote Control",
+    2,
+    None,
+    &[
+        c(0x0006, "M"),
+        c(0x0008, "O"),
+        c(0x0503, "O"),
+        c(0x0504, "O"),
+        c(0x0505, "O"),
+        c(0x0506, "M"),
+        c(0x0507, "O"),
+        c(0x0508, "O"),
+        c(0x0509, "M"),
+        c(0x050A, "O"),
+        c(0x050B, "O"),
+        c(0x050C, "O"),
+        c(0x050E, "O"),
+        c(0x050F, "P, O"),
+    ],
+    &[],
+);
+
+/// The clusters of the Camera AV Stream Management cluster's features the
+/// camera device types set (DEV 16).
+const CAVSM: u32 = 0x0551;
+
+/// Camera (DEV 16.1). Its Root Node conditions are checked with
+/// [`ROOT_CONDITIONS`] and the Power Source it needs on the root endpoint
+/// with [`ROOT_DEVICE_TYPES`].
+pub static CAMERA: DeviceTypeDef = simple(
+    0x0142,
+    "Camera",
+    1,
+    None,
+    &[
+        s(CAVSM, "M"),
+        s(0x0553, "M"),
+        c(0x0554, "M"),
+        c(0x0553, "O"),
+        s(0x0554, "O"),
+        s(0x0555, "O"),
+        s(0x0552, "O"),
+        s(0x0550, "O"),
+        s(0x0406, "O"),
+        s(0x0003, "O"),
+    ],
+    &[
+        feature(0x0550, "TwoDimensionalCartesianZone", "M"),
+        feature(CAVSM, "Video", "M"),
+        feature(CAVSM, "Audio", "M"),
+        feature(CAVSM, "Snapshot", "M"),
+    ],
+);
+
+/// Floodlight Camera (DEV 16.2): an On/Off Light (or a superset of it)
+/// and one Camera, which [`check_parts`] checks.
+pub static FLOODLIGHT_CAMERA: DeviceTypeDef =
+    simple(0x0144, "Floodlight Camera", 1, None, &[], &[]);
+
+/// Video Doorbell (DEV 16.3): one Camera and a Doorbell, which
+/// [`check_parts`] checks.
+pub static VIDEO_DOORBELL: DeviceTypeDef = simple(0x0143, "Video Doorbell", 1, None, &[], &[]);
+
+/// Intercom (DEV 16.4), with a Generic Switch with MomentarySwitch,
+/// which [`check_parts`] checks.
+pub static INTERCOM: DeviceTypeDef = simple(
+    0x0140,
+    "Intercom",
+    2,
+    None,
+    &[
+        s(0x0003, "O"),
+        s(CAVSM, "M"),
+        s(0x0552, "O"),
+        s(0x0553, "M"),
+        c(0x0553, "M"),
+        s(0x0554, "M"),
+        c(0x0554, "M"),
+        c(0x0556, "O"),
+    ],
+    &[
+        feature(CAVSM, "Audio", "M"),
+        feature(CAVSM, "Video", "O"),
+        feature(CAVSM, "Snapshot", "X"),
+    ],
+);
+
+/// Audio Doorbell (DEV 16.5).
+pub static AUDIO_DOORBELL: DeviceTypeDef = simple(
+    0x0141,
+    "Audio Doorbell",
+    2,
+    None,
+    &[
+        s(0x0003, "M"),
+        s(0x003B, "M"),
+        s(CAVSM, "M"),
+        s(0x0553, "M"),
+        c(0x0553, "O"),
+        s(0x0554, "O"),
+        c(0x0554, "M"),
+        s(0x0555, "O"),
+        c(0x0556, "M"),
+    ],
+    &[
+        feature(CAVSM, "Audio", "M"),
+        feature(CAVSM, "Snapshot", "X"),
+        feature(CAVSM, "Video", "X"),
+    ],
+);
+
+/// Snapshot Camera (DEV 16.6).
+pub static SNAPSHOT_CAMERA: DeviceTypeDef = simple(
+    0x0145,
+    "Snapshot Camera",
+    1,
+    None,
+    &[
+        s(0x0003, "O"),
+        s(0x0406, "O"),
+        s(0x0550, "O"),
+        s(CAVSM, "M"),
+        s(0x0552, "O"),
+    ],
+    &[
+        feature(0x0550, "TwoDimensionalCartesianZone", "M"),
+        feature(CAVSM, "Snapshot", "M"),
+        feature(CAVSM, "Video", "X"),
+        feature(CAVSM, "Audio", "X"),
+    ],
+);
+
+/// Chime (DEV 16.7); a Speaker below it, at most one, which
+/// [`check_parts`] counts.
+pub static CHIME: DeviceTypeDef = simple(
+    0x0146,
+    "Chime",
+    2,
+    None,
+    &[s(0x0556, "M"), s(0x0003, "O")],
+    &[],
+);
+
+/// Camera Controller (DEV 16.8), one on a node at most, which [`check`]
+/// checks.
+pub static CAMERA_CONTROLLER: DeviceTypeDef = simple(
+    0x0147,
+    "Camera Controller",
+    1,
+    None,
+    &[
+        c(0x0003, "O"),
+        c(0x002F, "O"),
+        c(0x0406, "O"),
+        c(0x0550, "O"),
+        c(CAVSM, "O"),
+        c(0x0552, "O"),
+        c(0x0553, "M"),
+        s(0x0554, "M"),
+        c(0x0555, "O"),
+        c(0x0801, "O"),
+        c(0x0802, "O"),
+    ],
+    &[],
+);
+
+/// Doorbell (DEV 16.9).
+pub static DOORBELL: DeviceTypeDef = simple(
+    0x0148,
+    "Doorbell",
+    2,
+    None,
+    &[s(0x0003, "M"), s(0x003B, "M"), c(0x0556, "M")],
+    &[feature(0x003B, "MomentarySwitch", "M")],
+);
+
 /// Every device type the tables hold.
-pub static ALL: [&DeviceTypeDef; 61] = [
+pub static ALL: [&DeviceTypeDef; 90] = [
     &ROOT_NODE,
     &POWER_SOURCE,
     &OTA_REQUESTOR,
@@ -1269,6 +1717,12 @@ pub static ALL: [&DeviceTypeDef; 61] = [
     &EXTENDED_COLOR_LIGHT,
     &ON_OFF_PLUG_IN_UNIT,
     &DIMMABLE_PLUG_IN_UNIT,
+    &MOUNTED_ON_OFF_CONTROL,
+    &MOUNTED_DIMMABLE_LOAD_CONTROL,
+    &ON_OFF_LIGHT_SWITCH,
+    &DIMMER_SWITCH,
+    &COLOR_DIMMER_SWITCH,
+    &CONTROL_BRIDGE,
     &GENERIC_SWITCH,
     &CONTACT_SENSOR,
     &LIGHT_SENSOR,
@@ -1293,6 +1747,9 @@ pub static ALL: [&DeviceTypeDef; 61] = [
     &PUMP,
     &PUMP_CONTROLLER,
     &WATER_VALVE,
+    &IRRIGATION_SYSTEM,
+    &WINDOW_COVERING_CONTROLLER,
+    &THERMOSTAT_CONTROLLER,
     &DOOR_LOCK,
     &DOOR_LOCK_CONTROLLER,
     &AIR_PURIFIER,
@@ -1313,7 +1770,55 @@ pub static ALL: [&DeviceTypeDef; 61] = [
     &ELECTRICAL_ENERGY_TARIFF,
     &ELECTRICAL_METER,
     &ELECTRICAL_UTILITY_METER,
+    &SOLAR_POWER,
+    &BATTERY_STORAGE,
+    &HEAT_PUMP,
+    &BASIC_VIDEO_PLAYER,
+    &CASTING_VIDEO_PLAYER,
+    &SPEAKER,
+    &CONTENT_APP,
+    &CASTING_VIDEO_CLIENT,
+    &VIDEO_REMOTE_CONTROL,
+    &NETWORK_INFRASTRUCTURE_MANAGER,
+    &THREAD_BORDER_ROUTER,
+    &CAMERA,
+    &FLOODLIGHT_CAMERA,
+    &VIDEO_DOORBELL,
+    &INTERCOM,
+    &AUDIO_DOORBELL,
+    &SNAPSHOT_CAMERA,
+    &CHIME,
+    &CAMERA_CONTROLLER,
+    &DOORBELL,
 ];
+
+/// Network Infrastructure Manager (DEV 15.3). Its Access Control lives
+/// on the root node only (DEV 15.3.4.1). The conditions it sets on the
+/// root are in [`ROOT_CONDITIONS`].
+pub static NETWORK_INFRASTRUCTURE_MANAGER: DeviceTypeDef = simple(
+    0x0090,
+    "Network Infrastructure Manager",
+    2,
+    None,
+    &[
+        s(0x0035, "M"),
+        s(0x0451, "M"),
+        s(0x0452, "M"),
+        s(0x0453, "M"),
+        s(0x001F, "X"),
+    ],
+    &[],
+);
+
+/// Thread Border Router (DEV 15.4).
+pub static THREAD_BORDER_ROUTER: DeviceTypeDef = simple(
+    0x0091,
+    "Thread Border Router",
+    2,
+    None,
+    &[s(0x0035, "M"), s(0x0452, "M"), s(0x0453, "O")],
+    &[],
+);
 
 /// The definition of a device type.
 pub fn lookup(id: u32) -> Option<&'static DeviceTypeDef> {
@@ -1447,6 +1952,16 @@ pub enum Violation {
         /// The device type the parent is to list.
         parent: u32,
     },
+    /// An attribute that tells sibling endpoints of a device type apart
+    /// has the value a sibling's has (DEV 10.5.7: ApplicationName).
+    NotUnique {
+        /// Device type.
+        device_type: u32,
+        /// Cluster ID.
+        cluster: u32,
+        /// Attribute name.
+        name: &'static str,
+    },
     /// An element the device type disallows (X) is there.
     DisallowedElement {
         /// Device type.
@@ -1505,6 +2020,33 @@ pub enum Violation {
         namespace: u8,
         /// Tag.
         tag: u8,
+    },
+    /// A device type listed beside one that excludes it from its
+    /// endpoint (DEV 16.1.4, 16.6.4).
+    ExcludedDeviceType {
+        /// The device type that excludes the other.
+        device_type: u32,
+        /// The device type it excludes.
+        excluded: u32,
+    },
+    /// A part of a composed device type lists a subset of a device type
+    /// the composed one allows with its supersets ("+"), rather than
+    /// that device type or one of its supersets (Core 9.2.12.4).
+    SubsetPart {
+        /// The composed device type.
+        device_type: u32,
+        /// The subset the part lists.
+        part: u32,
+        /// The device type the composed one lists.
+        listed: u32,
+    },
+    /// Two device types listed on one endpoint that are to have
+    /// endpoints of their own (DEV 14.4.6).
+    SharedEndpoint {
+        /// The device type the other is a part of.
+        device_type: u32,
+        /// The device type that needs an endpoint of its own.
+        other: u32,
     },
     /// A composed device type lacks the parts it needs: none of these
     /// device types on the endpoint or below it.
@@ -1625,8 +2167,13 @@ pub fn endpoint_conditions(
             .endpoints
             .get(&e.parent)
             .is_some_and(|p| p.device_types.iter().any(|&(t, _)| t == AGGREGATOR.id));
+    // DEV 10.5.7: sibling Content Apps are told apart by the
+    // ApplicationName of their Application Basic cluster instead.
+    let content_app = e.clusters.contains_key(&0x050D)
+        && e.device_types.iter().any(|&(t, _)| t == CONTENT_APP.id);
     if !mine.is_empty()
         && !aggregated
+        && !content_app
         && model
             .endpoints
             .iter()
@@ -1867,7 +2414,63 @@ pub fn check(
     check_relaxed(e, &mut out);
     check_appliance(model, number, e, &mut out);
     check_root_conditions(model, e, node, &mut out);
+    check_root_device_types(model, e, &mut out);
     check_required_tags(e, &conds, &mut out);
+    // DEV 16.1.4, 16.6.4: a camera's own occupancy sensing is no
+    // Occupancy Sensor device type on its endpoint.
+    for &(t, excluded) in &EXCLUDED_DEVICE_TYPES {
+        if e.device_types.iter().any(|&(d, _)| d == t)
+            && e.device_types.iter().any(|&(d, _)| d == excluded)
+        {
+            out.push(Violation::ExcludedDeviceType {
+                device_type: t,
+                excluded,
+            });
+        }
+    }
+    // DEV 16.8.3: one Camera Controller on a node at most.
+    if e.device_types
+        .iter()
+        .any(|&(t, _)| t == CAMERA_CONTROLLER.id)
+        && model.endpoints.iter().any(|(&n, x)| {
+            n != number
+                && x.device_types
+                    .iter()
+                    .any(|&(t, _)| t == CAMERA_CONTROLLER.id)
+        })
+    {
+        out.push(Violation::PartCount {
+            device_type: CAMERA_CONTROLLER.id,
+            part: CAMERA_CONTROLLER.id,
+            condition: None,
+        });
+    }
+    // DEV 16.8.3: on a node with a Camera Controller, its required
+    // clusters (the WebRTC Transport Requestor server and Provider
+    // client) are on one endpoint only.
+    let controller = is_a(e, CAMERA_CONTROLLER.id)
+        || model
+            .endpoints
+            .iter()
+            .any(|(&n, x)| n != number && is_a(x, CAMERA_CONTROLLER.id));
+    if controller {
+        for (cluster, server) in [(0x0554, true), (0x0553, false)] {
+            let has = |x: &Endpoint| {
+                if server {
+                    x.clusters.contains_key(&cluster)
+                } else {
+                    x.client_clusters.contains(&cluster)
+                }
+            };
+            if has(e) && model.endpoints.iter().any(|(&n, x)| n != number && has(x)) {
+                out.push(Violation::DisallowedCluster {
+                    device_type: CAMERA_CONTROLLER.id,
+                    cluster,
+                    server,
+                });
+            }
+        }
+    }
     out
 }
 
@@ -1881,8 +2484,70 @@ fn is_a(e: &Endpoint, t: u32) -> bool {
 /// Conditions a device type makes true on the root node (Condition
 /// Requirements of the Device Library): the device type and the
 /// condition. A Meter Reference Point and an Electrical Utility Meter
-/// need time synchronization (DEV 14.6.4, 14.9.4).
-static ROOT_CONDITIONS: [(u32, &str); 2] = [(0x0512, "TimeSyncCond"), (0x0511, "TimeSyncCond")];
+/// need time synchronization (DEV 14.6.4, 14.9.4); a Network
+/// Infrastructure Manager makes the node an IP node over Ethernet,
+/// Wi-Fi and Thread (DEV 15.3.4); the camera device types the TLS
+/// clusters and time synchronization with the client, NTP and time
+/// zone features as their tables list (DEV 16.1.5, 16.4.5, 16.5.3,
+/// 16.6.5). PowerSourceCond is checked with [`ROOT_DEVICE_TYPES`].
+static ROOT_CONDITIONS: [(u32, &str); 23] = [
+    (0x0512, "TimeSyncCond"),
+    (0x0511, "TimeSyncCond"),
+    (0x0142, "TLSCertificatesCond"),
+    (0x0142, "TimeSyncWithNTPCCond"),
+    (0x0142, "TimeSyncWithClientCond"),
+    (0x0142, "TimeSyncWithTZCond"),
+    (0x0142, "TLSClientCond"),
+    (0x0140, "TLSCertificatesCond"),
+    (0x0140, "TimeSyncWithNTPCCond"),
+    (0x0140, "TimeSyncWithClientCond"),
+    (0x0140, "TimeSyncWithTZCond"),
+    (0x0141, "TLSCertificatesCond"),
+    (0x0145, "TimeSyncWithTZCond"),
+    // PowerSourceCond changes no cluster of the Root Node: kept here so
+    // the conditions read as in the tables.
+    (0x0142, "PowerSourceCond"),
+    (0x0140, "PowerSourceCond"),
+    (0x0141, "PowerSourceCond"),
+    (0x0145, "PowerSourceCond"),
+    (0x0090, "IP"),
+    (0x0090, "IPv4"),
+    (0x0090, "IPv6"),
+    (0x0090, "Ethernet"),
+    (0x0090, "WiFi"),
+    (0x0090, "Thread"),
+];
+
+/// Device types that exclude another from their endpoint: a Camera and
+/// a Snapshot Camera are no Occupancy Sensor there (DEV 16.1.4, 16.6.4).
+static EXCLUDED_DEVICE_TYPES: [(u32, u32); 2] = [(0x0142, 0x0107), (0x0145, 0x0107)];
+
+/// Device types a device type puts on the root endpoint through a
+/// condition (PowerSourceCond: Power Source, DEV 2.1.4): the device
+/// type, the one the root endpoint is to list, and the condition.
+static ROOT_DEVICE_TYPES: [(u32, u32, &str); 4] = [
+    (0x0142, 0x0011, "PowerSourceCond"),
+    (0x0140, 0x0011, "PowerSourceCond"),
+    (0x0141, 0x0011, "PowerSourceCond"),
+    (0x0145, 0x0011, "PowerSourceCond"),
+];
+
+fn check_root_device_types(model: &DataModel, e: &Endpoint, out: &mut Vec<Violation>) {
+    let Some(root) = model.endpoints.get(&0) else {
+        return;
+    };
+    for &(t, needs, _) in &ROOT_DEVICE_TYPES {
+        if is_a(e, t) && !root.device_types.iter().any(|&(d, _)| d == needs) {
+            let v = Violation::DeviceType {
+                device_type: t,
+                needs,
+            };
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+}
 
 /// The Root Node's requirements under the conditions `e`'s device types
 /// set on it: what the root endpoint lacks for them.
@@ -1943,12 +2608,37 @@ fn check_required_tags(e: &Endpoint, conds: &BTreeSet<String>, out: &mut Vec<Vio
 /// The parts composed device types need (Device Type Requirements of the
 /// Device Library): the device type, the parts any of which do, and the
 /// conformance. An Electrical Meter has an Electrical Sensor (DEV
-/// 14.8.3); a Meter Reference Point for electrical energy has an
-/// Electrical Energy Tariff or an Electrical Meter (DEV 14.6.6).
-static PARTS: [(u32, &[u32], &str); 2] = [
+/// 14.8.3); an Irrigation System a Water Valve (DEV 5.7.5); a Meter
+/// Reference Point for electrical energy has an Electrical Energy
+/// Tariff or an Electrical Meter (DEV 14.6.6). A Floodlight Camera
+/// has an On/Off Light (or a superset) and a Camera (DEV 16.2.4); a
+/// Video Doorbell a Camera and a Doorbell (DEV 16.3.3); an Intercom a
+/// Generic Switch (DEV 16.4.4).
+static PARTS: [(u32, &[u32], &str); 8] = [
     (0x0514, &[0x0510], "M"),
     (0x0512, &[0x0513, 0x0514], "ElectricalEnergy"),
+    (0x0144, &[0x0100], "M"),
+    (0x0144, &[0x0142], "M"),
+    (0x0143, &[0x0142], "M"),
+    (0x0143, &[0x0148], "M"),
+    (0x0140, &[0x000F], "M"),
+    (0x0040, &[0x0042], "M"),
 ];
+
+/// The most parts of a device type a composed device type has: one
+/// Camera in a Floodlight Camera and in a Video Doorbell (DEV 16.2.4,
+/// 16.3.3), one Speaker in a Chime (DEV 16.7.3).
+static MAX_PARTS: [(u32, u32, usize); 3] = [
+    (0x0144, 0x0142, 1),
+    (0x0143, 0x0142, 1),
+    (0x0146, 0x0022, 1),
+];
+
+/// Element requirements on the parts of a composed device type: the
+/// device type, the part's device type, and the requirement. An
+/// Intercom's Generic Switch is momentary (DEV 16.4.8).
+static PART_ELEMENTS: [(u32, u32, ElementReq); 1] =
+    [(0x0140, 0x000F, feature(0x003B, "MomentarySwitch", "M"))];
 
 /// Checks the parts the device types of endpoint `number` need, on the
 /// endpoint itself or on one below it. A part is exposed after the
@@ -1988,6 +2678,36 @@ pub fn check_parts(model: &DataModel, number: u16, node: &BTreeSet<String>) -> V
                 device_type: t,
                 any_of,
             });
+        }
+    }
+    let parts_of = |p: u32| {
+        model
+            .endpoints
+            .iter()
+            .filter(move |&(&n, x)| n != number && below(n) && is_a(x, p))
+            .map(|(_, x)| x)
+    };
+    for &(t, part, max) in &MAX_PARTS {
+        if is_a(e, t) && parts_of(part).count() > max {
+            out.push(Violation::PartCount {
+                device_type: t,
+                part,
+                condition: None,
+            });
+        }
+    }
+    for (t, part, r) in &PART_ELEMENTS {
+        if !is_a(e, *t) {
+            continue;
+        }
+        for x in parts_of(*part) {
+            if x.clusters.contains_key(&r.cluster) && !has_element(x, r) {
+                out.push(Violation::Element {
+                    device_type: *part,
+                    cluster: r.cluster,
+                    name: r.name,
+                });
+            }
         }
     }
     out
@@ -2104,8 +2824,8 @@ const REFRIGERATOR_NAMESPACE: u8 = 0x41;
 type NamespaceTest = fn(u8) -> bool;
 
 /// The device types made of parts of one device type that, when more
-/// than one, carry a tag of the namespaces given (DEV 13.2.6, 13.8.4,
-/// 13.9.6).
+/// than one, carry a tag of the namespaces given (DEV 5.7.5, 13.2.6,
+/// 13.8.4, 13.9.6).
 fn tagged_parts(container: u32) -> Option<(u32, NamespaceTest)> {
     match container {
         0x0070 => Some((0x0071, |n| {
@@ -2113,6 +2833,8 @@ fn tagged_parts(container: u32) -> Option<(u32, NamespaceTest)> {
         })),
         0x007B => Some((0x0071, |n| n == POSITION_NAMESPACE)),
         0x0078 => Some((0x0077, |n| COMMON_NAMESPACES.contains(&n))),
+        // DEV 5.7.5: the watering zones of an irrigation system.
+        0x0040 => Some((0x0042, |n| COMMON_NAMESPACES.contains(&n))),
         _ => None,
     }
 }
@@ -2264,8 +2986,9 @@ fn namespace_domain(namespace: u8) -> Option<&'static [u32]> {
         0x0D => &[0x0511, 0x0512, 0x0513, 0x0514],
         // Laundry: Laundry Washer and Laundry Dryer.
         0x0E => &[0x0073, 0x007C],
-        // Power Source.
-        0x0F => &[0x0011],
+        // Power Source, and the Electrical Sensors a Battery Storage
+        // device tells apart with its tags (DEV 14.4.6.3).
+        0x0F => &[0x0011, 0x0510],
         // Refrigerator: Refrigerator and Temperature Controlled Cabinet.
         0x41 => &[0x0070, 0x0071],
         // Room Air Conditioner.
@@ -2309,7 +3032,9 @@ fn check_tags(e: &Endpoint, out: &mut Vec<Violation>) {
         if !labelled {
             out.push(Violation::TagLabel { namespace, tag });
         }
-        if namespace == 0x0F {
+        // The tag speaks of the endpoint's Power Source cluster; on an
+        // Electrical Sensor without one it names what is measured.
+        if namespace == 0x0F && e.clusters.contains_key(&0x002F) {
             let feature = match tag {
                 0x01 | 0x02 => Some(("WIRED", 0)),
                 0x03 | 0x04 => Some(("BAT", 1)),
@@ -2362,6 +3087,409 @@ fn composition(model: &DataModel, number: u16) -> Vec<(u16, &Endpoint)> {
         .filter(|(n, _)| below(**n))
         .map(|(n, e)| (*n, e))
         .collect()
+}
+
+/// The composed energy device types, each of whose parts belong to it
+/// alone: a part of one nested in another is not the outer one's.
+const ENERGY_SYSTEMS: [u32; 5] = [
+    EVSE.id,
+    WATER_HEATER.id,
+    SOLAR_POWER.id,
+    BATTERY_STORAGE.id,
+    HEAT_PUMP.id,
+];
+/// The Power Source namespace's Grid and Battery tags.
+const POWER_SOURCE_NAMESPACE: u8 = 0x0F;
+const GRID_TAG: u8 = 0x01;
+const BATTERY_TAG: u8 = 0x03;
+/// The Common Number namespace.
+const COMMON_NUMBER_NAMESPACE: u8 = 0x07;
+/// The Electrical Measurement namespace's ACPhase1 to ACPhase3 tags.
+const AC_PHASES: std::ops::RangeInclusive<u8> = 0x02..=0x04;
+/// The User Label cluster.
+const USER_LABEL: u32 = 0x0041;
+
+/// The endpoints of the energy device at `number`: those of
+/// [`composition`], less the parts of another energy device nested in
+/// it, such as a Solar Power device inside a Battery Storage device (DEV
+/// 14.4.6).
+fn own_parts(model: &DataModel, number: u16) -> Vec<(u16, &Endpoint)> {
+    let all = composition(model, number);
+    let nested: BTreeSet<u16> = all
+        .iter()
+        .filter(|(m, p)| *m != number && ENERGY_SYSTEMS.iter().any(|&t| is_a(p, t)))
+        .flat_map(|(m, _)| composition(model, *m).into_iter().map(|(k, _)| k))
+        .collect();
+    all.into_iter()
+        .filter(|(m, _)| !nested.contains(m))
+        .collect()
+}
+
+fn has_tag(e: &Endpoint, namespace: u8, tag: u8) -> bool {
+    e.tags
+        .iter()
+        .any(|t| t.mfg_code.is_none() && t.namespace == namespace && t.tag == tag)
+}
+
+/// Whether the endpoint has a standard tag of a namespace `ns` accepts.
+fn std_tag(e: &Endpoint, ns: impl Fn(u8) -> bool) -> bool {
+    e.tags
+        .iter()
+        .any(|t| t.mfg_code.is_none() && ns(t.namespace))
+}
+
+/// Whether the endpoint has a manufacturer tag with a label.
+fn labelled_mfg_tag(e: &Endpoint) -> bool {
+    e.tags.iter().any(|t| {
+        t.mfg_code.is_some()
+            && t.label
+                .as_ref()
+                .and_then(|l| l.as_deref())
+                .is_some_and(|l| !l.trim().is_empty())
+    })
+}
+
+/// Whether one of the endpoint's tags is an AC phase.
+fn phase_tagged(e: &Endpoint) -> bool {
+    e.tags.iter().any(|t| {
+        t.mfg_code.is_none()
+            && t.namespace == ELECTRICAL_MEASUREMENT_NAMESPACE
+            && AC_PHASES.contains(&t.tag)
+    })
+}
+
+/// The element requirements a component device type of `dt` puts on a
+/// part: a missing cluster or element is a violation. The Descriptor's
+/// TagList feature is there exactly when the endpoint has tags.
+fn need(dt: u32, p: &Endpoint, reqs: &[ElementReq], out: &mut Vec<Violation>) {
+    for r in reqs {
+        let ok = if r.cluster == 0x001D && r.name == "TagList" {
+            !p.tags.is_empty()
+        } else if !p.clusters.contains_key(&r.cluster) {
+            out.push(Violation::Cluster {
+                device_type: dt,
+                cluster: r.cluster,
+                server: true,
+            });
+            continue;
+        } else {
+            has_element(p, r)
+        };
+        if !ok {
+            out.push(Violation::Element {
+                device_type: dt,
+                cluster: r.cluster,
+                name: r.name,
+            });
+        }
+    }
+}
+
+fn need_cluster(dt: u32, p: &Endpoint, cluster: u32, out: &mut Vec<Violation>) {
+    if !p.clusters.contains_key(&cluster) {
+        out.push(Violation::Cluster {
+            device_type: dt,
+            cluster,
+            server: true,
+        });
+    }
+}
+
+/// Parts of a device type: none is a missing device type, fewer than
+/// `min` too few.
+fn need_parts(dt: u32, part: u32, found: usize, min: usize, out: &mut Vec<Violation>) {
+    if found == 0 {
+        out.push(Violation::DeviceType {
+            device_type: dt,
+            needs: part,
+        });
+    } else if found < min {
+        out.push(Violation::PartCount {
+            device_type: dt,
+            part,
+            condition: None,
+        });
+    }
+}
+
+const TAG_LIST: ElementReq = feature(0x001D, "TagList", "M");
+const WIRED: ElementReq = feature(0x002F, "Wired", "M");
+const POWER_ADJUSTMENT_REQ: ElementReq = feature(0x0098, "PowerAdjustment", "M");
+const VOLTAGE: ElementReq = attribute(0x0090, "Voltage", "M");
+const ACTIVE_CURRENT: ElementReq = attribute(0x0090, "ActiveCurrent", "M");
+const EXPORTED: ElementReq = feature(0x0091, "ExportedEnergy", "M");
+const AC: ElementReq = feature(0x0090, "AlternatingCurrent", "M");
+const DC: ElementReq = feature(0x0090, "DirectCurrent", "M");
+const POLYPHASE: ElementReq = feature(0x0090, "PolyphasePower", "M");
+/// What DEV 14.4.6.2 asks of the battery's own Power Source.
+const BATTERY_SOURCE: [ElementReq; 10] = [
+    TAG_LIST,
+    feature(0x002F, "Battery", "M"),
+    attribute(0x002F, "BatVoltage", "M"),
+    attribute(0x002F, "BatPercentRemaining", "M"),
+    attribute(0x002F, "BatTimeRemaining", "M"),
+    attribute(0x002F, "ActiveBatFaults", "M"),
+    attribute(0x002F, "BatCapacity", "M"),
+    attribute(0x002F, "BatTimeToFullCharge", "M"),
+    attribute(0x002F, "BatChargingCurrent", "M"),
+    attribute(0x002F, "ActiveBatChargeFaults", "M"),
+];
+
+/// Temperature sensors of an energy device each say what they measure:
+/// tags, with a label for a manufacturer's (DEV 14.3.6.4, 14.4.6.2,
+/// 14.5.6.2).
+fn need_temperature_tags(dt: u32, p: &Endpoint, out: &mut Vec<Violation>) {
+    need(dt, p, &[TAG_LIST], out);
+    for t in p.tags.iter().filter(|t| t.mfg_code.is_some()) {
+        if !t
+            .label
+            .as_ref()
+            .and_then(|l| l.as_deref())
+            .is_some_and(|l| !l.trim().is_empty())
+        {
+            out.push(Violation::TagLabel {
+                namespace: t.namespace,
+                tag: t.tag,
+            });
+        }
+    }
+}
+
+/// The Solar Power, Battery Storage and Heat Pump compositions (DEV
+/// 14.3.6, 14.4.6, 14.5.6): the parts they need, what those carry, and
+/// the tags that tell several of a kind apart. Wiring the node cannot see
+/// is read from the composition: phase-tagged Electrical Sensors make a
+/// device polyphase, and an AC measurement of a Solar Power device puts
+/// it on the premises wiring.
+fn check_energy_systems(model: &DataModel, out: &mut Vec<Violation>) {
+    for (&n, e) in &model.endpoints {
+        // DEV 14.4.6: a Solar Power device in a Battery Storage device has
+        // an endpoint of its own.
+        if is_a(e, SOLAR_POWER.id) && is_a(e, BATTERY_STORAGE.id) {
+            out.push(Violation::SharedEndpoint {
+                device_type: BATTERY_STORAGE.id,
+                other: SOLAR_POWER.id,
+            });
+        }
+        // Each of the three the endpoint lists is checked.
+        for dt in [SOLAR_POWER.id, BATTERY_STORAGE.id, HEAT_PUMP.id] {
+            if is_a(e, dt) {
+                check_energy_system(model, n, e, dt, out);
+            }
+        }
+    }
+}
+
+/// Whether endpoint `number` lies below an endpoint listing `dt`.
+fn below_a(model: &DataModel, number: u16, dt: u32) -> bool {
+    let mut n = number;
+    // A parent chain ends at the root or loops.
+    for _ in 0..=model.endpoints.len() {
+        let Some(e) = model.endpoints.get(&n).filter(|_| n != 0) else {
+            return false;
+        };
+        if n != number && is_a(e, dt) {
+            return true;
+        }
+        n = e.parent;
+    }
+    false
+}
+
+/// One energy device type `dt` listed on endpoint `n`.
+fn check_energy_system(model: &DataModel, n: u16, e: &Endpoint, dt: u32, out: &mut Vec<Violation>) {
+    let solar = dt == SOLAR_POWER.id;
+    let battery = dt == BATTERY_STORAGE.id;
+    let heat_pump = dt == HEAT_PUMP.id;
+    let parts = own_parts(model, n);
+    let of = |t: u32| -> Vec<&Endpoint> {
+        parts
+            .iter()
+            .filter(|(_, p)| is_a(p, t))
+            .map(|(_, p)| *p)
+            .collect()
+    };
+    let sources = of(POWER_SOURCE.id);
+    let sensors = of(ELECTRICAL_SENSOR.id);
+    let dems = of(DEVICE_ENERGY_MANAGEMENT.id);
+    let thermostats = of(THERMOSTAT.id);
+    let min = if battery { 2 } else { 1 };
+    need_parts(dt, POWER_SOURCE.id, sources.len(), min, out);
+    need_parts(dt, ELECTRICAL_SENSOR.id, sensors.len(), min, out);
+    // A Solar Power device brings its own Device Energy Management
+    // device when it is part of a Battery Storage device (DEV 14.4.6);
+    // standing alone, only when its output can be controlled, which
+    // the node cannot see (DEV 14.3.6.1).
+    if !solar || below_a(model, n, BATTERY_STORAGE.id) {
+        need_parts(dt, DEVICE_ENERGY_MANAGEMENT.id, dems.len(), 1, out);
+    }
+    // DEV 14.5.6: thermostats in the heat pump, or its client of
+    // others.
+    if heat_pump && thermostats.is_empty() && !e.client_clusters.contains(&0x0201) {
+        out.push(Violation::DeviceType {
+            device_type: dt,
+            needs: THERMOSTAT.id,
+        });
+    }
+    for p in &dems {
+        need(dt, p, &[POWER_ADJUSTMENT_REQ], out);
+    }
+    for p in of(TEMPERATURE_SENSOR.id) {
+        need_temperature_tags(dt, p, out);
+    }
+    for p in &sensors {
+        need_cluster(dt, p, 0x0090, out);
+        need_cluster(dt, p, 0x0091, out);
+    }
+    let phases = sensors.iter().filter(|p| phase_tagged(p)).count();
+    if battery {
+        check_battery(dt, &sources, &sensors, phases > 0, out);
+        return;
+    }
+    // The sensors for a phase or, of a Solar Power device, a panel or
+    // string; what is left measures the whole device, and there is
+    // one such sensor.
+    let panel = |p: &Endpoint| {
+        solar
+            && !phase_tagged(p)
+            && (std_tag(p, |ns| {
+                COMMON_NAMESPACES.contains(&ns) && ns != ELECTRICAL_MEASUREMENT_NAMESPACE
+            }) || labelled_mfg_tag(p))
+    };
+    let whole: Vec<&Endpoint> = sensors
+        .iter()
+        .filter(|p| !phase_tagged(p) && !panel(p))
+        .copied()
+        .collect();
+    if whole.len() > 1 {
+        out.push(Violation::NamespaceTags {
+            device_type: dt,
+            namespace: ELECTRICAL_MEASUREMENT_NAMESPACE,
+        });
+    }
+    for p in &sensors {
+        let mut reqs = vec![VOLTAGE, ACTIVE_CURRENT];
+        if solar {
+            reqs.push(EXPORTED);
+        } else {
+            reqs.push(AC);
+        }
+        need(dt, p, &reqs, out);
+        if panel(p) {
+            need_cluster(dt, p, USER_LABEL, out);
+        }
+    }
+    for p in &whole {
+        if phases > 0 {
+            need(dt, p, &[POLYPHASE], out);
+        }
+    }
+    for p in &sources {
+        need(dt, p, &[WIRED, TAG_LIST], out);
+    }
+    // The Grid tag: always for a heat pump (DEV 14.5.6.3); for solar
+    // power, when it feeds AC wiring (DEV 14.3.6.4).
+    let on_grid = heat_pump
+        || whole
+            .iter()
+            .any(|p| p.clusters.contains_key(&0x0090) && has_element(p, &AC));
+    if on_grid
+        && !sources.is_empty()
+        && !sources
+            .iter()
+            .any(|p| has_tag(p, POWER_SOURCE_NAMESPACE, GRID_TAG))
+    {
+        out.push(Violation::Tag {
+            device_type: dt,
+            namespace: POWER_SOURCE_NAMESPACE,
+            tag: GRID_TAG,
+        });
+    }
+    // DEV 14.5.6.2: each thermostat names what it serves and carries
+    // a User Label.
+    for p in &thermostats {
+        need(dt, p, &[TAG_LIST], out);
+        if !std_tag(p, |ns| COMMON_NAMESPACES.contains(&ns)) && !labelled_mfg_tag(p) {
+            out.push(Violation::PartTag {
+                device_type: dt,
+                part: THERMOSTAT.id,
+            });
+        }
+        need_cluster(dt, p, USER_LABEL, out);
+    }
+}
+
+/// Battery Storage's two Power Sources and two Electrical Sensors, told
+/// apart by their Grid and Battery tags, and any further sensors (DEV
+/// 14.4.6.2, 14.4.6.3).
+fn check_battery(
+    dt: u32,
+    sources: &[&Endpoint],
+    sensors: &[&Endpoint],
+    polyphase: bool,
+    out: &mut Vec<Violation>,
+) {
+    let tagged = |set: &[&Endpoint], tag: u8| -> Option<usize> {
+        set.iter()
+            .position(|p| has_tag(p, POWER_SOURCE_NAMESPACE, tag))
+    };
+    let missing = |tag: u8, out: &mut Vec<Violation>| {
+        out.push(Violation::Tag {
+            device_type: dt,
+            namespace: POWER_SOURCE_NAMESPACE,
+            tag,
+        })
+    };
+    let grid_source = tagged(sources, GRID_TAG);
+    let battery_source = tagged(sources, BATTERY_TAG);
+    match grid_source {
+        Some(i) => need(dt, sources[i], &[TAG_LIST, WIRED], out),
+        None if !sources.is_empty() => missing(GRID_TAG, out),
+        None => {}
+    }
+    match battery_source {
+        Some(i) => need(dt, sources[i], &BATTERY_SOURCE, out),
+        None if !sources.is_empty() => missing(BATTERY_TAG, out),
+        None => {}
+    }
+    let grid_sensor = tagged(sensors, GRID_TAG);
+    let battery_sensor = tagged(sensors, BATTERY_TAG);
+    match grid_sensor {
+        Some(i) => {
+            let mut reqs = vec![TAG_LIST, AC, VOLTAGE, ACTIVE_CURRENT, EXPORTED];
+            if polyphase {
+                reqs.push(POLYPHASE);
+            }
+            need(dt, sensors[i], &reqs, out);
+        }
+        None if !sensors.is_empty() => missing(GRID_TAG, out),
+        None => {}
+    }
+    match battery_sensor {
+        Some(i) => need(
+            dt,
+            sensors[i],
+            &[TAG_LIST, DC, VOLTAGE, ACTIVE_CURRENT, EXPORTED],
+            out,
+        ),
+        None if !sensors.is_empty() => missing(BATTERY_TAG, out),
+        None => {}
+    }
+    // Further sensors: one per phase, or per battery or set of them.
+    for (i, p) in sensors.iter().enumerate() {
+        if Some(i) == grid_sensor || Some(i) == battery_sensor {
+            continue;
+        }
+        if !phase_tagged(p)
+            && !std_tag(p, |ns| ns == COMMON_NUMBER_NAMESPACE)
+            && !labelled_mfg_tag(p)
+        {
+            out.push(Violation::NamespaceTags {
+                device_type: dt,
+                namespace: ELECTRICAL_MEASUREMENT_NAMESPACE,
+            });
+        }
+    }
 }
 
 /// Checks the compositions the energy device types require of the
@@ -2497,6 +3625,91 @@ pub fn check_composition(model: &DataModel) -> Vec<Violation> {
             });
         }
     }
+    check_energy_systems(model, &mut out);
     out.extend(check_appliance_composition(model));
+    check_superset_parts(model, &SUPERSET_PARTS, &mut out);
     out
+}
+
+/// The composed device types whose Device Type Requirements list a
+/// device type with a "+", which allows its supersets in its place (Core
+/// 9.2.12.4): the composed device type and the one listed. Closure (DEV
+/// 8.5.4), Extractor Hood (DEV 13.10.4) and Microwave Oven (DEV 13.11.5)
+/// list the On/Off Light so.
+static SUPERSET_PARTS: [(u32, u32); 3] = [(0x0230, 0x0100), (0x007A, 0x0100), (0x0079, 0x0100)];
+
+/// A part below a composed device type of `table` that lists a subset of
+/// the device type listed with "+", without that device type or a
+/// superset of it beside, breaks Core 9.2.12.4.
+fn check_superset_parts(model: &DataModel, table: &[(u32, u32)], out: &mut Vec<Violation>) {
+    for (&n, e) in &model.endpoints {
+        for &(composed, listed) in table {
+            if !e.device_types.iter().any(|&(t, _)| t == composed) {
+                continue;
+            }
+            for (m, p) in composition(model, n) {
+                if m == n || is_a(p, listed) {
+                    continue;
+                }
+                for &(t, _) in &p.device_types {
+                    if is_superset(listed, t) {
+                        out.push(Violation::SubsetPart {
+                            device_type: composed,
+                            part: t,
+                            listed,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(types: &[u32], parent: u16) -> Endpoint {
+        Endpoint {
+            device_types: types.iter().map(|&t| (t, 1)).collect(),
+            parent,
+            ..Default::default()
+        }
+    }
+
+    // A composed device type that allowed a Dimmable Light and its
+    // supersets, as in the example of Core 9.2.12.4: an On/Off Light (a
+    // subset) below it is refused; the Dimmable Light, an Extended Color
+    // Light, or an On/Off Light listed beside a superset are not.
+    // req: CORE-9.2.12.4-002
+    #[test]
+    fn a_part_is_not_a_subset_of_a_type_listed_with_a_plus() {
+        let table = [(0x0230, DIMMABLE_LIGHT.id)];
+        let check = |parts: &[&[u32]]| {
+            let mut m = DataModel::default();
+            m.endpoints.insert(1, endpoint(&[0x0230], 0));
+            for (i, p) in parts.iter().enumerate() {
+                m.endpoints.insert(2 + i as u16, endpoint(p, 1));
+            }
+            let mut out = Vec::new();
+            check_superset_parts(&m, &table, &mut out);
+            out
+        };
+        assert_eq!(
+            check(&[&[ON_OFF_LIGHT.id]]),
+            vec![Violation::SubsetPart {
+                device_type: 0x0230,
+                part: ON_OFF_LIGHT.id,
+                listed: DIMMABLE_LIGHT.id,
+            }]
+        );
+        assert_eq!(check(&[&[DIMMABLE_LIGHT.id]]), vec![]);
+        assert_eq!(check(&[&[EXTENDED_COLOR_LIGHT.id]]), vec![]);
+        assert_eq!(
+            check(&[&[EXTENDED_COLOR_LIGHT.id, ON_OFF_LIGHT.id]]),
+            vec![]
+        );
+        // Device types the table does not name are left alone.
+        assert_eq!(check(&[&[ON_OFF_PLUG_IN_UNIT.id]]), vec![]);
+    }
 }

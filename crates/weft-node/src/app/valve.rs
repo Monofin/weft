@@ -322,6 +322,7 @@ pub struct Motion {
     pub duration_s: Option<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Valve {
     config: Config,
     default_open_duration: Option<u32>,
@@ -586,6 +587,11 @@ impl Part for Valve {
     /// The level settings only with LVL and within their ranges, a
     /// default level LevelStep allows, a duration of at least a second,
     /// known faults and a known starting state.
+    // APP-4.6.4.1-002: TS only on a node with Time Synchronization.
+    fn needs_time_sync(&self) -> bool {
+        self.config.time_sync
+    }
+
     fn check(&self) -> Result<(), ()> {
         let c = &self.config;
         let ok = (c.level || (c.default_open_level.is_none() && c.level_step.is_none()))
@@ -808,6 +814,13 @@ impl Part for Valve {
 
     fn follow_reports(&mut self) {
         self.follows = true;
+    }
+
+    /// The node runs the open duration itself (OpenDuration,
+    /// RemainingDuration, AutoCloseTime): an Open or Close the thing has
+    /// carried out sets it, with the targets the thing then moves to.
+    fn keeps(&self, command: u32) -> bool {
+        matches!(command, cmd::OPEN | cmd::CLOSE)
     }
 
     /// The wall clock changed: AutoCloseTime follows it, the closing time

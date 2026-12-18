@@ -25,13 +25,23 @@ use weft_im::model::event::Timestamp;
 use weft_im::{Status, StatusIB};
 use weft_tlv::{Element, Tag, Value};
 
+pub mod account_login;
 pub mod accuracy;
 pub mod air_quality;
 pub mod alarm;
 pub mod appliance;
+pub mod application_basic;
+pub mod application_launcher;
 pub mod atomic;
+pub mod audio_output;
 pub mod boolean_state;
 pub mod boolean_state_configuration;
+pub mod bridged_commissioning;
+pub mod camera;
+pub mod camera_av_settings;
+pub mod camera_av_stream;
+pub mod channel;
+pub mod chime;
 pub mod closure_control;
 pub mod closure_dimension;
 pub mod color;
@@ -39,6 +49,8 @@ pub mod commodity_metering;
 pub mod commodity_price;
 pub mod commodity_tariff;
 pub mod concentration;
+pub mod content_app_observer;
+pub mod content_launcher;
 pub mod device_energy;
 pub mod door_lock;
 pub mod electrical_energy;
@@ -49,11 +61,15 @@ pub mod energy_preference;
 pub mod energy_types;
 pub mod fan_control;
 pub mod identify;
+pub mod keypad_input;
 pub mod laundry_dryer_controls;
 pub mod laundry_washer_controls;
 pub mod level;
 pub mod low_power;
 pub mod measurement;
+pub mod media;
+pub mod media_input;
+pub mod media_playback;
 pub mod messages;
 pub mod meter_identification;
 pub mod microwave_oven_control;
@@ -64,27 +80,40 @@ pub mod on_off;
 pub mod operational_state;
 pub mod oven_cavity_operational_state;
 pub mod pump;
+pub mod push_av;
 pub(crate) mod quiet;
 pub mod resource_monitoring;
 pub mod scenes;
+pub mod service_area;
 pub mod smoke_co_alarm;
 pub mod soil;
 pub mod switch;
+pub mod target_navigator;
 pub mod temperature_control;
 pub mod thermostat;
+pub mod thread_border_router;
+pub mod thread_dataset;
+pub mod thread_network_diagnostics;
+pub mod thread_network_directory;
 pub mod ui_configuration;
 pub mod valve;
 pub mod vendor;
 pub mod wake_on_lan;
 pub mod water_heater;
+pub mod webrtc;
+pub mod webrtc_types;
+pub mod wifi_network_management;
 pub mod window_covering;
+pub mod zone_management;
 
 /// One endpoint's application clusters, shared by their servers.
 pub type SharedDevice = Arc<Mutex<Device>>;
 
 /// What the application is to do to the thing an endpoint stands for.
 /// Each follows a command, a timer or a recalled scene the node ran; the
-/// attributes already show the outcome.
+/// attributes already show the outcome, but on a device that follows its
+/// thing's reports ([`Device::following_reports`]), where they show it
+/// once the thing reports.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// Start identifying for `time` seconds, or stop when 0 (App 1.2.5.1).
@@ -134,6 +163,9 @@ pub enum Effect {
     Valve(valve::Motion),
     /// Operate a door lock, or keep its credentials (App 5.2).
     DoorLock(door_lock::DoorLockEffect),
+    /// Act for a camera transport (WebRTC, push uploads) or a chime
+    /// (App 11.5 to 11.8).
+    Camera(camera::Action),
     /// Stop, move or calibrate a closure (App 5.4.8).
     ClosureControl(closure_control::Action),
     /// Move one dimension of a closure: a panel (App 5.5.8).
@@ -194,6 +226,35 @@ pub enum Effect {
     /// Act on a request of the Device Energy Management cluster, or end
     /// one the node ran (App 9.2).
     DeviceEnergy(device_energy::Action),
+    /// Set the datasets of a Thread Border Router's radio (App 10.3).
+    ThreadBorderRouter(thread_border_router::Action),
+    /// Reset the counts of a diagnostics cluster that ResetCounts covers
+    /// (for Thread Network Diagnostics, Core 11.14.7.1, OverrunCount
+    /// only: the other counters go back to 0 only when the radio
+    /// restarts).
+    ResetCounts {
+        /// The cluster.
+        cluster: u32,
+    },
+    /// Select or rename an audio output (Audio Output, App 6.5.7).
+    AudioOutput(audio_output::Action),
+    /// Tune to a channel the node picked from the channel list (Channel,
+    /// App 6.6.7).
+    Channel(channel::Action),
+    /// Act on a request of a media cluster: a key, an input, a playback
+    /// command, a navigation target or a content app's message (App 6.8
+    /// to 6.12).
+    Media(media::Request),
+    /// Set up, change or release a camera's streams, or take a snapshot
+    /// (Camera AV Stream Management, App 11.2).
+    CameraAvStream(camera_av_stream::Action),
+    /// Move a camera mechanically, or apply a stream's digital viewport
+    /// (Camera AV Settings User Level Management, App 11.3).
+    CameraAvSettings(camera_av_settings::Action),
+    /// Operate in the selected areas, or skip one (App 1.17.7).
+    ServiceArea(service_area::Action),
+    /// Apply a change of the zones or their triggers (App 2.14.7).
+    ZoneManagement(zone_management::Change),
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.
@@ -250,6 +311,16 @@ impl WallClock {
         })
     }
 
+    /// UTC `utc_ms` in milliseconds since the Matter epoch at System Time
+    /// `now_ms`, local time being `offset_s` ahead.
+    pub fn from_epoch_ms(utc_ms: u64, offset_s: i32, now_ms: u64) -> Self {
+        Self {
+            utc_ms,
+            at: now_ms,
+            offset_s,
+        }
+    }
+
     pub(crate) fn utc_ms_at(&self, now: u64) -> u64 {
         if now >= self.at {
             self.utc_ms + (now - self.at)
@@ -294,6 +365,7 @@ impl WallClock {
 }
 
 /// What a request does besides its answer.
+#[derive(Clone)]
 pub(crate) struct Call {
     /// Now, in System Time milliseconds.
     pub now: u64,
@@ -305,6 +377,11 @@ pub(crate) struct Call {
     pub writer: Option<u64>,
     /// The privileges the requester holds on the cluster instance.
     pub granted: weft_im::acl::Granted,
+    /// The fabric of the armed fail-safe, if one is armed.
+    pub fail_safe: Option<u8>,
+    /// The command is being run again because the thing completed it
+    /// with success ([`Device::completed`]).
+    pub completing: bool,
 }
 
 /// What changed in a device since the node last looked.
@@ -317,6 +394,9 @@ pub(crate) struct Out {
     pub changed: Vec<(u32, u32)>,
     pub events: Vec<(u32, u32, Priority, Value)>,
     pub persist: bool,
+    /// A new value for the General Commissioning cluster's Breadcrumb,
+    /// set by a command that carries one.
+    pub breadcrumb: Option<u64>,
 }
 
 /// A command a device that follows its thing's reports hands to the
@@ -348,15 +428,65 @@ pub struct DeviceCommand {
     pub effects: Vec<Effect>,
     /// The response the node sends on success.
     pub(crate) response: Invoked,
-    /// The cluster's state before and after the command, to undo it by
-    /// if the thing fails it ([`Part::undo_point`]).
-    pub(crate) undo: Option<(Value, Value)>,
+    /// What the node runs again once the thing has carried the command
+    /// out, for the data the node keeps itself.
+    pub(crate) replay: Replay,
+}
+
+/// A command handed to the thing, as the node is to run it again when
+/// the thing completes it: for the data the node keeps of it alone
+/// ([`Device::keeps`]) on success, and for a cluster that reacts to the
+/// thing's failure ([`Part::command_failed`]).
+#[derive(Clone)]
+pub(crate) struct Replay {
+    pub cluster: u32,
+    pub command: u32,
+    pub fields: Value,
+    pub call: Call,
+    /// The groups of the accessing fabric the endpoint is in, for a
+    /// Scenes Management command.
+    pub groups: Option<Vec<u16>>,
+    /// The clusters whose state the node keeps from the command.
+    pub keep: Vec<u32>,
+}
+
+impl std::fmt::Debug for Replay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replay")
+            .field("keep", &self.keep)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two commands are alike by what they ask, whoever asked.
+impl PartialEq for Replay {
+    fn eq(&self, other: &Self) -> bool {
+        (self.cluster, self.command, &self.fields, &self.keep)
+            == (other.cluster, other.command, &other.fields, &other.keep)
+    }
+}
+
+/// A copy of a part, as a box: the state a command or write on a device
+/// that follows its thing's reports is run against and then dropped.
+pub(crate) trait PartClone {
+    fn clone_part(&self) -> Box<dyn Part>;
+    /// The part as itself, for [`Part::keep_pending`].
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl<T: Part + Clone + 'static> PartClone for T {
+    fn clone_part(&self) -> Box<dyn Part> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// A cluster that keeps to itself on its endpoint: its state, its
 /// behaviour, what it saves. The clusters that act on each other (On/Off,
 /// Level Control, Scenes) are the device's own fields instead.
-pub(crate) trait Part: Send {
+pub(crate) trait Part: Send + PartClone {
     fn def(&self) -> &'static ClusterDef;
     fn instance_config(&self) -> InstanceConfig;
     /// Whether the configuration is one the cluster allows.
@@ -393,6 +523,12 @@ pub(crate) trait Part: Send {
     /// [`DeviceCommand`], whether or not the device follows its thing.
     fn defers(&self) -> bool {
         false
+    }
+    /// Whether this command is the thing's to carry out and answer, as a
+    /// [`DeviceCommand`]; [`Part::defers`] by default. Asked after the
+    /// part ran the command, so a part may answer some requests itself.
+    fn defers_command(&self, _command: u32) -> bool {
+        self.defers()
     }
     /// The cluster's scene attributes as they stand, for a scene; `None`
     /// for a cluster with none.
@@ -454,6 +590,12 @@ pub(crate) trait Part: Send {
     fn power_up(&mut self, _starts_on: bool, _out: &mut Out) {}
     /// The On/Off cluster on the endpoint went from off to on.
     fn turned_on(&mut self, _out: &mut Out) {}
+    /// Whether the cluster, as configured, needs the node's Time
+    /// Synchronization cluster (the Valve's TimeSync feature, say).
+    fn needs_time_sync(&self) -> bool {
+        false
+    }
+
     /// Whether the cluster needs an On/Off cluster on the endpoint.
     fn needs_on_off(&self) -> bool {
         false
@@ -480,6 +622,13 @@ pub(crate) trait Part: Send {
     /// cluster that follows state kept outside its endpoint (the Closure
     /// Control and Closure Dimension clusters of one closure).
     fn poll(&mut self, _now: u64, _out: &mut Out) {}
+    /// The base cluster this one is derived from, when the base has a
+    /// cluster ID of its own: with both on one endpoint, the two are one
+    /// instance (Core 7.10.6), and each attribute they share follows the
+    /// other's.
+    fn base(&self) -> Option<u32> {
+        None
+    }
     fn save(&self) -> Option<Value> {
         None
     }
@@ -488,24 +637,48 @@ pub(crate) trait Part: Send {
     }
     /// A fabric left.
     fn remove_fabric(&mut self, _fabric: u8, _out: &mut Out) {}
-    /// The state a command on a device that follows its thing's reports
-    /// changes before the thing has acted, to put back if the thing
-    /// fails the command; `None` for a cluster whose commands change
-    /// nothing of the node's own until the thing reports.
-    fn undo_point(&self, _now: u64) -> Option<Value> {
+    /// Whether the node itself keeps what `command` changes of this
+    /// cluster on a device that follows its thing's reports, as data the
+    /// thing has no part in (a door lock's users, say). The command
+    /// changes it only once the thing completes the command with
+    /// success, by running it again then; the other commands change
+    /// nothing until the thing reports.
+    fn keeps(&self, _command: u32) -> bool {
+        false
+    }
+    /// Whether a write of `attribute` is the node's own data alone, with
+    /// nothing for the thing to apply (a Thread Network Directory's
+    /// preferred network, say): the write stands at once, even on a
+    /// device that follows its thing's reports, and the thing is not
+    /// handed it.
+    fn keeps_write(&self, _attribute: u32) -> bool {
+        false
+    }
+    /// A command on a device that follows its thing's reports ran on a
+    /// copy of the cluster (`ran`) and was handed to the thing: the
+    /// cluster takes what the copy noted, unseen by clients, to read the
+    /// thing's coming reports by (the source of a lock operation, say).
+    fn keep_pending(&mut self, _ran: &dyn Part) {}
+    /// The thing failed `command`, handed to it on a device that follows
+    /// its thing's reports: nothing of the cluster had changed, but the
+    /// cluster may tell of the failure (LockOperationError) or forget
+    /// what it noted with [`Part::keep_pending`].
+    fn command_failed(&mut self, _command: u32, _now: u64, _out: &mut Out) {}
+    /// The fail-safe expired (Core 11.10.7.2.2): the command of the
+    /// cluster that was waiting on it, if any, which then ends with
+    /// TIMEOUT.
+    fn fail_safe_expired(&mut self, _now: u64, _out: &mut Out) -> Option<u32> {
         None
     }
-    /// The thing failed `command`: what it changed, from `before` to
-    /// `after` (two [`Part::undo_point`]s), goes back.
-    fn command_failed(
-        &mut self,
-        _command: u32,
-        _before: &Value,
-        _after: &Value,
-        _now: u64,
-        _out: &mut Out,
-    ) {
-    }
+    /// The device is being built: the clusters on the endpoint and the
+    /// node's SupportedFabrics, before [`Part::check`].
+    fn built(&mut self, _endpoint_clusters: &[u32], _supported_fabrics: u8) {}
+    /// The node is being reset to factory defaults.
+    fn factory_reset(&mut self, _out: &mut Out) {}
+    /// The active datasets of every Thread Border Router Management
+    /// cluster on the node, each time the node takes the devices'
+    /// changes (for the Thread Network Directory, App 10.4.5.2).
+    fn node_thread_networks(&mut self, _active: &[Vec<u8>], _out: &mut Out) {}
     /// A tariff the application published (Commodity Tariff only).
     fn tariff(
         &mut self,
@@ -524,6 +697,28 @@ pub(crate) trait Part: Send {
     ) -> Result<(), Status> {
         Err(Status::UNSUPPORTED_CLUSTER)
     }
+    /// What the camera behind the endpoint did (the camera transports
+    /// and Chime only).
+    fn camera_activity(
+        &mut self,
+        _a: &camera::Activity,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_CLUSTER)
+    }
+    /// Streams (by ID) a transport took into use (`add`) or let go of
+    /// (Camera AV Stream Management only, for its ReferenceCount).
+    fn stream_references(&mut self, _video: &[u16], _audio: &[u16], _add: bool, _out: &mut Out) {}
+    /// Whether the cluster follows the other clusters of its endpoint
+    /// with [`Part::among`].
+    fn acts_among(&self) -> bool {
+        false
+    }
+    /// Looks at the other clusters of the endpoint (`peers`, without
+    /// this one) whenever the node takes the device's changes: the
+    /// camera transports ending sessions a privacy mode now forbids.
+    fn among(&mut self, _now: u64, _peers: &mut BTreeMap<u32, Box<dyn Part>>, _out: &mut Out) {}
 }
 
 /// Why an endpoint's clusters cannot be built.
@@ -569,7 +764,32 @@ pub struct Device {
     pub(crate) extensions: BTreeMap<u32, (Vec<vendor::VendorExtension>, Option<vendor::Store>)>,
     /// A manufacturer's cluster whose description broke a rule.
     invalid: Option<u32>,
+    /// On a device that follows its thing's reports: for each attribute
+    /// a write handed to the thing and whose value the thing has not
+    /// echoed yet, how many such writes are outstanding and the value
+    /// the last one asked for. A list written in chunks (a REPLACE then
+    /// ADDs, Core 8.7.3.2) builds each ADD on that value, not on the
+    /// list still shown.
+    unechoed: BTreeMap<(u32, u32), (u32, Value)>,
     pub(crate) out: Out,
+}
+
+/// Every cluster of a device as it stood, and how far its [`Out`] had
+/// got ([`Device::snapshot`]).
+struct Snapshot {
+    identify: Option<identify::Identify>,
+    on_off: Option<on_off::OnOff>,
+    level: Option<level::Level>,
+    color: Option<color::Color>,
+    thermostat: Option<thermostat::Thermostat>,
+    scenes: Option<scenes::Scenes>,
+    parts: BTreeMap<u32, Box<dyn Part>>,
+    stores: BTreeMap<u32, Option<vendor::Store>>,
+    global: BTreeMap<u8, Vec<scenes::FieldSet>>,
+    recalling: Option<u8>,
+    level_command_options: Option<u8>,
+    last_on: Option<bool>,
+    marks: (usize, usize, usize, usize, bool),
 }
 
 impl Device {
@@ -668,20 +888,37 @@ impl Device {
         self
     }
 
-    /// The thing's state is what it reports: the On/Off, Level Control
-    /// and Color Control attributes change only by
-    /// [`crate::runtime::Node::report_attribute`], never by a command
-    /// itself. A command, or a scene recalled, that would change them is
-    /// checked as usual and handed to the application as a
-    /// [`DeviceCommand`]; its response waits until the application
-    /// completes it, after the thing acted (or failed to). Every command
-    /// of those clusters that passes the checks comes so, with its fields,
-    /// even one with no effect on the node's state (a Stop, say). For a
-    /// bridged device whose commands go over another network. Group
-    /// commands come the same way, with ticket 0 and their group, and are
-    /// answered by no one. Attribute writes and other clusters are
-    /// unchanged; a command of another cluster with such effects (a scene
-    /// recalled) comes as a [`DeviceCommand`] too.
+    /// The thing's state is what it reports: no command and no write
+    /// changes an attribute, a data version or an event of the device
+    /// before the thing reports, by
+    /// [`crate::runtime::Node::report_attribute`] or a cluster's own
+    /// report (such as [`crate::runtime::Node::door_lock_activity`]).
+    ///
+    /// A command, or a scene recalled, is checked as usual and, when it
+    /// has something for the thing to do, handed to the application as a
+    /// [`DeviceCommand`] with its fields and effects; its response waits
+    /// until the application completes it, after the thing acted (or
+    /// failed to). Every command of On/Off, Level Control and Color
+    /// Control that passes the checks comes so, even one with no effect
+    /// on the node's state (a Stop, say). The data the node keeps of a
+    /// command itself, which the thing has no part in (a door lock's
+    /// users and schedules, the countdown of Identify or of a valve's
+    /// open duration, the messages queued, a thermostat's presets and
+    /// schedules, the scene recalled), changes when the application
+    /// completes the command with success, never before. A command the
+    /// node serves alone, with nothing for the thing (adding a scene,
+    /// reading a user), takes effect at once. Group commands come the
+    /// same way, with ticket 0 and their group, and are answered by no
+    /// one; what the node keeps of them takes effect at once.
+    ///
+    /// A write is checked and answered (SUCCESS or the error) and handed
+    /// to the application as [`Effect::Written`]; the attribute, its data
+    /// version and its reports change when the application reports the
+    /// value the thing applied with
+    /// [`crate::runtime::Node::report_attribute`], which takes any
+    /// writable attribute of a following device as a write would be
+    /// taken. For a bridged device whose commands go over another
+    /// network.
     pub fn following_reports(mut self) -> Self {
         self.follows_reports = true;
         self
@@ -771,7 +1008,20 @@ impl Device {
         {
             return Err(DeviceError::Setting(id));
         }
+        if crate::clusters::lock(core).time_sync.is_none()
+            && let Some(id) = self
+                .parts
+                .iter()
+                .find_map(|(id, p)| p.needs_time_sync().then_some(*id))
+        {
+            return Err(DeviceError::Setting(id));
+        }
         self.last_on = self.on_off.as_ref().map(|o| o.on);
+        let ids: Vec<u32> = self.parts.keys().copied().collect();
+        let fabrics = crate::clusters::lock(core).commissioning.supported_fabrics;
+        for p in self.parts.values_mut() {
+            p.built(&ids, fabrics);
+        }
         for (id, p) in &self.parts {
             p.check().map_err(|_| DeviceError::Setting(*id))?;
             if p.watches_all().iter().any(|(c, _)| {
@@ -860,34 +1110,191 @@ impl Device {
         }
     }
 
-    /// What changed since the last call.
-    /// Runs a command on a device that follows its thing's reports: the
-    /// state clusters are put back as they were, and what the command
-    /// would have done is returned as effects instead.
-    pub(crate) fn as_request(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> Invoked,
-    ) -> (Invoked, Vec<Effect>) {
-        if !self.follows_reports {
-            return (run(self), Vec::new());
+    /// Every cluster's state as it stands, to put back with
+    /// [`Device::restore_except`].
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            identify: self.identify.clone(),
+            on_off: self.on_off.clone(),
+            level: self.level.clone(),
+            color: self.color.clone(),
+            thermostat: self.thermostat.clone(),
+            scenes: self.scenes.clone(),
+            parts: self
+                .parts
+                .iter()
+                .map(|(id, p)| (*id, p.clone_part()))
+                .collect(),
+            stores: self
+                .extensions
+                .iter()
+                .map(|(id, x)| (*id, x.1.clone()))
+                .collect(),
+            global: self.global.clone(),
+            recalling: self.recalling,
+            level_command_options: self.level_command_options,
+            last_on: self.last_on,
+            marks: (
+                self.out.effects.len(),
+                self.out.commands.len(),
+                self.out.changed.len(),
+                self.out.events.len(),
+                self.out.persist,
+            ),
         }
-        let state = (self.on_off.clone(), self.level.clone(), self.color.clone());
-        let marks = (
-            self.out.effects.len(),
-            self.out.changed.len(),
-            self.out.events.len(),
-        );
-        let r = run(self);
-        (self.on_off, self.level, self.color) = state;
-        let followed = |c: u32| matches!(c, on_off::ID | level::ID | color::ID);
-        let mut kept = self.out.changed.split_off(marks.1);
-        kept.retain(|(c, _)| !followed(*c));
+    }
+
+    /// Puts every cluster back as it was at the snapshot, but those
+    /// `keep` names, and drops what the others changed and told since;
+    /// returns the effects since the snapshot, which leave the device's
+    /// own. A part put back takes what its copy noted for the thing's
+    /// reports to come ([`Part::keep_pending`]), unless `pending` is
+    /// false: a command run again on completion took its notes the first
+    /// time.
+    fn restore_except(
+        &mut self,
+        s: Snapshot,
+        keep: impl Fn(u32) -> bool,
+        pending: bool,
+    ) -> Vec<Effect> {
+        let Snapshot {
+            identify,
+            on_off,
+            level,
+            color,
+            thermostat,
+            scenes,
+            parts,
+            stores,
+            global,
+            recalling,
+            level_command_options,
+            last_on,
+            marks,
+        } = s;
+        if !keep(identify::ID) {
+            self.identify = identify;
+        }
+        if !keep(on_off::ID) {
+            self.on_off = on_off;
+            self.last_on = last_on;
+            self.global = global;
+        }
+        if !keep(level::ID) {
+            self.level = level;
+            self.level_command_options = level_command_options;
+        }
+        if !keep(color::ID) {
+            self.color = color;
+        }
+        if !keep(thermostat::ID) {
+            self.thermostat = thermostat;
+        }
+        if !keep(scenes::ID) {
+            self.scenes = scenes;
+            self.recalling = recalling;
+        }
+        for (id, mut p) in parts {
+            if keep(id) {
+                continue;
+            }
+            if let Some(ran) = self.parts.remove(&id)
+                && pending
+            {
+                p.keep_pending(ran.as_ref());
+            }
+            self.parts.insert(id, p);
+        }
+        for (id, store) in stores {
+            if !keep(id)
+                && let Some(x) = self.extensions.get_mut(&id)
+            {
+                x.1 = store;
+            }
+        }
+        let (effects, commands, changed, events, persist) = marks;
+        self.out.commands.truncate(commands);
+        let mut kept = self.out.changed.split_off(changed);
+        kept.retain(|(c, _)| keep(*c));
         self.out.changed.extend(kept);
-        let mut kept = self.out.events.split_off(marks.2);
-        kept.retain(|(c, ..)| !followed(*c));
+        let mut kept = self.out.events.split_off(events);
+        kept.retain(|(c, ..)| keep(*c));
         self.out.events.extend(kept);
-        let effects = self.out.effects.split_off(marks.0);
-        (r, effects)
+        // A save more than needed does no harm.
+        self.out.persist |= persist;
+        self.out.effects.split_off(effects)
+    }
+
+    /// The clusters whose state the node keeps itself from `command`,
+    /// on a device that follows its thing's reports: the state changes
+    /// when the thing completes the command with success, not before.
+    /// Identify counts IdentifyTime down itself, the Scenes Management
+    /// cluster keeps the scene last recalled and whether the scenes are
+    /// still valid after any command, a thermostat its presets and
+    /// schedules, and a part says so for its own ([`Part::keeps`]).
+    pub(crate) fn keeps(&self, cluster: u32, command: u32) -> Vec<u32> {
+        let own = match cluster {
+            identify::ID | scenes::ID => true,
+            // The presets and schedules are the node's to keep and run.
+            thermostat::ID => matches!(
+                command,
+                atomic::ATOMIC_REQUEST
+                    | thermostat::cmd::SET_ACTIVE_SCHEDULE_REQUEST
+                    | thermostat::cmd::SET_ACTIVE_PRESET_REQUEST
+            ),
+            on_off::ID | level::ID | color::ID => false,
+            _ => self.parts.get(&cluster).is_some_and(|p| p.keeps(command)),
+        };
+        let mut keep = if own { vec![cluster] } else { Vec::new() };
+        // The scenes' validity is the node's: a command that changes a
+        // scene's attributes ends it when the thing has carried it out.
+        if self.scenes.is_some() && cluster != scenes::ID {
+            keep.push(scenes::ID);
+        }
+        keep
+    }
+
+    /// A command handed to the thing completed: on success, the node
+    /// runs it again for the data it keeps itself, now that the thing
+    /// has acted; on failure, the cluster hears of it.
+    pub(crate) fn completed(&mut self, r: &Replay, ok: bool, now: u64) -> Option<Invoked> {
+        if !ok {
+            if let Some(p) = self.parts.get_mut(&r.cluster) {
+                p.command_failed(r.command, now, &mut self.out);
+            }
+            return None;
+        }
+        if r.keep.is_empty() {
+            return None;
+        }
+        let snap = self.snapshot();
+        let call = Call {
+            now,
+            completing: true,
+            ..r.call.clone()
+        };
+        let again = self.run_command(r.cluster, r.command, &r.fields, &call, r.groups.as_deref());
+        // The replay is not a second request: what it noted (a key
+        // pressed again, say) is dropped with the rest.
+        self.restore_except(snap, |c| r.keep.contains(&c), false);
+        // The answer is the one the data the node keeps was changed by:
+        // another command may have taken the slot or index the first run
+        // found free while the thing was acting.
+        (r.keep.contains(&r.cluster) && !matches!(again, Invoked::Deferred)).then_some(again)
+    }
+
+    fn run_command(
+        &mut self,
+        cluster: u32,
+        command: u32,
+        fields: &Value,
+        call: &Call,
+        groups: Option<&[u16]>,
+    ) -> Invoked {
+        match groups {
+            Some(groups) => self.scenes_invoke(command, fields, call, &|g| groups.contains(&g)),
+            None => self.invoke(cluster, command, fields, call),
+        }
     }
 
     pub(crate) fn take_out(&mut self, now: u64) -> Out {
@@ -900,9 +1307,65 @@ impl Device {
         for p in self.parts.values_mut() {
             p.poll(now, &mut self.out);
         }
+        let among: Vec<u32> = self
+            .parts
+            .iter()
+            .filter(|(_, p)| p.acts_among())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in among {
+            if let Some(mut p) = self.parts.remove(&id) {
+                p.among(now, &mut self.parts, &mut self.out);
+                self.parts.insert(id, p);
+            }
+        }
         self.last_on = on;
+        self.mirror_derived(now);
         self.pass_watched();
         std::mem::take(&mut self.out)
+    }
+
+    /// A derived cluster and its base on one endpoint are one instance
+    /// (Core 7.10.6): an attribute of one that changed is given to the
+    /// other as the thing's report, when the two differ.
+    fn mirror_derived(&mut self, now: u64) {
+        let pairs: Vec<(u32, u32)> = self
+            .parts
+            .iter()
+            .filter_map(|(id, p)| p.base().map(|b| (*id, b)))
+            .filter(|(_, b)| self.parts.contains_key(b))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let changed = self.out.changed.clone();
+        for (derived, base) in pairs {
+            for &(c, a) in &changed {
+                let to = match c {
+                    _ if c == derived => base,
+                    _ if c == base => derived,
+                    _ => continue,
+                };
+                let (Some(from), Some(other)) = (self.parts.get(&c), self.parts.get(&to)) else {
+                    continue;
+                };
+                // Only what the base defines is shared.
+                if self.parts[&base].def().attribute(a).is_none() {
+                    continue;
+                }
+                let Ok(v) = from.read(a, now) else {
+                    continue;
+                };
+                if other.read(a, now).as_ref() == Ok(&v) {
+                    continue;
+                }
+                if let Some(p) = self.parts.get_mut(&to) {
+                    // A value the other cannot take (a phase outside a
+                    // derived cluster's own) leaves it as it was.
+                    let _ = p.report(a, &v, now, &mut self.out);
+                }
+            }
+        }
     }
 
     /// Gives each part that watches another's attribute its value.
@@ -945,7 +1408,10 @@ impl Device {
     fn defers(&self, cluster: u32, command: u32) -> bool {
         self.extension(cluster)
             .is_some_and(|x| x.has_command(command))
-            || self.parts.get(&cluster).is_some_and(|p| p.defers())
+            || self
+                .parts
+                .get(&cluster)
+                .is_some_and(|p| p.defers_command(command))
     }
 
     /// An event the thing reported.
@@ -1052,6 +1518,14 @@ impl Device {
     ) -> Result<(), Status> {
         let value = r?;
         self.scene_attribute_changed(cluster, attribute);
+        if self
+            .parts
+            .get(&cluster)
+            .is_some_and(|p| p.keeps_write(attribute))
+        {
+            self.out.persist = true;
+            return Ok(());
+        }
         self.out.effects.push(Effect::Written {
             cluster,
             attribute,
@@ -1062,6 +1536,61 @@ impl Device {
     }
 
     fn invoke(&mut self, cluster: u32, command: u32, fields: &Value, call: &Call) -> Invoked {
+        let mark = self.out.effects.len();
+        let r = self.invoke_cluster(cluster, command, fields, call);
+        // DEV 10.1.4: a command for a Content App that reaches the thing
+        // launches the app first, unless it is in the foreground already.
+        let ok = match &r {
+            Invoked::Status(s) => s.status == Status::SUCCESS,
+            Invoked::Response(..) | Invoked::Deferred => true,
+        };
+        if ok
+            && (self.out.effects.len() > mark || self.defers(cluster, command))
+            && let Some(application) = self.content_app_to_launch(cluster)
+        {
+            self.out.effects.insert(
+                mark.min(self.out.effects.len()),
+                Effect::Media(media::Request::LaunchContentApp { application }),
+            );
+        }
+        r
+    }
+
+    /// The Content App to launch before a command of `cluster` (DEV
+    /// 10.1.4, App 6.11): on an endpoint with an Application Basic
+    /// cluster, which stands for a Content App, when the app is not
+    /// running in the foreground. The Application Launcher's own
+    /// commands start, stop and hide the app themselves.
+    fn content_app_to_launch(&self, cluster: u32) -> Option<application_basic::Application> {
+        if cluster == application_launcher::ID {
+            return None;
+        }
+        let basic = self.parts.get(&application_basic::ID)?;
+        let focus = application_basic::ApplicationStatus::ActiveVisibleFocus as u64;
+        if basic.read(application_basic::attr::STATUS, 0) == Ok(Value::Unsigned(focus)) {
+            return None;
+        }
+        application_basic::Application::decode(
+            &basic.read(application_basic::attr::APPLICATION, 0).ok()?,
+        )
+    }
+
+    /// The ApplicationName of the endpoint's Application Basic cluster,
+    /// if it has one.
+    pub(crate) fn application_name(&self) -> Option<Value> {
+        self.parts
+            .get(&application_basic::ID)?
+            .read(application_basic::attr::APPLICATION_NAME, 0)
+            .ok()
+    }
+
+    fn invoke_cluster(
+        &mut self,
+        cluster: u32,
+        command: u32,
+        fields: &Value,
+        call: &Call,
+    ) -> Invoked {
         if let Some(x) = self.extension(cluster)
             && x.has_command(command)
         {
@@ -1228,21 +1757,42 @@ impl Device {
         }
     }
 
-    fn undo_point(&self, cluster: u32, now: u64) -> Option<Value> {
-        self.parts.get(&cluster).and_then(|p| p.undo_point(now))
+    /// The fail-safe expired: the clusters and commands that waited on
+    /// it.
+    pub(crate) fn fail_safe_expired(&mut self, now: u64) -> Vec<(u32, u32)> {
+        let mut waiting = Vec::new();
+        for (id, p) in self.parts.iter_mut() {
+            if let Some(command) = p.fail_safe_expired(now, &mut self.out) {
+                waiting.push((*id, command));
+            }
+        }
+        waiting
     }
 
-    /// The thing failed a command it was handed: the cluster undoes what
-    /// the command changed.
-    pub(crate) fn command_failed(
-        &mut self,
-        cluster: u32,
-        command: u32,
-        (before, after): &(Value, Value),
-        now: u64,
-    ) {
-        if let Some(p) = self.parts.get_mut(&cluster) {
-            p.command_failed(command, before, after, now, &mut self.out);
+    /// The active dataset of this endpoint's Thread Border Router
+    /// Management cluster, if it has one.
+    pub(crate) fn thread_network(&self) -> Option<Vec<u8>> {
+        match self
+            .parts
+            .get(&thread_border_router::ID)?
+            .read(thread_border_router::OWN_NETWORK, 0)
+        {
+            Ok(Value::Bytes(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The active datasets of the node's border routers.
+    pub(crate) fn node_thread_networks(&mut self, active: &[Vec<u8>]) {
+        for p in self.parts.values_mut() {
+            p.node_thread_networks(active, &mut self.out);
+        }
+    }
+
+    /// The node is being reset to factory defaults.
+    pub(crate) fn factory_reset(&mut self) {
+        for p in self.parts.values_mut() {
+            p.factory_reset(&mut self.out);
         }
     }
 
@@ -1257,6 +1807,15 @@ impl Device {
             .get_mut(&door_lock::ID)
             .ok_or(Status::UNSUPPORTED_CLUSTER)?;
         p.door_lock(a, now, &mut self.out)
+    }
+
+    /// What the camera behind the endpoint did, on the cluster it is for.
+    pub(crate) fn camera_activity(&mut self, a: &camera::Activity, now: u64) -> Result<(), Status> {
+        let p = self
+            .parts
+            .get_mut(&a.cluster())
+            .ok_or(Status::UNSUPPORTED_CLUSTER)?;
+        p.camera_activity(a, now, &mut self.out)
     }
 
     /// A tariff the application published, on the Commodity Tariff
@@ -1283,8 +1842,105 @@ impl Device {
     }
 
     /// The application reports a value it learnt from the thing (CORE
-    /// 9.12.4.2): a manual change of a controlled state, or a reading.
+    /// 9.12.4.2): a manual change of a controlled state, or a reading. On
+    /// a device that follows its thing's reports, a writable attribute
+    /// the cluster takes no report of otherwise is the setting the thing
+    /// applied, after a write or of its own accord: it is taken as a
+    /// write would be, the thing hearing nothing of it again.
     pub(crate) fn report(
+        &mut self,
+        cluster: u32,
+        attribute: u32,
+        value: &Value,
+        now: u64,
+    ) -> Result<(), Status> {
+        // The thing echoes one write it was handed (or a value of its
+        // own, which ends the writes' wait all the same once it is the
+        // value last asked for).
+        if let Some(e) = self.unechoed.get_mut(&(cluster, attribute)) {
+            e.0 -= 1;
+            if e.0 == 0 || e.1 == *value {
+                self.unechoed.remove(&(cluster, attribute));
+            }
+        }
+        match self.report_own(cluster, attribute, value, now) {
+            Err(Status::UNSUPPORTED_ATTRIBUTE)
+                if self.follows_reports && self.writable(cluster, attribute) =>
+            {
+                self.apply_setting(cluster, attribute, value, now)
+            }
+            r => r,
+        }
+    }
+
+    /// The definition of one of the endpoint's clusters.
+    fn def_of(&self, cluster: u32) -> Option<&'static ClusterDef> {
+        match cluster {
+            identify::ID => self.identify.as_ref().map(|_| &identify::DEF),
+            on_off::ID => self.on_off.as_ref().map(|_| &on_off::DEF),
+            level::ID => self.level.as_ref().map(|_| &level::DEF),
+            color::ID => self.color.as_ref().map(|_| &color::DEF),
+            thermostat::ID => self.thermostat.as_ref().map(|_| &thermostat::DEF),
+            scenes::ID => None,
+            _ => self.parts.get(&cluster).map(|p| p.def()),
+        }
+    }
+
+    /// Whether the endpoint's `cluster` has `attribute` and clients may
+    /// write it.
+    fn writable(&self, cluster: u32, attribute: u32) -> bool {
+        self.def_of(cluster)
+            .and_then(|d| d.attribute(attribute))
+            .is_some_and(|a| a.write.is_some())
+            && self.read(cluster, attribute, 0, None).is_ok()
+    }
+
+    /// Every attribute value of `cluster`, as clients read them.
+    fn values(&self, cluster: u32, now: u64) -> Vec<(u32, Result<Value, Status>)> {
+        self.def_of(cluster).map_or(Vec::new(), |d| {
+            d.attributes
+                .iter()
+                .map(|a| (a.id, self.read(cluster, a.id, now, None)))
+                .collect()
+        })
+    }
+
+    /// A setting the thing applied: the cluster takes it as a write
+    /// (with the write's checks and consequences), the effects for the
+    /// thing dropped. The data changes only if the value did.
+    fn apply_setting(
+        &mut self,
+        cluster: u32,
+        attribute: u32,
+        value: &Value,
+        now: u64,
+    ) -> Result<(), Status> {
+        let before = self.values(cluster, now);
+        let marks = (self.out.effects.len(), self.out.changed.len());
+        let r = self.write(
+            cluster,
+            attribute,
+            WriteOp::Replace(value.clone()),
+            now,
+            None,
+            None,
+        );
+        self.out.effects.truncate(marks.0);
+        // Only what really changed is a change of data: the setting the
+        // thing applied may be the one shown already.
+        let after = self.values(cluster, now);
+        let differs = |a: u32| before.iter().find(|b| b.0 == a) != after.iter().find(|b| b.0 == a);
+        let mut kept = self.out.changed.split_off(marks.1);
+        kept.retain(|(c, a)| *c != cluster || differs(*a));
+        self.out.changed.extend(kept);
+        r?;
+        if differs(attribute) {
+            self.out.changed.push((cluster, attribute));
+        }
+        Ok(())
+    }
+
+    fn report_own(
         &mut self,
         cluster: u32,
         attribute: u32,
@@ -1337,6 +1993,9 @@ impl Device {
                     .ok_or(Status::UNSUPPORTED_CLUSTER)?;
                 t.report(attribute, value, now, &mut self.out)
             }
+            // IdentifyTime is the node's to count down; a following
+            // device takes it as the thing applied it.
+            identify::ID if self.identify.is_some() => Err(Status::UNSUPPORTED_ATTRIBUTE),
             _ => {
                 match self.parts.get_mut(&cluster) {
                     Some(p) => p.report(attribute, value, now, &mut self.out),
@@ -1432,7 +2091,68 @@ impl ClusterServer for Server {
         let writer = atomic::Writer::of(req.accessing().fabric(), peer_node(req));
         let mut d = lock(&self.dev);
         let fabric = req.accessing().fabric();
-        let r = d.write(self.cluster, attribute, op, ms(req.now), writer, fabric);
+        // On a device that follows its thing's reports, a write that goes
+        // to the thing is checked and answered, and then taken back: the
+        // value, and the data version with it, changes when the thing
+        // reports it applied ([`Device::report`]). A write the node keeps
+        // alone (staged in an atomic write) stands.
+        let snap = d.follows_reports.then(|| d.snapshot());
+        let now = ms(req.now);
+        // An ADD after a write the thing has not echoed yet adds to the
+        // list that write asked for: the shown list is put to it first,
+        // silently, on the copy that is then taken back.
+        let primed = match (&op, &snap) {
+            (WriteOp::Append(_), Some(_)) => {
+                match d.unechoed.get(&(self.cluster, attribute)).cloned() {
+                    Some((_, list)) => {
+                        let at = (d.out.effects.len(), d.out.changed.len(), d.out.events.len());
+                        let p = d.write(
+                            self.cluster,
+                            attribute,
+                            WriteOp::Replace(list),
+                            now,
+                            None,
+                            None,
+                        );
+                        d.out.effects.truncate(at.0);
+                        d.out.changed.truncate(at.1);
+                        d.out.events.truncate(at.2);
+                        p.is_ok()
+                    }
+                    None => true,
+                }
+            }
+            _ => true,
+        };
+        let r = if primed {
+            d.write(self.cluster, attribute, op, now, writer, fabric)
+        } else {
+            Err(Status::FAILURE)
+        };
+        if let Some(s) = snap
+            && d.out.effects.len() > s.marks.0
+        {
+            let effects = d.restore_except(s, |_| false, true);
+            if r.is_ok() {
+                req.defer_change();
+                if let Some(v) = effects.iter().rev().find_map(|e| match e {
+                    Effect::Written {
+                        cluster,
+                        attribute: a,
+                        value,
+                    } if *cluster == self.cluster && *a == attribute => Some(value.clone()),
+                    _ => None,
+                }) {
+                    let e = d
+                        .unechoed
+                        .entry((self.cluster, attribute))
+                        .or_insert((0, Value::Null));
+                    *e = (e.0 + 1, v);
+                }
+            }
+            d.out.effects.extend(effects);
+        }
+        d.mirror_derived(ms(req.now));
         flush(&mut d.out, req);
         r.map_err(StatusIB::new)
     }
@@ -1444,6 +2164,8 @@ impl ClusterServer for Server {
             group: req.group,
             writer: peer_node(req),
             granted: req.granted,
+            fail_safe: crate::clusters::lock(&self.core).fail_safe_fabric(),
+            completing: false,
         };
         let cluster = self.cluster;
         let groups = (cluster == scenes::ID).then(|| {
@@ -1453,15 +2175,13 @@ impl ClusterServer for Server {
         });
         let mut d = lock(&self.dev);
         let follows = d.follows_reports;
-        let before = if follows {
-            d.undo_point(cluster, call.now)
-        } else {
-            None
-        };
-        let (r, effects) = d.as_request(|d| match &groups {
-            Some(groups) => d.scenes_invoke(command, fields, &call, &|g| groups.contains(&g)),
-            None => d.invoke(cluster, command, fields, &call),
-        });
+        // On a device that follows its thing's reports, the command runs
+        // against the clusters as they stand and is then taken back if it
+        // goes to the thing: nothing a client can see changes until the
+        // thing reports, or, for what the node keeps itself, until the
+        // thing completes the command.
+        let snap = follows.then(|| d.snapshot());
+        let r = d.run_command(cluster, command, fields, &call, groups.as_deref());
         let ok = match &r {
             Invoked::Status(s) => s.status == Status::SUCCESS,
             Invoked::Response(..) => true,
@@ -1469,8 +2189,36 @@ impl ClusterServer for Server {
         };
         let followed = matches!(cluster, on_off::ID | level::ID | color::ID);
         let defers = d.defers(cluster, command);
-        let r = if !ok || !(follows && followed) && !defers && effects.is_empty() {
-            // A failed command did nothing.
+        let effects_now = snap
+            .as_ref()
+            .map_or(0, |s| d.out.effects.len().saturating_sub(s.marks.0));
+        let forwarded = ok && (defers || follows && (followed || effects_now > 0));
+        let keep = d.keeps(cluster, command);
+        let effects = match snap {
+            Some(s) if forwarded => {
+                // A group command is completed by no one: what the node
+                // keeps of it takes effect at once.
+                let k: &[u32] = if req.group { &keep } else { &[] };
+                d.restore_except(s, |c| k.contains(&c), true)
+            }
+            Some(s) => {
+                // A command the node serves alone, or one that failed:
+                // its own changes stand (a wrong code counted, say); the
+                // thing hears of nothing.
+                let at = s.marks.0.min(d.out.effects.len());
+                d.out.effects.split_off(at)
+            }
+            None => Vec::new(),
+        };
+        let replay = Replay {
+            cluster,
+            command,
+            fields: fields.clone(),
+            call: call.clone(),
+            groups,
+            keep,
+        };
+        let r = if !forwarded {
             r
         } else if req.group {
             // No one awaits a group command's response.
@@ -1486,11 +2234,10 @@ impl ClusterServer for Server {
                 group,
                 effects,
                 response: r.clone(),
-                undo: None,
+                replay,
             });
             r
         } else {
-            let undo = before.and_then(|b| Some((b, d.undo_point(cluster, call.now)?)));
             d.out.commands.push(DeviceCommand {
                 ticket: req.ticket,
                 cluster,
@@ -1499,10 +2246,11 @@ impl ClusterServer for Server {
                 group: None,
                 effects,
                 response: r,
-                undo,
+                replay,
             });
             Invoked::Deferred
         };
+        d.mirror_derived(ms(req.now));
         flush(&mut d.out, req);
         r
     }

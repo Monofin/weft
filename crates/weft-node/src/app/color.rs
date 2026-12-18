@@ -1232,10 +1232,20 @@ impl Color {
         own.max(thing)
     }
 
+    /// Sets one of the color loop's attributes as the thing reported it,
+    /// marking it when it changed.
+    fn set_loop_field(&mut self, out: &mut Out, attribute: u32, set: impl FnOnce(&mut Self)) {
+        let before = self.read(attribute, 0);
+        set(self);
+        if self.read(attribute, 0) != before {
+            out.changed.push((ID, attribute));
+        }
+    }
+
     /// A setting a device that follows its thing's reports learnt from
     /// the thing: RemainingTime of its own transition, the color mode,
     /// Options, CoupleColorTempToLevelMinMireds,
-    /// StartUpColorTemperatureMireds.
+    /// StartUpColorTemperatureMireds, the color loop's attributes.
     pub(crate) fn report_setting(
         &mut self,
         attribute: u32,
@@ -1310,6 +1320,32 @@ impl Color {
                 }
             }
             attr::START_UP_COLOR_TEMPERATURE_MIREDS => self.write(attribute, v, out)?,
+            // The color loop of a following light is the thing's to run
+            // and tell of (App 3.2.7.21 to 3.2.7.25).
+            attr::COLOR_LOOP_ACTIVE => {
+                let a = some?;
+                if a > 1 {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.set_loop_field(out, attribute, |c| c.loop_active = a == 1);
+            }
+            attr::COLOR_LOOP_DIRECTION => {
+                let d = some?;
+                if d > 1 {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.set_loop_field(out, attribute, |c| c.loop_increment = d == 1);
+            }
+            attr::COLOR_LOOP_TIME
+            | attr::COLOR_LOOP_START_ENHANCED_HUE
+            | attr::COLOR_LOOP_STORED_ENHANCED_HUE => {
+                let n = u16::try_from(some?).map_err(|_| Status::CONSTRAINT_ERROR)?;
+                self.set_loop_field(out, attribute, |c| match attribute {
+                    attr::COLOR_LOOP_TIME => c.loop_time = n,
+                    attr::COLOR_LOOP_START_ENHANCED_HUE => c.loop_start = n,
+                    _ => c.loop_stored = n,
+                });
+            }
             _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
         }
         out.persist = true;
@@ -1687,7 +1723,9 @@ impl Color {
         if n > max || (m == mode::CT && n < lo) {
             return Err(Status::CONSTRAINT_ERROR);
         }
-        if self.command_end.is_some() || self.loop_active {
+        // A loop the node runs itself moves the hue; one a following
+        // light runs and reports does not, and its hue comes from it.
+        if self.command_end.is_some() || self.loop_active && self.hue.next_due().is_some() {
             return Ok(());
         }
         let keep = if self.mode == mode::EHS && m == mode::HS {

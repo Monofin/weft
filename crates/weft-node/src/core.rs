@@ -230,6 +230,9 @@ pub enum Action {
     /// tries, the multicast addresses listened on, the group membership
     /// request path expansion uses and the generated AuxiliaryACL.
     GroupsChanged,
+    /// The fail-safe expired, or counted as expired: commands that wait
+    /// within it end (App 10.3.6.4).
+    FailSafeExpired,
 }
 
 /// Cluster and attribute IDs the core reports changes of.
@@ -359,6 +362,27 @@ pub struct NodeCore {
     pub localization: crate::diagnostics::Localization,
     /// Sources of the Power Source Configuration cluster (11.6.4.1).
     pub power_sources: Vec<u16>,
+    /// The Time Synchronization cluster's state, when the node has it
+    /// (11.17).
+    pub time_sync: Option<crate::clusters::time_synchronization::TimeSync>,
+    /// The OTA Software Update Requestor's state, when the node has the
+    /// cluster (11.20.7).
+    pub ota_requestor: Option<crate::clusters::ota_requestor::Requestor>,
+    /// The OTA Software Update Provider's state, when the node has the
+    /// cluster (11.20.6).
+    pub ota_provider: Option<crate::clusters::ota_provider::Provider>,
+    /// AnnounceOTAProvider commands taken and not yet handed to the
+    /// requestor.
+    pub ota_announcements: Vec<crate::clusters::ota_requestor::Announcement>,
+    /// The device's secure subsystem, when it has one that measures the
+    /// boot chain and holds the attestation key (6.3.2).
+    pub secure_subsystem: Option<Box<dyn crate::device::SecureSubsystem>>,
+    /// The ICD state, when the node is an Intermittently Connected Device
+    /// (9.15).
+    pub icd: Option<crate::icd::Icd>,
+    /// TLS Certificate and Client Management state, when the node has
+    /// those clusters.
+    pub tls: Option<crate::clusters::tls::Tls>,
     /// Groupcast listener testing (11.27.7.6): the fabric under test and
     /// when the test ends. Never saved: FabricUnderTest is 0 at start.
     group_testing: Option<(u8, Instant)>,
@@ -418,6 +442,13 @@ impl NodeCore {
             localization_config: Default::default(),
             localization: Default::default(),
             power_sources: Vec::new(),
+            time_sync: None,
+            ota_requestor: None,
+            ota_provider: None,
+            ota_announcements: Vec::new(),
+            secure_subsystem: None,
+            icd: None,
+            tls: None,
             group_testing: None,
             groups_admin: None,
             window: None,
@@ -430,6 +461,22 @@ impl NodeCore {
             changes: Vec::new(),
             leaving: Vec::new(),
         })
+    }
+
+    /// Moves what the ICD state changed into the core's changes, and asks
+    /// for a save when its stored part changed.
+    pub(crate) fn icd_flush(&mut self) {
+        let Some(icd) = &mut self.icd else {
+            return;
+        };
+        let changed = icd.take_changes();
+        let persist = icd.take_persist();
+        for a in changed {
+            self.changed(crate::clusters::icd_management::ID, a);
+        }
+        if persist {
+            self.push_action(Action::Persist);
+        }
     }
 
     /// The node's DRBG.
@@ -473,6 +520,11 @@ impl NodeCore {
         }
     }
 
+    /// Asks the node to save its state.
+    pub(crate) fn push_persist(&mut self) {
+        self.push_action(Action::Persist);
+    }
+
     /// Queues an action once.
     pub(crate) fn push_action(&mut self, a: Action) {
         if !self.actions.contains(&a) {
@@ -503,7 +555,57 @@ impl NodeCore {
         std::mem::take(&mut self.leaving)
     }
 
-    fn changed(&mut self, cluster: u32, attribute: u32) {
+    /// Moves the TLS clusters' attribute changes into the core's, and asks
+    /// for a save when anything changed.
+    pub fn tls_flush(&mut self) {
+        let Some(tls) = &mut self.tls else {
+            return;
+        };
+        let changes = tls.take_changes();
+        if changes.is_empty() {
+            return;
+        }
+        for (c, a) in changes {
+            self.changed(c, a);
+        }
+        self.push_action(Action::Persist);
+    }
+
+    /// Moves the Time Synchronization cluster's attribute changes into
+    /// the core's, and asks for a save when its settings changed.
+    pub fn time_sync_flush(&mut self) {
+        let Some(ts) = &mut self.time_sync else {
+            return;
+        };
+        let changes = ts.take_changes();
+        let dirty = ts.take_dirty();
+        for a in changes {
+            self.changed(crate::clusters::time_synchronization::ID, a);
+        }
+        if dirty {
+            self.push_action(Action::Persist);
+        }
+    }
+
+    /// Moves Last Known Good UTC Time up to `s` epoch-s (3.5.6.1).
+    pub fn last_known_good_at_least(&mut self, s: u64) {
+        if let Ok(s) = u32::try_from(s)
+            && s > self.last_known_good
+        {
+            self.last_known_good = s;
+            self.push_action(Action::Persist);
+        }
+    }
+
+    /// UTC in epoch-s now, when the node's time is synchronized.
+    pub fn utc_s(&self) -> Option<u32> {
+        if self.utc_now.is_some() {
+            return self.utc_now;
+        }
+        self.time_sync.as_ref()?.last_utc_s()
+    }
+
+    pub(crate) fn changed(&mut self, cluster: u32, attribute: u32) {
         if !self.changes.contains(&(cluster, attribute)) {
             self.changes.push((cluster, attribute));
         }
@@ -759,6 +861,7 @@ impl NodeCore {
             self.changed(ids::BASIC_INFORMATION, 0x0006);
         }
         self.actions.push(Action::Persist);
+        self.actions.push(Action::FailSafeExpired);
     }
 
     /// What is uncommitted, to persist alongside the fabric table.
@@ -932,9 +1035,14 @@ impl NodeCore {
             return Err(Refused::InvalidCommand);
         }
         let challenge = Self::challenge(ctx)?;
-        // No firmware_information: Weft has no separate secure subsystem
-        // measuring the boot chain (CORE-6.3.2-008, -011).
-        let elements = Element::anonymous(Value::Structure(vec![
+        // firmware_information only comes from a secure subsystem that
+        // measured the boot chain (CORE-6.3.2-008, -011); it is an octet
+        // string the node passes on as it is (CORE-11.18.4.7-002).
+        let firmware = self
+            .secure_subsystem
+            .as_mut()
+            .and_then(|s| s.firmware_information());
+        let mut fields = vec![
             Element::new(
                 Tag::Context(1),
                 Value::Bytes(self.attestation.certification_declaration.clone()),
@@ -944,13 +1052,23 @@ impl NodeCore {
                 Tag::Context(3),
                 Value::Unsigned(self.utc_now.unwrap_or(0).into()),
             ),
-        ]))
-        .encode()
-        .map_err(|_| Refused::Failure)?;
+        ];
+        if let Some(fw) = firmware {
+            fields.push(Element::new(Tag::Context(4), Value::Bytes(fw)));
+        }
+        let elements = Element::anonymous(Value::Structure(fields))
+            .encode()
+            .map_err(|_| Refused::Failure)?;
         if elements.len() > RESP_MAX {
             return Err(Refused::Failure);
         }
-        let sig = self.sign_with_dac(&elements, &challenge);
+        let sig = match &mut self.secure_subsystem {
+            // The subsystem holds the key and signs (CORE-6.3.2-005).
+            Some(s) => s
+                .sign_attestation(&elements, &challenge)
+                .ok_or(Refused::Failure)?,
+            None => self.sign_with_dac(&elements, &challenge),
+        };
         Ok((elements, sig))
     }
 
@@ -1008,7 +1126,14 @@ impl NodeCore {
         if elements.len() > RESP_MAX {
             return Err(Refused::Failure);
         }
-        let sig = self.sign_with_dac(&elements, &challenge);
+        let sig = match &mut self.secure_subsystem {
+            // The subsystem holds the attestation key and signs the NOCSR
+            // elements too (CORE-6.3.2-005).
+            Some(s) => s
+                .sign_nocsr(&elements, &challenge)
+                .ok_or(Refused::Failure)?,
+            None => self.sign_with_dac(&elements, &challenge),
+        };
         // Held in memory only, until AddNOC or UpdateNOC uses it
         // (CORE-6.4.6.1-006).
         self.csr = Some(PendingCsr {
@@ -1059,7 +1184,7 @@ impl NodeCore {
     /// The time certificate chains are checked against: UTC when trusted,
     /// else Last Known Good UTC Time (3.5.6.1).
     pub fn chain_time(&self) -> ChainTime {
-        match self.utc_now {
+        match self.utc_s() {
             Some(t) => ChainTime::Trusted(t),
             None => ChainTime::LastKnownGood(self.last_known_good),
         }
@@ -1318,6 +1443,20 @@ impl NodeCore {
                 f.updated = None;
             }
         }
+        if let Some(ts) = &mut self.time_sync {
+            // CORE-11.18.6.12-011, -016, -021.
+            ts.fabric_removed(index, self.fabrics.is_empty());
+        }
+        // CORE-9.15.2.3-002: the fabric's ICD registrations go with it.
+        if let Some(icd) = &mut self.icd {
+            icd.remove_fabric(index);
+        }
+        self.icd_flush();
+        self.time_sync_flush();
+        if let Some(tls) = &mut self.tls {
+            tls.fabric_removed(index);
+        }
+        self.tls_flush();
         self.actions.push(Action::FabricRemoved(index));
         self.actions.push(Action::CloseFabricSessions {
             fabric: index,
@@ -1547,6 +1686,35 @@ impl NodeCore {
         let now = self.now;
         self.diagnostics.factory_reset(now);
         self.localization = crate::diagnostics::Localization::defaults(&self.localization_config);
+        if let Some(ts) = &mut self.time_sync {
+            ts.factory_reset();
+        }
+        // CORE-4.6.3-002: a new random ICD Counter.
+        if self.icd.is_some() {
+            let mut b = [0u8; 4];
+            self.drbg.generate(&mut b, &[]);
+            if let Some(icd) = &mut self.icd {
+                icd.factory_reset(u32::from_le_bytes(b));
+            }
+        }
+        self.icd_flush();
+        self.time_sync_flush();
+        // 11.20.5.2: a factory reset ends the override of standard images.
+        if let Some(r) = &mut self.ota_requestor {
+            r.factory_reset();
+            for a in r.take_changes() {
+                self.changed(crate::clusters::ota_requestor::ID, a);
+            }
+            self.changed(
+                crate::clusters::ota_requestor::ID,
+                crate::clusters::ota_requestor::attr::DEFAULT_OTA_PROVIDERS,
+            );
+        }
+        self.ota_announcements.clear();
+        if let Some(tls) = &mut self.tls {
+            tls.factory_reset();
+        }
+        self.tls_flush();
         for (c, a) in [
             (ids::GENERAL_DIAGNOSTICS, 0x0001),
             (ids::LOCALIZATION_CONFIGURATION, 0x0000),

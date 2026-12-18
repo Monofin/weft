@@ -350,6 +350,7 @@ impl Energy {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ElectricalEnergy {
     config: Config,
     values: BTreeMap<u32, Value>,

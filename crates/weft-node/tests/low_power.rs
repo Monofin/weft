@@ -17,6 +17,15 @@ fn setup(d: Device) -> (World, usize, weft_message::SessionHandle, u16) {
     let mut w = World::new(CommissioningFlow::Standard);
     let a = w.admin();
     let (_, c) = w.commission(a, NODE);
+    // A Basic Video Player has On/Off, Media Playback and Keypad Input
+    // besides (DEV 10.2.4).
+    let d = d
+        .with_on_off(weft_node::app::on_off::Config {
+            features: 0,
+            on: true,
+        })
+        .with_media_playback(weft_node::app::media_playback::Config::new(0))
+        .with_keypad_input(Default::default());
     let (_, clusters) = w.node.device(d).unwrap();
     let mut e = weft_im::engine::model::Endpoint {
         device_types: vec![(0x0028, 1)],

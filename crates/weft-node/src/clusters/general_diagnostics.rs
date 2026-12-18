@@ -554,15 +554,21 @@ impl ClusterServer for GeneralDiagnostics {
                 d.triggers.push(trigger);
                 status(Status::SUCCESS)
             }
-            cmd::TIME_SNAPSHOT => Invoked::Response(
-                cmd::TIME_SNAPSHOT_RESPONSE,
-                // No Time Synchronization cluster: PosixTimeMs is null
-                // (11.12.7.3).
-                Value::Structure(vec![
-                    ctx(0, Value::Unsigned(ms(req.now))),
-                    ctx(1, Value::Null),
-                ]),
-            ),
+            cmd::TIME_SNAPSHOT => {
+                // PosixTimeMs is null exactly when the node has no UTC:
+                // without the Time Synchronization cluster, or with its
+                // UTCTime null (11.12.7.3).
+                let sys = ms(req.now);
+                let posix = c
+                    .time_sync
+                    .as_ref()
+                    .and_then(|t| t.posix_ms(sys))
+                    .map_or(Value::Null, Value::Unsigned);
+                Invoked::Response(
+                    cmd::TIME_SNAPSHOT_RESPONSE,
+                    Value::Structure(vec![ctx(0, Value::Unsigned(sys)), ctx(1, posix)]),
+                )
+            }
             cmd::PAYLOAD_TEST_REQUEST => {
                 if !key_ok() {
                     return status(Status::CONSTRAINT_ERROR);

@@ -1265,6 +1265,7 @@ struct Pending {
     forecast: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct DeviceEnergy {
     config: Config,
     features: u32,
@@ -2494,20 +2495,17 @@ impl Part for DeviceEnergy {
 
     /// Nothing of the node's own changes by a request on a following
     /// device; the mark asks only to hear of the thing failing one.
-    fn undo_point(&self, _now: u64) -> Option<Value> {
-        self.follows.then_some(Value::Null)
+    /// What a request asked is noted, unseen, to read the thing's
+    /// reports by.
+    fn keep_pending(&mut self, ran: &dyn Part) {
+        if let Some(r) = ran.as_any().downcast_ref::<Self>() {
+            self.pending = r.pending.clone();
+        }
     }
 
-    /// A following ESA's thing failed a request: what was kept for its
+    /// A following ESA's thing failed a request: what was noted for its
     /// reports to come is dropped.
-    fn command_failed(
-        &mut self,
-        command: u32,
-        _before: &Value,
-        _after: &Value,
-        _now: u64,
-        _out: &mut Out,
-    ) {
+    fn command_failed(&mut self, command: u32, _now: u64, _out: &mut Out) {
         let p = &mut self.pending;
         match command {
             cmd::POWER_ADJUST_REQUEST => p.adjust = None,

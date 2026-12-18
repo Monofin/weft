@@ -1205,6 +1205,17 @@ struct Draws {
     rng: Drbg,
 }
 
+/// A copy keeps the draws made, with a generator of its own freshly
+/// seeded, so that no two copies ever give the same numbers.
+impl Clone for Draws {
+    fn clone(&self) -> Self {
+        Self {
+            drawn: self.drawn.clone(),
+            rng: Drbg::new(b"weft-node commodity tariff"),
+        }
+    }
+}
+
 impl Draws {
     fn draw(&mut self, entry: u32, day: i64, (lo, hi): (i64, i64)) -> i64 {
         if lo == hi {
@@ -1516,7 +1527,7 @@ struct Retired {
 /// What earlier tariffs held that the current one does not, kept for
 /// GetDayEntry and GetTariffComponent; the oldest go first past the most
 /// an attribute could hold.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct History {
     entries: BTreeMap<u32, DayEntry>,
     entry_order: VecDeque<u32>,
@@ -1645,6 +1656,7 @@ fn uses(t: &Tariff) -> Result<Vec<Use>, ()> {
     Ok(out)
 }
 
+#[derive(Clone)]
 pub(crate) struct CommodityTariff {
     features: u32,
     tariff: Option<Tariff>,

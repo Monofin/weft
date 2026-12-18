@@ -165,6 +165,30 @@ impl DeviceInfo {
     }
 }
 
+/// A secure subsystem kept apart from the node's software, in hardware or
+/// software, that holds the Device Attestation private key and measures
+/// the boot chain (6.3.2). With one, the node's attestation elements carry
+/// its Firmware Information and it signs them; without one, the node
+/// signs with [`Attestation::dac_key`] and reports no Firmware
+/// Information.
+pub trait SecureSubsystem: Send {
+    /// The Firmware Information: the digests of the firmware layers
+    /// measured at boot (or of their signed manifests, or one digest of
+    /// them all), as one opaque octet string the subsystem formats. `None`
+    /// when it reports none, as with a single firmware component and no
+    /// boot ROM measurement.
+    fn firmware_information(&mut self) -> Option<Vec<u8>>;
+
+    /// Signs `elements` followed by `challenge` with the attestation key,
+    /// after checking the request (that the elements carry its own
+    /// Firmware Information, for one); `None` when it refuses.
+    fn sign_attestation(&mut self, elements: &[u8], challenge: &[u8; 16]) -> Option<[u8; 64]>;
+
+    /// Signs NOCSR `elements` followed by `challenge` with the attestation
+    /// key (CSRRequest), after its own checks; `None` when it refuses.
+    fn sign_nocsr(&mut self, elements: &[u8], challenge: &[u8; 16]) -> Option<[u8; 64]>;
+}
+
 /// The device attestation credentials (6.2): the DAC and PAI in DER, the
 /// DAC's private key, and the Certification Declaration.
 #[derive(Clone)]

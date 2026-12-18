@@ -277,6 +277,7 @@ pub enum WaterHeaterEffect {
     EndBoost,
 }
 
+#[derive(Clone)]
 pub(crate) struct WaterHeater {
     config: Config,
     heat_demand: u8,
@@ -421,6 +422,12 @@ impl WaterHeater {
 }
 
 impl Part for WaterHeater {
+    /// The node runs a boost (its duration, BoostState): a Boost or
+    /// CancelBoost changes it once the thing has taken it.
+    fn keeps(&self, _command: u32) -> bool {
+        true
+    }
+
     fn def(&self) -> &'static ClusterDef {
         &DEF
     }

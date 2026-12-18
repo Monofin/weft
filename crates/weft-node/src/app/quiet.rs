@@ -11,7 +11,7 @@ use weft_tlv::Value;
 pub(crate) const SPACING: u64 = 1000;
 
 /// When each attribute was last marked, and the ones held back.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Quiet {
     last: BTreeMap<u32, u64>,
     held: BTreeMap<u32, u64>,
