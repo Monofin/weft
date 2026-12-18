@@ -32,7 +32,9 @@ struct T {
 fn endpoint(w: &mut World, d: Device) -> u16 {
     let (_, clusters) = w.node.device(d).unwrap();
     let mut e = weft_im::engine::model::Endpoint {
-        device_types: vec![(0x0073, 1)],
+        // A manufacturer's device type: the Laundry Washer device type
+        // would ask for OperationCompletion, which a test here leaves out.
+        device_types: vec![(0xFFF1_0001, 1)],
         ..Default::default()
     };
     e.clusters.extend(clusters);

@@ -27,33 +27,54 @@ use weft_tlv::{Element, Tag, Value};
 
 pub mod accuracy;
 pub mod air_quality;
+pub mod alarm;
+pub mod appliance;
 pub mod atomic;
 pub mod boolean_state;
 pub mod boolean_state_configuration;
 pub mod closure_control;
 pub mod closure_dimension;
 pub mod color;
+pub mod commodity_metering;
+pub mod commodity_price;
+pub mod commodity_tariff;
 pub mod concentration;
 pub mod door_lock;
 pub mod electrical_energy;
+pub mod electrical_grid_conditions;
 pub mod electrical_power;
+pub mod energy_evse;
+pub mod energy_types;
 pub mod fan_control;
 pub mod identify;
+pub mod laundry_dryer_controls;
+pub mod laundry_washer_controls;
 pub mod level;
+pub mod low_power;
 pub mod measurement;
+pub mod messages;
+pub mod meter_identification;
+pub mod microwave_oven_control;
+pub mod mode_base;
 pub mod mode_select;
 pub mod occupancy;
 pub mod on_off;
 pub mod operational_state;
+pub mod oven_cavity_operational_state;
 pub mod pump;
 pub(crate) mod quiet;
+pub mod resource_monitoring;
 pub mod scenes;
 pub mod smoke_co_alarm;
 pub mod soil;
 pub mod switch;
+pub mod temperature_control;
 pub mod thermostat;
 pub mod ui_configuration;
 pub mod valve;
+pub mod vendor;
+pub mod wake_on_lan;
+pub mod water_heater;
 pub mod window_covering;
 
 /// One endpoint's application clusters, shared by their servers.
@@ -115,7 +136,8 @@ pub enum Effect {
     ClosureControl(closure_control::Action),
     /// Move one dimension of a closure: a panel (App 5.5.8).
     ClosureDimension(closure_dimension::Target),
-    /// Put a mode cluster (Mode Select, App 1.9) in a mode.
+    /// Put a mode cluster (Mode Select, App 1.9, or one derived from
+    /// Mode Base, App 1.10) in a mode.
     Mode {
         /// The cluster.
         cluster: u32,
@@ -138,6 +160,35 @@ pub enum Effect {
         /// The OperationalState the command leads to.
         state: u8,
     },
+    /// Charge or discharge an electric vehicle within these limits, or
+    /// run self-diagnostics (Energy EVSE, App 9.3).
+    Evse(energy_evse::EvseEffect),
+    /// Start or end a boost of a water heater (App 9.5).
+    WaterHeater(water_heater::WaterHeaterEffect),
+    /// Set the temperature setpoint or level of an appliance (Temperature
+    /// Control, App 8.2).
+    TemperatureControl(temperature_control::Target),
+    /// Reset alarms or change which are enabled (a cluster derived from
+    /// Alarm Base, App 1.15).
+    Alarm {
+        /// The cluster.
+        cluster: u32,
+        /// What to do.
+        action: alarm::Action,
+    },
+    /// Set the cooking parameters of a microwave oven, or add time
+    /// (Microwave Oven Control, App 8.13).
+    MicrowaveOven(microwave_oven_control::Action),
+    /// Set a resource back to fresh: a filter replaced, a tank refilled
+    /// (Resource Monitoring, App 2.8.7.1).
+    ResetCondition {
+        /// The cluster: the alias of the resource.
+        cluster: u32,
+    },
+    /// Go into low power mode (Low Power, App 1.11.4.1).
+    Sleep,
+    /// Present a message, or stop presenting one (Messages, App 1.16).
+    Messages(messages::MessageEffect),
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.
@@ -317,8 +368,59 @@ pub(crate) trait Part: Send {
     ) -> Result<(), Status> {
         Err(Status::UNSUPPORTED_WRITE)
     }
+    /// A write as the engine passes it, with the accessing fabric, for a
+    /// cluster that takes list appends or fabric-scoped lists; the value
+    /// the attribute has after it.
+    fn write_op(
+        &mut self,
+        attribute: u32,
+        op: WriteOp,
+        _fabric: Option<u8>,
+        now: u64,
+        out: &mut Out,
+    ) -> Result<Value, Status> {
+        let WriteOp::Replace(value) = op else {
+            return Err(Status::UNSUPPORTED_WRITE);
+        };
+        self.write(attribute, &value, now, out).map(|()| value)
+    }
+    /// Whether every command is the thing's to carry out and answer, as a
+    /// [`DeviceCommand`], whether or not the device follows its thing.
+    fn defers(&self) -> bool {
+        false
+    }
+    /// The cluster's scene attributes as they stand, for a scene; `None`
+    /// for a cluster with none.
+    fn scene_capture(&self) -> Option<scenes::FieldSet> {
+        None
+    }
+    /// A scene recalled sets the cluster's scene attributes.
+    fn scene_apply(&mut self, _set: &scenes::FieldSet, _out: &mut Out) {}
+    /// An event the thing reported, with its fields.
+    fn occurred(
+        &mut self,
+        _event: u32,
+        _fields: &Value,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_EVENT)
+    }
     fn invoke(&mut self, _command: u32, _fields: &Value, _call: &Call, _out: &mut Out) -> Invoked {
         status(Status::UNSUPPORTED_COMMAND)
+    }
+    /// A command for a cluster that acts on the other clusters of its
+    /// endpoint (`peers`, without this one) as part of it: Microwave Oven
+    /// Control starting the operation or setting the mode.
+    fn invoke_among(
+        &mut self,
+        command: u32,
+        fields: &Value,
+        call: &Call,
+        _peers: &mut BTreeMap<u32, Box<dyn Part>>,
+        out: &mut Out,
+    ) -> Invoked {
+        self.invoke(command, fields, call, out)
     }
     /// A value the application learnt from the thing.
     fn report(
@@ -347,6 +449,10 @@ pub(crate) trait Part: Send {
     fn power_up(&mut self, _starts_on: bool, _out: &mut Out) {}
     /// The On/Off cluster on the endpoint went from off to on.
     fn turned_on(&mut self, _out: &mut Out) {}
+    /// Whether the cluster needs an On/Off cluster on the endpoint.
+    fn needs_on_off(&self) -> bool {
+        false
+    }
     /// The attribute of another cluster on the endpoint this one acts
     /// on, by cluster and attribute.
     fn watches(&self) -> Option<(u32, u32)> {
@@ -355,6 +461,16 @@ pub(crate) trait Part: Send {
     /// The watched attribute's value, at start and after it may have
     /// changed.
     fn watched(&mut self, _value: &Value, _out: &mut Out) {}
+    /// Every attribute of other clusters on the endpoint this one acts
+    /// on, the Thermostat's included; [`Part::watches`] alone by default.
+    fn watches_all(&self) -> Vec<(u32, u32)> {
+        self.watches().into_iter().collect()
+    }
+    /// The value of one of [`Part::watches_all`], at start and after it
+    /// may have changed; [`Part::watched`] by default.
+    fn watched_at(&mut self, _cluster: u32, _attribute: u32, value: &Value, out: &mut Out) {
+        self.watched(value, out);
+    }
     /// Called each time the node takes the device's changes: for a
     /// cluster that follows state kept outside its endpoint (the Closure
     /// Control and Closure Dimension clusters of one closure).
@@ -384,6 +500,15 @@ pub(crate) trait Part: Send {
         _now: u64,
         _out: &mut Out,
     ) {
+    }
+    /// A tariff the application published (Commodity Tariff only).
+    fn tariff(
+        &mut self,
+        _t: Option<commodity_tariff::Tariff>,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_CLUSTER)
     }
     /// What happened at a door lock itself (Door Lock only).
     fn door_lock(
@@ -435,6 +560,10 @@ pub struct Device {
     pub(crate) follows_reports: bool,
     /// OnOff as last seen, to tell the parts it turned on.
     last_on: Option<bool>,
+    /// Manufacturers' elements added to standard clusters, by cluster.
+    pub(crate) extensions: BTreeMap<u32, (Vec<vendor::VendorExtension>, Option<vendor::Store>)>,
+    /// A manufacturer's cluster whose description broke a rule.
+    invalid: Option<u32>,
     pub(crate) out: Out,
 }
 
@@ -487,6 +616,53 @@ impl Device {
         self.with_part(occupancy::Occupancy::new(config))
     }
 
+    /// With a Low Power cluster (App 1.11).
+    pub fn with_low_power(self) -> Self {
+        self.with_part(low_power::LowPower)
+    }
+
+    /// With a Wake On LAN cluster (App 1.12).
+    pub fn with_wake_on_lan(self, config: wake_on_lan::Config) -> Self {
+        self.with_part(wake_on_lan::WakeOnLan::new(config))
+    }
+
+    /// With a Messages cluster (App 1.16).
+    pub fn with_messages(self, config: messages::Config) -> Self {
+        self.with_part(messages::Messages::new(config))
+    }
+
+    /// With a manufacturer's own cluster (Core 7.21), served from its
+    /// description. One that breaks a rule of Core
+    /// ([`vendor::VendorCluster::problems`]) fails the build with
+    /// [`DeviceError::Setting`] and its ID.
+    pub fn with_vendor_cluster(mut self, cluster: &vendor::VendorCluster) -> Self {
+        match vendor::VendorPart::new(cluster) {
+            Some(p) => self.with_part(p),
+            None => {
+                self.invalid = Some(cluster.id);
+                self
+            }
+        }
+    }
+
+    /// With a manufacturer's attributes, commands and events on one of
+    /// the device's standard clusters (Core 7.21.3); several
+    /// manufacturers may extend the same cluster. One that breaks a rule
+    /// ([`vendor::VendorExtension::problems`]), or names a cluster the
+    /// device lacks, fails the build with [`DeviceError::Setting`] and
+    /// the cluster's ID.
+    pub fn with_vendor_extension(mut self, extension: vendor::VendorExtension) -> Self {
+        if !extension.problems().is_empty() {
+            self.invalid = Some(extension.cluster);
+        }
+        self.extensions
+            .entry(extension.cluster)
+            .or_default()
+            .0
+            .push(extension);
+        self
+    }
+
     /// The thing's state is what it reports: the On/Off, Level Control
     /// and Color Control attributes change only by
     /// [`crate::runtime::Node::report_attribute`], never by a command
@@ -532,6 +708,9 @@ impl Device {
     ) -> Result<(SharedDevice, Vec<(u32, Cluster)>), DeviceError> {
         if self.scenes.is_some() && self.groups.is_none() {
             return Err(DeviceError::Setting(scenes::ID));
+        }
+        if let Some(id) = self.invalid {
+            return Err(DeviceError::Setting(id));
         }
         let groups = self.groups;
         let mut parts: Vec<(
@@ -579,17 +758,43 @@ impl Device {
         {
             return Err(DeviceError::Setting(mode_select::ID));
         }
+        if self.on_off.is_none()
+            && let Some(id) = self
+                .parts
+                .iter()
+                .find_map(|(id, p)| p.needs_on_off().then_some(*id))
+        {
+            return Err(DeviceError::Setting(id));
+        }
         self.last_on = self.on_off.as_ref().map(|o| o.on);
         for (id, p) in &self.parts {
             p.check().map_err(|_| DeviceError::Setting(*id))?;
-            if p.watches()
-                .is_some_and(|(c, _)| !self.parts.contains_key(&c))
-            {
+            if p.watches_all().iter().any(|(c, _)| {
+                !self.parts.contains_key(c) && !(*c == thermostat::ID && self.thermostat.is_some())
+            }) {
                 return Err(DeviceError::Setting(*id));
             }
             parts.push((*id, p.instance_config(), p.def()));
         }
         self.pass_watched();
+        // Manufacturers' extensions go into their clusters' definitions.
+        for (id, (ext, store)) in self.extensions.iter_mut() {
+            let Some(p) = parts.iter_mut().find(|p| p.0 == *id) else {
+                return Err(DeviceError::Setting(*id));
+            };
+            let all: Vec<_> = ext.clone();
+            let base = p.2.check().len();
+            p.2 = vendor::extended(p.2, &all);
+            // The extension adds no breach of Core's rules of its own.
+            if p.2.check().len() > base {
+                return Err(DeviceError::Setting(*id));
+            }
+            let x = vendor::Store::for_extensions(p.2, &all);
+            if !x.bad_values().is_empty() {
+                return Err(DeviceError::Setting(*id));
+            }
+            *store = Some(x);
+        }
         let dev = Arc::new(Mutex::new(self));
         let mut out = Vec::new();
         for (id, config, def) in parts {
@@ -700,14 +905,19 @@ impl Device {
         let watching: Vec<(u32, (u32, u32))> = self
             .parts
             .iter()
-            .filter_map(|(id, p)| p.watches().map(|w| (*id, w)))
+            .flat_map(|(id, p)| p.watches_all().into_iter().map(|w| (*id, w)))
             .collect();
         for (id, (c, a)) in watching {
-            let Some(Ok(v)) = self.parts.get(&c).map(|p| p.read(a, 0)) else {
+            let v = if c == thermostat::ID {
+                self.thermostat.as_ref().map(|t| t.read(a, None))
+            } else {
+                self.parts.get(&c).map(|p| p.read(a, 0))
+            };
+            let Some(Ok(v)) = v else {
                 continue;
             };
             if let Some(p) = self.parts.get_mut(&id) {
-                p.watched(&v, &mut self.out);
+                p.watched_at(c, a, &v, &mut self.out);
             }
         }
     }
@@ -717,6 +927,41 @@ impl Device {
         self.identify.as_ref().is_some_and(|i| i.time > 0)
     }
 
+    /// The store of a manufacturer's extension of `cluster`.
+    fn extension(&self, cluster: u32) -> Option<&vendor::Store> {
+        self.extensions.get(&cluster).and_then(|x| x.1.as_ref())
+    }
+
+    fn extension_mut(&mut self, cluster: u32) -> Option<&mut vendor::Store> {
+        self.extensions.get_mut(&cluster).and_then(|x| x.1.as_mut())
+    }
+
+    /// Whether a command is the thing's to carry out and answer.
+    fn defers(&self, cluster: u32, command: u32) -> bool {
+        self.extension(cluster)
+            .is_some_and(|x| x.has_command(command))
+            || self.parts.get(&cluster).is_some_and(|p| p.defers())
+    }
+
+    /// An event the thing reported.
+    pub(crate) fn occurred(
+        &mut self,
+        cluster: u32,
+        event: u32,
+        fields: &Value,
+        now: u64,
+    ) -> Result<(), Status> {
+        if let Some(x) = self.extensions.get(&cluster).and_then(|x| x.1.as_ref())
+            && x.has_event(event)
+        {
+            return x.occurred(event, fields, &mut self.out);
+        }
+        match self.parts.get_mut(&cluster) {
+            Some(p) => p.occurred(event, fields, now, &mut self.out),
+            None => Err(Status::UNSUPPORTED_CLUSTER),
+        }
+    }
+
     fn read(
         &self,
         cluster: u32,
@@ -724,6 +969,11 @@ impl Device {
         now: u64,
         writer: Option<atomic::Writer>,
     ) -> Result<Value, Status> {
+        if let Some(x) = self.extension(cluster)
+            && x.has_attribute(attribute)
+        {
+            return x.read(attribute);
+        }
         match cluster {
             thermostat::ID => self.thermostat.as_ref().map(|t| t.read(attribute, writer)),
             identify::ID => self.identify.as_ref().map(|i| i.read(attribute)),
@@ -742,12 +992,26 @@ impl Device {
         op: WriteOp,
         now: u64,
         writer: Option<atomic::Writer>,
+        fabric: Option<u8>,
     ) -> Result<(), Status> {
+        if let Some(x) = self.extensions.get_mut(&cluster).and_then(|x| x.1.as_mut())
+            && x.has_attribute(attribute)
+        {
+            let r = x.write(attribute, op, fabric, &mut self.out);
+            return self.written(cluster, attribute, r);
+        }
         if cluster == thermostat::ID {
             return match &mut self.thermostat {
                 Some(t) => t.write(attribute, op, writer, now, &mut self.out),
                 None => Err(Status::UNSUPPORTED_ATTRIBUTE),
             };
+        }
+        if !matches!(cluster, identify::ID | on_off::ID | level::ID | color::ID) {
+            let r = match self.parts.get_mut(&cluster) {
+                Some(p) => p.write_op(attribute, op, fabric, now, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            };
+            return self.written(cluster, attribute, r);
         }
         let WriteOp::Replace(value) = op else {
             return Err(Status::UNSUPPORTED_WRITE);
@@ -769,23 +1033,35 @@ impl Device {
                 Some(c) => c.write(attribute, &value, &mut self.out),
                 None => Err(Status::UNSUPPORTED_ATTRIBUTE),
             },
-            _ => match self.parts.get_mut(&cluster) {
-                Some(p) => p.write(attribute, &value, now, &mut self.out),
-                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
-            },
+            _ => Err(Status::UNSUPPORTED_ATTRIBUTE),
         };
-        if r.is_ok() {
-            self.out.effects.push(Effect::Written {
-                cluster,
-                attribute,
-                value,
-            });
-            self.out.persist = true;
-        }
-        r
+        self.written(cluster, attribute, r.map(|()| value))
+    }
+
+    /// A write's outcome: the thing hears of the new value.
+    fn written(
+        &mut self,
+        cluster: u32,
+        attribute: u32,
+        r: Result<Value, Status>,
+    ) -> Result<(), Status> {
+        let value = r?;
+        self.scene_attribute_changed(cluster, attribute);
+        self.out.effects.push(Effect::Written {
+            cluster,
+            attribute,
+            value,
+        });
+        self.out.persist = true;
+        Ok(())
     }
 
     fn invoke(&mut self, cluster: u32, command: u32, fields: &Value, call: &Call) -> Invoked {
+        if let Some(x) = self.extension(cluster)
+            && x.has_command(command)
+        {
+            return x.invoke(command);
+        }
         match cluster {
             identify::ID => self.identify_invoke(command, fields, call),
             on_off::ID => self.on_off_invoke(command, fields, call),
@@ -795,14 +1071,48 @@ impl Device {
                 Some(t) => t.invoke(command, fields, call, &mut self.out),
                 None => Invoked::Status(StatusIB::new(Status::UNSUPPORTED_COMMAND)),
             },
-            _ => match self.parts.get_mut(&cluster) {
-                Some(p) => p.invoke(command, fields, call, &mut self.out),
+            _ => match self.parts.remove(&cluster) {
+                Some(mut p) => {
+                    let r = p.invoke_among(command, fields, call, &mut self.parts, &mut self.out);
+                    self.parts.insert(cluster, p);
+                    r
+                }
                 None => Invoked::Status(StatusIB::new(Status::UNSUPPORTED_COMMAND)),
             },
         }
     }
 
     fn save(&self, cluster: u32) -> Option<Value> {
+        let own = self.save_own(cluster);
+        // A cluster with a manufacturer's extension keeps both.
+        match self.extension(cluster).and_then(|x| x.save()) {
+            Some(x) => Some(Value::Structure(vec![
+                ctx(0, own.unwrap_or(Value::Null)),
+                ctx(1, x),
+            ])),
+            None => own,
+        }
+    }
+
+    fn restore(&mut self, cluster: u32, saved: &Value) -> Result<(), Status> {
+        if let Some(x) = self.extension_mut(cluster)
+            && x.save().is_some()
+        {
+            if let Some(v) = member(saved, 1) {
+                x.restore(v);
+            }
+            return match member(saved, 0) {
+                Some(Value::Null) | None => Ok(()),
+                Some(own) => {
+                    let own = own.clone();
+                    self.restore_own(cluster, &own)
+                }
+            };
+        }
+        self.restore_own(cluster, saved)
+    }
+
+    fn save_own(&self, cluster: u32) -> Option<Value> {
         match cluster {
             on_off::ID => self.on_off.as_ref().map(|o| o.save()),
             level::ID => self.level.as_ref().map(|l| l.save()),
@@ -813,7 +1123,7 @@ impl Device {
         }
     }
 
-    fn restore(&mut self, cluster: u32, saved: &Value) -> Result<(), Status> {
+    fn restore_own(&mut self, cluster: u32, saved: &Value) -> Result<(), Status> {
         match cluster {
             on_off::ID => self.on_off.as_mut().map(|o| o.restore(saved)),
             level::ID => self.level.as_mut().map(|l| l.restore(saved)),
@@ -834,6 +1144,10 @@ impl Device {
     fn remove_fabric(&mut self, cluster: u32, fabric: u8) -> Vec<u32> {
         if let Some(p) = self.parts.get_mut(&cluster) {
             p.remove_fabric(fabric, &mut self.out);
+        }
+        // A manufacturer's fabric-scoped lists on a standard cluster.
+        if let Some(x) = self.extensions.get_mut(&cluster).and_then(|x| x.1.as_mut()) {
+            x.remove_fabric(fabric, &mut self.out);
         }
         if cluster == thermostat::ID
             && let Some(t) = &mut self.thermostat
@@ -940,6 +1254,20 @@ impl Device {
         p.door_lock(a, now, &mut self.out)
     }
 
+    /// A tariff the application published, on the Commodity Tariff
+    /// cluster.
+    pub(crate) fn publish_tariff(
+        &mut self,
+        t: Option<commodity_tariff::Tariff>,
+        now: u64,
+    ) -> Result<(), Status> {
+        let p = self
+            .parts
+            .get_mut(&commodity_tariff::ID)
+            .ok_or(Status::UNSUPPORTED_CLUSTER)?;
+        p.tariff(t, now, &mut self.out)
+    }
+
     /// A press the thing classified itself, on the Switch cluster.
     pub(crate) fn gesture(&mut self, g: &switch::Gesture, now: u64) -> Result<(), Status> {
         let p = self
@@ -958,6 +1286,11 @@ impl Device {
         value: &Value,
         now: u64,
     ) -> Result<(), Status> {
+        if let Some(x) = self.extensions.get_mut(&cluster).and_then(|x| x.1.as_mut())
+            && x.has_attribute(attribute)
+        {
+            return x.report(attribute, value, &mut self.out);
+        }
         match cluster {
             // A device that follows its thing's reports takes the
             // clusters' other attributes from the thing too.
@@ -999,10 +1332,27 @@ impl Device {
                     .ok_or(Status::UNSUPPORTED_CLUSTER)?;
                 t.report(attribute, value, now, &mut self.out)
             }
-            _ => match self.parts.get_mut(&cluster) {
-                Some(p) => p.report(attribute, value, now, &mut self.out),
-                None => Err(Status::UNSUPPORTED_CLUSTER),
-            },
+            _ => {
+                match self.parts.get_mut(&cluster) {
+                    Some(p) => p.report(attribute, value, now, &mut self.out),
+                    None => Err(Status::UNSUPPORTED_CLUSTER),
+                }?;
+                self.scene_attribute_changed(cluster, attribute);
+                Ok(())
+            }
+        }
+    }
+
+    /// A part's scene attribute may have changed other than by a recall
+    /// (App 1.4.7.2.4).
+    fn scene_attribute_changed(&mut self, cluster: u32, attribute: u32) {
+        let scene = self
+            .parts
+            .get(&cluster)
+            .and_then(|p| p.def().attribute(attribute))
+            .is_some_and(|a| a.has(weft_im::model::cluster::quality::SCENE));
+        if scene && self.recalling.is_none() {
+            self.scene_state_changed();
         }
     }
 }
@@ -1045,7 +1395,7 @@ fn flush(out: &mut Out, req: &mut Request<'_>) {
         req.changed(req.endpoint, c, a);
     }
     for (c, e, p, data) in out.events.drain(..) {
-        let ev = req.new_event(c, e, p, None, data);
+        let ev = req.new_event(c, e, p, event_fabric(&data), data);
         req.event(ev);
     }
 }
@@ -1076,7 +1426,8 @@ impl ClusterServer for Server {
         }
         let writer = atomic::Writer::of(req.accessing().fabric(), peer_node(req));
         let mut d = lock(&self.dev);
-        let r = d.write(self.cluster, attribute, op, ms(req.now), writer);
+        let fabric = req.accessing().fabric();
+        let r = d.write(self.cluster, attribute, op, ms(req.now), writer, fabric);
         flush(&mut d.out, req);
         r.map_err(StatusIB::new)
     }
@@ -1112,7 +1463,8 @@ impl ClusterServer for Server {
             Invoked::Deferred => false,
         };
         let followed = matches!(cluster, on_off::ID | level::ID | color::ID);
-        let r = if !ok || !(follows && followed) && effects.is_empty() {
+        let defers = d.defers(cluster, command);
+        let r = if !ok || !(follows && followed) && !defers && effects.is_empty() {
             // A failed command did nothing.
             r
         } else if req.group {
@@ -1168,6 +1520,15 @@ impl ClusterServer for Server {
 }
 
 // ----- helpers for the clusters --------------------------------------------
+
+/// The fabric of a fabric-sensitive event: the FabricIndex field its
+/// cluster put in the event's fields (Core 7.14.4).
+pub(crate) fn event_fabric(data: &Value) -> Option<u8> {
+    match member(data, 0xFE) {
+        Some(Value::Unsigned(f)) => u8::try_from(*f).ok().filter(|f| *f != 0),
+        _ => None,
+    }
+}
 
 pub(crate) fn ctx(n: u8, v: Value) -> Element {
     Element::new(Tag::Context(n), v)

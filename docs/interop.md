@@ -33,6 +33,7 @@ Clusters, Device Library, Standard Namespaces), whatever its scope, as
 | 2026-12-18 (Air Quality, Concentration) | 4,785 (39.4%) | 6,194 | 662 | 489 | 12,131 |
 | 2026-12-18 (Mode Select) | 4,804 (39.6%) | 6,172 | 662 | 492 | 12,131 |
 | 2026-12-18 (Boolean State Configuration, Smoke CO Alarm, Pump, Operational State, Valve, Door Lock, Closures) | 5,773 (47.6%) | 5,185 | 662 | 510 | 12,131 |
+| 2026-12-18 (mode clusters, EVSE, Water Heater, metering, price, tariff, appliances, filters, vendor clusters) | 6,577 (54.2%) | 4,363 | 662 | 528 | 12,131 |
 
 Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi
 transports, and robot vacuums) are still to be done, after the rest.

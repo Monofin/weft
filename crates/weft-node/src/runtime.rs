@@ -1136,7 +1136,8 @@ impl<St: Store> Node<St> {
             let changed: Vec<_> = out.changed.into_iter().map(|(c, a)| (n, c, a)).collect();
             self.engine.changed_all(&changed);
             for (c, e, p, data) in out.events {
-                let ev = self.event_at(n, c, e, p, data, now);
+                let mut ev = self.event_at(n, c, e, p, data, now);
+                ev.fabric = app::event_fabric(&ev.data);
                 // A switch's presses go to subscribers without delay (DEV
                 // 6.6.4.1), so they trigger a report as an urgent path
                 // would; Core 8.5 lets queued events go at any report.
@@ -1395,6 +1396,23 @@ impl<St: Store> Node<St> {
         self.dirty = true;
         self.pump(now).map_err(ExposeError::Io)?;
         Ok(number)
+    }
+
+    /// The parts the device types of an exposed entity's endpoint need
+    /// below it, such as the Electrical Sensor of an Electrical Meter (DEV
+    /// 14.8.3): what is missing. Parts are exposed after the endpoint they
+    /// belong to, so the application asks once it has exposed them all.
+    pub fn check_parts(
+        &self,
+        key: &[u8],
+    ) -> Result<Vec<crate::device_types::Violation>, ExposeError> {
+        let n = self.entity(key)?;
+        let node = crate::device_types::node_conditions(&self.engine.model, &NODE_PROTOCOLS);
+        Ok(crate::device_types::check_parts(
+            &self.engine.model,
+            n,
+            &node,
+        ))
     }
 
     /// Withdraws an exposed entity: its endpoint goes away, a Node
@@ -2170,6 +2188,35 @@ impl<St: Store> Node<St> {
         self.pump(now).map_err(ExposeError::Io)
     }
 
+    /// Something happened at the thing an entity's endpoint stands for
+    /// that a cluster reports as `event`, with these fields: a
+    /// manufacturer's event ([`app::vendor`]), or a message the user
+    /// confirmed ([`app::messages::completion`]). The node checks the
+    /// fields against the event's definition; a fabric-sensitive event
+    /// carries its FabricIndex (tag 0xFE) among them.
+    pub fn report_event(
+        &mut self,
+        key: &[u8],
+        cluster: u32,
+        event: u32,
+        fields: Value,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        app::lock(&d)
+            .occurred(cluster, event, &fields, ms)
+            .map_err(|_| ExposeError::InvalidValue)?;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
     /// The thing behind an entity's Switch cluster classified a press
     /// itself (a bridged button that reports single, double or held
     /// presses): the node moves CurrentPosition and generates the
@@ -2216,6 +2263,32 @@ impl<St: Store> Node<St> {
         let ms = self.ms(now);
         app::lock(&d)
             .door_lock_activity(&activity, ms)
+            .map_err(|_| ExposeError::InvalidValue)?;
+        self.pump(now).map_err(ExposeError::Io)
+    }
+
+    /// The tariff behind an entity's Commodity Tariff cluster, as its
+    /// provider published it, whole; or `None` when no tariff is
+    /// available. A tariff that breaks the cluster's rules is refused
+    /// with [`ExposeError::InvalidValue`] and the one before stays
+    /// ([`app::commodity_tariff::Tariff`]).
+    pub fn publish_tariff(
+        &mut self,
+        key: &[u8],
+        tariff: Option<app::commodity_tariff::Tariff>,
+        now: Instant,
+    ) -> Result<(), ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        app::lock(&d)
+            .publish_tariff(tariff, ms)
             .map_err(|_| ExposeError::InvalidValue)?;
         self.pump(now).map_err(ExposeError::Io)
     }

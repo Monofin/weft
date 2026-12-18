@@ -160,7 +160,7 @@ static COUNTDOWN: DataType = t::ELAPSED_S
     .nullable()
     .constrained(Constraint::Max(MAX_COUNTDOWN as i128));
 
-static ATTRIBUTES: [AttributeDef; 6] = [
+pub(crate) static ATTRIBUTES: [AttributeDef; 6] = [
     AttributeDef::ro(attr::PHASE_LIST, "PhaseList", &PHASES, "M"),
     AttributeDef::ro(attr::CURRENT_PHASE, "CurrentPhase", &CURRENT_PHASE, "M"),
     AttributeDef::ro(attr::COUNTDOWN_TIME, "CountdownTime", &COUNTDOWN, "O")
@@ -175,7 +175,7 @@ static ATTRIBUTES: [AttributeDef; 6] = [
     AttributeDef::ro(attr::OPERATIONAL_ERROR, "OperationalError", &ERROR, "M"),
 ];
 
-static RESPONSE_FIELDS: [Field; 1] = [f(0, "CommandResponseState", &ERROR, "M")];
+pub(crate) static RESPONSE_FIELDS: [Field; 1] = [f(0, "CommandResponseState", &ERROR, "M")];
 static COMMANDS: [CommandDef; 5] = [
     CommandDef::request(
         cmd::PAUSE,
@@ -220,7 +220,7 @@ static COMPLETION_FIELDS: [Field; 3] = [
     f(1, "TotalOperationalTime", &ELAPSED_N, "O"),
     f(2, "PausedTime", &ELAPSED_N, "O"),
 ];
-static EVENTS: [EventDef; 2] = [
+pub(crate) static EVENTS: [EventDef; 2] = [
     event_def(
         event::OPERATIONAL_ERROR,
         "OperationalError",

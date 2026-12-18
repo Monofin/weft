@@ -414,7 +414,7 @@ pub struct Scenes {
 
 /// The field of an AttributeValuePairStruct for an attribute's type
 /// (App 1.4.7.3.2), and the type's range.
-fn field_for(ty: &DataType) -> Option<(u8, i128, i128)> {
+pub(crate) fn field_for(ty: &DataType) -> Option<(u8, i128, i128)> {
     let (tag, lo, hi) = match ty.kind {
         Kind::Bool => (1, 0, 1),
         Kind::Bitmap { bytes: 1, .. } | Kind::UInt(1) | Kind::Enum { bytes: 1, .. } => (1, 0, 0xFF),
@@ -719,6 +719,13 @@ impl Device {
         if self.color.is_some() {
             v.push(&super::color::DEF);
         }
+        // Clusters of the parts that keep scene attributes.
+        v.extend(
+            self.parts
+                .values()
+                .filter(|p| p.scene_capture().is_some())
+                .map(|p| p.def()),
+        );
         v
     }
 
@@ -819,6 +826,7 @@ impl Device {
         if let Some(c) = &self.color {
             v.push(c.scene_capture(now));
         }
+        v.extend(self.parts.values().filter_map(|p| p.scene_capture()));
         v
     }
 
@@ -857,6 +865,11 @@ impl Device {
             &mut self.color,
         ) {
             c.scene_apply(&set.pairs, transition_ms, now, &mut self.out);
+        }
+        for set in sets {
+            if let Some(p) = self.parts.get_mut(&set.cluster) {
+                p.scene_apply(set, &mut self.out);
+            }
         }
         match on {
             Some(1) => self.on_off_by_scene(true, now),

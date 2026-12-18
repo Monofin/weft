@@ -1962,6 +1962,7 @@ fn ui_configuration() {
             display_mode: 1,
             keypad_lockout: 0,
             schedule_visibility: Some(1),
+            ..Default::default()
         });
     let n = expose(&mut w, d);
     let at = ui::attr::SCHEDULE_PROGRAMMING_VISIBILITY;

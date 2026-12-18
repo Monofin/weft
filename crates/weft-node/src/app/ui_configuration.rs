@@ -53,23 +53,30 @@ const fn rw_vm(
     AttributeDef::rw(id, name, ty, c).access(Some(Privilege::View), Some(Privilege::Manage))
 }
 
-static ATTRIBUTES: [AttributeDef; 3] = [
-    AttributeDef::rw(
-        attr::TEMPERATURE_DISPLAY_MODE,
-        "TemperatureDisplayMode",
-        &DISPLAY,
-        "M",
-    )
-    .q(quality::NON_VOLATILE),
-    rw_vm(attr::KEYPAD_LOCKOUT, "KeypadLockout", &LOCKOUT, "M").q(quality::NON_VOLATILE),
-    rw_vm(
-        attr::SCHEDULE_PROGRAMMING_VISIBILITY,
-        "ScheduleProgrammingVisibility",
-        &VISIBILITY,
-        "O",
-    )
-    .q(quality::NON_VOLATILE),
-];
+const fn attributes(lockout: &'static str) -> [AttributeDef; 3] {
+    [
+        AttributeDef::rw(
+            attr::TEMPERATURE_DISPLAY_MODE,
+            "TemperatureDisplayMode",
+            &DISPLAY,
+            "M",
+        )
+        .q(quality::NON_VOLATILE),
+        rw_vm(attr::KEYPAD_LOCKOUT, "KeypadLockout", &LOCKOUT, lockout).q(quality::NON_VOLATILE),
+        rw_vm(
+            attr::SCHEDULE_PROGRAMMING_VISIBILITY,
+            "ScheduleProgrammingVisibility",
+            &VISIBILITY,
+            "O",
+        )
+        .q(quality::NON_VOLATILE),
+    ]
+}
+
+static ATTRIBUTES: [AttributeDef; 3] = attributes("M");
+/// KeypadLockout made optional, as the Temperature Sensor and Room Air
+/// Conditioner device types allow (DEV 7.4.5, 13.3.9).
+static ATTRIBUTES_OPTIONAL_LOCKOUT: [AttributeDef; 3] = attributes("O");
 
 /// The cluster definition (App 4.5).
 pub static DEF: ClusterDef = ClusterDef {
@@ -84,14 +91,26 @@ pub static DEF: ClusterDef = ClusterDef {
     events: &[],
 };
 
+/// The cluster without KeypadLockout, which only a device type that makes
+/// the attribute optional allows (Temperature Sensor, DEV 7.4.5; Room Air
+/// Conditioner, DEV 13.3.9); the device type check refuses it on any
+/// other endpoint.
+pub static DEF_OPTIONAL_LOCKOUT: ClusterDef = ClusterDef {
+    attributes: &ATTRIBUTES_OPTIONAL_LOCKOUT,
+    ..DEF
+};
+
 /// The configuration: the starting values, and whether the thermostat
-/// has ScheduleProgrammingVisibility.
+/// has KeypadLockout and ScheduleProgrammingVisibility.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     /// TemperatureDisplayMode.
     pub display_mode: u8,
     /// KeypadLockout.
     pub keypad_lockout: u8,
+    /// Without KeypadLockout, which only a Temperature Sensor or a Room Air
+    /// Conditioner may leave out (DEV 7.4.5, 13.3.9).
+    pub without_keypad_lockout: bool,
     /// ScheduleProgrammingVisibility, when present.
     pub schedule_visibility: Option<u8>,
 }
@@ -99,6 +118,7 @@ pub struct Config {
 /// The cluster on an endpoint.
 pub(crate) struct UiConfiguration {
     values: [u8; 3],
+    lockout: bool,
     visibility: bool,
 }
 
@@ -110,12 +130,18 @@ impl UiConfiguration {
                 c.keypad_lockout,
                 c.schedule_visibility.unwrap_or(0),
             ],
+            lockout: !c.without_keypad_lockout,
             visibility: c.schedule_visibility.is_some(),
         }
     }
 
     fn has(&self, a: u32) -> bool {
-        a < 2 || (a == attr::SCHEDULE_PROGRAMMING_VISIBILITY && self.visibility)
+        match a {
+            attr::TEMPERATURE_DISPLAY_MODE => true,
+            attr::KEYPAD_LOCKOUT => self.lockout,
+            attr::SCHEDULE_PROGRAMMING_VISIBILITY => self.visibility,
+            _ => false,
+        }
     }
 }
 
@@ -123,7 +149,11 @@ const MAX: [u8; 3] = [1, 5, 1];
 
 impl Part for UiConfiguration {
     fn def(&self) -> &'static ClusterDef {
-        &DEF
+        if self.lockout {
+            &DEF
+        } else {
+            &DEF_OPTIONAL_LOCKOUT
+        }
     }
 
     fn instance_config(&self) -> InstanceConfig {

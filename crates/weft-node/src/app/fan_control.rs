@@ -793,8 +793,14 @@ impl FanControl {
                 let m = byte(value)?;
                 self.tracked(out, effect, |s| s.set_mode(m))
             }
-            // Null changes nothing (App 4.4.6.3, 4.4.6.6).
-            attr::PERCENT_SETTING if *value == Value::Null => Ok(()),
+            // A client's null changes nothing (App 4.4.6.3, 4.4.6.6); the
+            // fan itself may give its settings as null, as a Room Air
+            // Conditioner in its dead front does (DEV 13.3.8.2).
+            attr::PERCENT_SETTING if *value == Value::Null && effect => Ok(()),
+            attr::PERCENT_SETTING if *value == Value::Null => self.tracked(out, false, |s| {
+                s.fan.percent = None;
+                Ok(())
+            }),
             attr::PERCENT_SETTING => {
                 let p = byte(value).and_then(|p| {
                     if p <= 100 {
@@ -810,8 +816,14 @@ impl FanControl {
             }
             attr::SPEED_SETTING => {
                 let max = c.speed_max.ok_or(Status::UNSUPPORTED_ATTRIBUTE)?;
-                if *value == Value::Null {
+                if *value == Value::Null && effect {
                     return Ok(());
+                }
+                if *value == Value::Null {
+                    return self.tracked(out, false, |s| {
+                        s.fan.speed = None;
+                        Ok(())
+                    });
                 }
                 let v = byte(value)?;
                 if v > max {
