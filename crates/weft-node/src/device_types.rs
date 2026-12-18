@@ -329,6 +329,33 @@ pub static FAN: DeviceTypeDef = DeviceTypeDef {
     elements: &[],
 };
 
+/// Air Quality Sensor (DEV 7.10).
+pub static AIR_QUALITY_SENSOR: DeviceTypeDef = DeviceTypeDef {
+    id: 0x002C,
+    name: "Air Quality Sensor",
+    revision: 1,
+    class: Class::Simple,
+    scope: Scope::Endpoint,
+    superset_of: None,
+    clusters: &[
+        s(0x0003, "M"),
+        s(0x005B, "M"),
+        s(0x0402, "O"),
+        s(0x0405, "O"),
+        s(0x040C, "O"),
+        s(0x040D, "O"),
+        s(0x0413, "O"),
+        s(0x0415, "O"),
+        s(0x042A, "O"),
+        s(0x042B, "O"),
+        s(0x042C, "O"),
+        s(0x042D, "O"),
+        s(0x042E, "O"),
+        s(0x042F, "O"),
+    ],
+    elements: &[],
+};
+
 /// Electrical Sensor (DEV 2.6).
 pub static ELECTRICAL_SENSOR: DeviceTypeDef = DeviceTypeDef {
     id: 0x0510,
@@ -730,7 +757,7 @@ pub static THERMOSTAT: DeviceTypeDef = simple(
 );
 
 /// Every device type the tables hold.
-pub static ALL: [&DeviceTypeDef; 31] = [
+pub static ALL: [&DeviceTypeDef; 32] = [
     &ROOT_NODE,
     &POWER_SOURCE,
     &OTA_REQUESTOR,
@@ -762,6 +789,7 @@ pub static ALL: [&DeviceTypeDef; 31] = [
     &WINDOW_COVERING,
     &THERMOSTAT,
     &FAN,
+    &AIR_QUALITY_SENSOR,
 ];
 
 /// The definition of a device type.

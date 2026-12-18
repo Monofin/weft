@@ -26,9 +26,11 @@ use weft_im::{Status, StatusIB};
 use weft_tlv::{Element, Tag, Value};
 
 pub mod accuracy;
+pub mod air_quality;
 pub mod atomic;
 pub mod boolean_state;
 pub mod color;
+pub mod concentration;
 pub mod electrical_energy;
 pub mod electrical_power;
 pub mod fan_control;
