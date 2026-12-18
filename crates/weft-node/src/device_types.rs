@@ -1585,6 +1585,15 @@ pub fn endpoint_conditions(
             None => c.insert("App".into()),
         };
     }
+    // DEV 2.7.3: a Device Energy Management cluster that takes requests
+    // to adjust (PA, STA, PAU, FA or CON) makes the ESA controllable.
+    if e.clusters.get(&0x0098).is_some_and(|cl| {
+        ["PA", "STA", "PAU", "FA", "CON"]
+            .iter()
+            .any(|f| cl.instance.feature(f))
+    }) {
+        c.insert("ControllableESA".into());
+    }
     if c.contains("Simple") || c.contains("Composed") {
         c.insert("App".into());
     }

@@ -39,11 +39,13 @@ pub mod commodity_metering;
 pub mod commodity_price;
 pub mod commodity_tariff;
 pub mod concentration;
+pub mod device_energy;
 pub mod door_lock;
 pub mod electrical_energy;
 pub mod electrical_grid_conditions;
 pub mod electrical_power;
 pub mod energy_evse;
+pub mod energy_preference;
 pub mod energy_types;
 pub mod fan_control;
 pub mod identify;
@@ -189,6 +191,9 @@ pub enum Effect {
     Sleep,
     /// Present a message, or stop presenting one (Messages, App 1.16).
     Messages(messages::MessageEffect),
+    /// Act on a request of the Device Energy Management cluster, or end
+    /// one the node ran (App 9.2).
+    DeviceEnergy(device_energy::Action),
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.

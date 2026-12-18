@@ -1000,9 +1000,7 @@ impl ClusterInstance {
             // CORE-7.3.14: the count applies after the conformance is
             // evaluated; an element it disallows ("[PS].b" without PS)
             // puts no requirement on the set.
-            if let Some(c) = Self::choice_of(f.conformance)
-                && st.allowed()
-            {
+            if let Some(c) = Self::counted_choice(f.conformance, st) {
                 let e = choice_counts.entry(c.set).or_insert((c, 0));
                 if on {
                     e.1 += 1;
@@ -1011,9 +1009,7 @@ impl ClusterInstance {
         }
         let mut check = |name: &str, conf: &str, on: bool| -> Result<(), ConfigError> {
             let st = status(conf, &ev);
-            if let Some(c) = Self::choice_of(conf)
-                && st.allowed()
-            {
+            if let Some(c) = Self::counted_choice(conf, st) {
                 let e = choice_counts.entry(c.set).or_insert((c, 0));
                 if on {
                     e.1 += 1;
@@ -1102,6 +1098,18 @@ impl ClusterInstance {
 
     fn choice_of(conf: &str) -> Option<Choice> {
         Conformance::parse(conf).ok()?.choices().first().copied()
+    }
+
+    /// The choice set an element counts toward: that of the entry its
+    /// conformance took, so that an element optional by a later plain
+    /// "O" (as PowerForecastReporting is with PowerAdjustment, App
+    /// 9.2.4) is in no set.
+    fn counted_choice(conf: &str, st: Status) -> Option<Choice> {
+        match st {
+            Status::Optional(c) => c,
+            s if s.allowed() => Self::choice_of(conf),
+            _ => None,
+        }
     }
 
     /// Whether the instance supports an attribute.
