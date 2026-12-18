@@ -1,0 +1,19 @@
+[package]
+name = "weft-dnssd"
+description = "Matter discovery: DNS-SD over Multicast DNS, Matter service records and IPv6 readiness (Matter 1.6.1 Core Specification, 4.2, 4.3, 5.4.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-crypto = { path = "../weft-crypto" }
+weft-message = { path = "../weft-message" }
+weft-tlv = { path = "../weft-tlv" }
+socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]

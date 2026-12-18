@@ -1,0 +1,27 @@
+# Runs of words shared with the specifications that are names, field
+# lists, schema definitions, URLs or formulas, reviewed as not quoted
+# prose. `cargo xtask quote-scan` skips them in the file named.
+crates/weft-cert/src/cert.rs | node operational certificate noc intermediate ca certificate icac root ca certificate rcac
+crates/weft-cert/tests/cd_csr.rs | security level 0 security information 0 version number 0x2694 certification type 0 dac origin
+crates/weft-im/tests/access_control.rs | https company domain example matter arl vid fff1 pid 1234 mtcu
+crates/weft-im/tests/access_control.rs | https company domain example matter arl vid fff1 pid 1234 mtop mtza 79
+crates/weft-im/tests/access_control.rs | https company domain example matter arl vid fff1 pid 1234 mtcu
+crates/weft-im/tests/access_control.rs | https client domain example cb token masj6 vqbr vjdig w 3d 3d mtaer
+crates/weft-im/tests/access_control.rs | https company domain example matter arl vid fff1 pid 1234 mtcu https 3a 2f
+crates/weft-im/tests/access_control.rs | domain example 2fcb 3ftoken 3dmasj6 vqbr vjdig w 253d 253d
+crates/weft-im/tests/access_control.rs | https client domain example cb token masj6 vqbr vjdig w 3d 3d mtaer success
+crates/weft-message/src/mrp.rs | i mrp backoff base max 0 n mrp backoff threshold 1
+crates/weft-tlv/src/schema/mod.rs | sensor sample structure timestamp 1 unsigned integer range 32 bits value 2 float64
+crates/weft-tlv/tests/schema.rs | common sensor sample fields field group timestamp 1 unsigned integer range 32 bits temperature sensor sample structure tag order includes common sensor sample fields value 2 float64
+crates/weft-tlv/tests/schema.rs | point structure day 0 unsigned integer prop 1 property namespace matter protocols aaa config structure points 0 array of abc point
+crates/weft-tlv/tests/schema.rs | supported country codes array length 0 10 of string length 2
+crates/weft-tlv/tests/schema.rs | weather tuple array timestamp unsigned integer range 32 bits temperature float64 relative humidity unsigned integer range 0 100 precipitation unsigned integer range 0 100 named vector array name string float64
+crates/weft-tlv/tests/schema.rs | sensor value signed integer range 100 100 counter unsigned integer range 32 bits
+crates/weft-tlv/tests/schema.rs | sensor sample structure sensor sample structure timestamp 1 unsigned integer unix timestamp value 2 float64
+crates/weft-tlv/tests/schema.rs | user information structure extensible user id 1 unsigned integer first name 2 string middle name 3 optional string last name 4 string email address 5 optional string
+crates/weft-tlv/tests/schema.rs | structure extensible user id 1 choice of unsigned integer string
+crates/weft-tlv/tests/schema.rs | structure extensible user id choice of id 1 unsigned integer name 2 string
+crates/weft-tlv/tests/schema.rs | choice of choice of foo string bar unsigned integer choice of foo boolean bar float64
+crates/weft-tlv/tests/schema.rs | choice of alt1 choice of foo string bar unsigned integer alt2 choice of foo boolean bar float64
+crates/weft-tlv/tests/schema.rs | vendor ab prot8 protocol id 0x00ab0008 ec pub key 0x00ab0008 1 octet string
+crates/weft-tlv/tests/schema.rs | priv key 1 octet string pub key 2 optional ec pub key

@@ -1,0 +1,27 @@
+[package]
+name = "weft-crypto"
+description = "Matter cryptographic primitives (Matter 1.6.1 Core Specification, chapter 3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = "0.9"
+ccm = "0.6"
+ctr = "0.10"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "arithmetic"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+rand_core = "0.10"
+sha2 = "0.11"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]

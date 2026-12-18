@@ -1,0 +1,26 @@
+[package]
+name = "weft-node"
+description = "A Matter node's commissioning and root node state: fail-safe, commissioning windows, the fabric table and the Basic Information, General Commissioning, Network Commissioning, Operational Credentials and Administrator Commissioning clusters (Matter 1.6.1 Core Specification, 5.5, 5.6, 11.1, 11.9, 11.10, 11.18, 11.19)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-cert = { path = "../weft-cert" }
+weft-crypto = { path = "../weft-crypto" }
+weft-dnssd = { path = "../weft-dnssd" }
+weft-im = { path = "../weft-im" }
+weft-message = { path = "../weft-message" }
+weft-onboarding = { path = "../weft-onboarding" }
+weft-session = { path = "../weft-session" }
+weft-tlv = { path = "../weft-tlv" }
+rustix = { version = "1", features = ["event", "fs"] }
+signal-hook = "0.3"
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "net"] }
+socket2 = { version = "0.6", features = ["all"] }
+zeroize = "1"

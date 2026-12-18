@@ -1,0 +1,21 @@
+[package]
+name = "weft-session"
+description = "Matter secure channel: session parameters, PASE, CASE and session management (Matter 1.6.1 Core Specification, 4.11, 4.13, 4.14)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-cert = { path = "../weft-cert" }
+weft-crypto = { path = "../weft-crypto" }
+weft-message = { path = "../weft-message" }
+weft-tlv = { path = "../weft-tlv" }
+zeroize = "1"
+
+[dev-dependencies]
+weft-dnssd = { path = "../weft-dnssd" }

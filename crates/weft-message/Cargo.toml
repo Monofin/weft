@@ -1,0 +1,16 @@
+[package]
+name = "weft-message"
+description = "Matter message layer: frames, counters, message security and privacy, exchanges, MRP (Matter 1.6.1 Core Specification, 4.4 to 4.12, Appendix D)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-crypto = { path = "../weft-crypto" }
+
+[dev-dependencies]

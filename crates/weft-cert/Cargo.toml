@@ -1,0 +1,16 @@
+[package]
+name = "weft-cert"
+description = "Matter certificates: the Matter TLV operational certificate encoding and its X.509 form, DN and extension rules, and chain validation (Matter 1.6.1 Core Specification, 3.5.5, 6.1, 6.4.5, 6.5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha1 = "0.11"
+weft-crypto = { path = "../weft-crypto" }
+weft-tlv = { path = "../weft-tlv" }

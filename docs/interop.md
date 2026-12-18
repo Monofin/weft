@@ -1,0 +1,48 @@
+# Interoperability checks
+
+Weft is checked against connectedhomeip v1.6.1.0. Its tools are built
+with the chip-build:200 image and run in it, as they need its libraries:
+
+```sh
+docker run --rm --network host -v "$PWD:/chip" -w /chip \
+    -u "$(id -u):$(id -g)" -e HOME=/tmp ghcr.io/project-chip/chip-build:200 \
+    ./out/linux-x64-chip-tool-no-ble/chip-tool ...
+```
+
+The Weft side runs from the examples, each until its stdin closes.
+
+| Date | Check | Weft side | chip side | Result |
+| --- | --- | --- | --- | --- |
+| 2026-12-18 | Commissionable discovery | `weft-dnssd` example `discovery advertise <if>` | `chip-tool discover commissionables` | Found, with hostname, all addresses, port, MRP values, VID, PID, device type, discriminator, pairing hint and CM=1 |
+| 2026-12-18 | Commissionable discovery, reverse | `discovery browse <if> _L3841._sub._matterc._udp.local` | `chip-all-clusters-app --discriminator 3841` | Found and resolved, TXT parsed |
+| 2026-12-18 | Discovery and PASE | `weft-session` example `pase_node <if>` | `chip-tool pairing code-paseonly 1 34970112332` | chip-tool found Weft by DNS-SD and established PASE |
+
+CASE against chip-tool waits on commissioning (S07), which installs the
+operational certificates.
+
+## Test harness run, S15 (2026-12-18)
+
+The CSA Python test cases of connectedhomeip v1.6.1.0 (`src/python_testing`)
+ran in the chip-build:200 image against `weft-node run --demo bridge` on
+the LAN, each case on a factory-new node: 120 cases that apply to a
+bridge with Weft's clusters. Endpoints of the demo: 0 root, 1
+Aggregator, 2 extended color light, 3 dimmable light, 4 thermostat
+(presets, schedules, suggestions), 5 temperature, 6 occupancy, 7 contact
+with a battery. Cases that need an operator are driven by a signal, a
+restart or a factory reset at each prompt, or through the demo's
+`--app-pipe` as the harness's own CI does; T&C cases run with
+`--terms 1:1` and in-test commissioning.
+
+| Outcome | Cases |
+| --- | --- |
+| Pass | 95, including all T&C (CGEN 2.5 to 2.11), Device Basic Composition, ACE, ACL, BINFO, CADMIN, DA 1.1, IDM, OPCREDS, SC 3.x, 4.3, 7.1, GC, BRBINFO 2.1, 3.1, 3.2, OnOff, Level, Color Control, Identify, Scenes, TSTAT 2.2, 4.2, 4.3, TMP, OCC 2.x, 3.1, BOOL 2.2, PS 2.3 |
+| Spec and harness disagree (Weft follows the spec) | DeviceConformance IDM-10.2, ACE 1.6, SC 5.1, G 2.2 (two runs), ACL 2.4, ACL 2.6, CGEN 2.4, SC 5.2, SC 4.1 |
+| Harness limitation | TC_COLORCONTROL (endpoint fixed at 1), OCC 3.2 (pipe endpoint fixed at 1) |
+| Not applicable or the product's | DefaultWarnings, DA 1.2 (test vendor), ACL 2.11 (ARL), DA 1.7 (two devices), DA 1.9, SC 3.5, BRBINFO 4.1 (start chip apps), PWRTL 2.1 (no Power Topology) |
+| Harness faults | DD 1.5, DD 3.23, DD 3.24 (`ndef` missing), SC 3.6, RR 1.1 (controller pool, crash) |
+
+Each disagreement and why it arises is in the development notes, "Interop
+findings against test harness v1.6.1.0 (S15 run)". Weft defects the run
+found, all fixed: no way to offer T&C, 16 paths per subscription, the
+JoinGroup status for endpoint 0xFFFF, and TXT answers without the
+records python-zeroconf needs.

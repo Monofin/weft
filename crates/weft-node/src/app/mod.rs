@@ -1,0 +1,832 @@
+//! Application clusters (Application Cluster Specification 1 to 4) for the
+//! endpoints the application exposes: the clusters of lights, plugs,
+//! sensors and thermostats a bridge maps its devices to.
+//!
+//! The clusters of one endpoint share a [`Device`], because they act on
+//! each other: an On command fades the level, a level command with on/off
+//! turns the light on, a scene sets them all. The node runs each cluster's
+//! behaviour itself (timers, transitions, the global scene) and tells the
+//! application what to do to the thing it controls through [`Effect`]s,
+//! which it takes from the node ([`crate::runtime::Node::take_effects`]).
+//! What the application learns from the thing (a manual switch, a sensor
+//! reading) it reports to the node
+//! ([`crate::runtime::Node::report_attribute`]).
+//!
+//! Times are System Time in milliseconds, as the engine stamps events,
+//! so a cluster can tell a value between ticks from the time alone.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use weft_im::engine::model::{Cluster, ClusterServer, Invoked, Request, WriteOp};
+use weft_im::ib::Priority;
+use weft_im::model::cluster::{ClusterDef, ClusterInstance, ConfigError, InstanceConfig};
+use weft_im::model::event::Timestamp;
+use weft_im::{Status, StatusIB};
+use weft_tlv::{Element, Tag, Value};
+
+pub mod atomic;
+pub mod boolean_state;
+pub mod color;
+pub mod identify;
+pub mod level;
+pub mod measurement;
+pub mod occupancy;
+pub mod on_off;
+pub mod scenes;
+pub mod switch;
+pub mod thermostat;
+pub mod ui_configuration;
+
+/// One endpoint's application clusters, shared by their servers.
+pub type SharedDevice = Arc<Mutex<Device>>;
+
+/// What the application is to do to the thing an endpoint stands for.
+/// Each follows a command, a timer or a recalled scene the node ran; the
+/// attributes already show the outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Start identifying for `time` seconds, or stop when 0 (App 1.2.5.1).
+    Identify {
+        /// IdentifyTime, in seconds.
+        time: u16,
+    },
+    /// Show an effect (App 1.2.6.2).
+    TriggerEffect {
+        /// EffectIdentifierEnum.
+        effect: u8,
+        /// EffectVariantEnum.
+        variant: u8,
+    },
+    /// Turn on or off, fading over `transition_ms` when the endpoint has a
+    /// level (App 1.5, 1.6.4.1).
+    OnOff {
+        /// The new state.
+        on: bool,
+        /// The fade, in milliseconds; 0 for at once.
+        transition_ms: u32,
+    },
+    /// Turn off with an effect (App 1.5.7.4); the variant is one the
+    /// node supports for the effect, the default otherwise.
+    OffWithEffect {
+        /// EffectIdentifierEnum of the On/Off cluster.
+        effect: u8,
+        /// The variant.
+        variant: u8,
+    },
+    /// Move the level to `level` over `transition_ms` (App 1.6).
+    Level {
+        /// The target level.
+        level: u8,
+        /// The time to take, in milliseconds; 0 for as fast as able.
+        transition_ms: u32,
+    },
+    /// Change the color (App 3.2).
+    Color(color::ColorEffect),
+    /// Heat or cool to these setpoints in this SystemMode (App 4.3).
+    Thermostat(thermostat::ThermostatEffect),
+    /// A client changed a setting the thing may keep itself.
+    Written {
+        /// Cluster.
+        cluster: u32,
+        /// Attribute.
+        attribute: u32,
+        /// The new value.
+        value: Value,
+    },
+}
+
+/// Who supplies the thing an endpoint stands for with power, and so
+/// when its StartUp attributes apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerUp {
+    /// The node's own: each time the node starts.
+    #[default]
+    WithNode,
+    /// Its own, as for a bridged device: when the application says so
+    /// ([`crate::runtime::Node::powered_up`]).
+    Application,
+}
+
+/// The wall clock of a platform whose time is synchronized (App
+/// 4.3.4.2, 4.3.4.3): UTC, and the local time people read, kept as
+/// offsets from System Time so that it runs with the node's own clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClock {
+    /// UTC at System Time `at`, in milliseconds since the Matter epoch
+    /// (Core 7.19.2.6).
+    utc_ms: u64,
+    /// The System Time it was read at, in milliseconds.
+    at: u64,
+    /// Local time less UTC, in seconds: the time zone and daylight saving
+    /// time.
+    offset_s: i32,
+}
+
+/// The Matter epoch, 2000-01-01 00:00:00 UTC, in Unix seconds.
+const MATTER_EPOCH_UNIX_S: u64 = 946_684_800;
+
+impl WallClock {
+    /// UTC `utc` at System Time `now_ms`, local time being `offset_s`
+    /// ahead of UTC; `None` before the Matter epoch.
+    pub fn new(utc: std::time::SystemTime, offset_s: i32, now_ms: u64) -> Option<Self> {
+        let unix = utc.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let ms = u64::try_from(unix.as_millis())
+            .ok()?
+            .checked_sub(MATTER_EPOCH_UNIX_S * 1000)?;
+        Some(Self {
+            utc_ms: ms,
+            at: now_ms,
+            offset_s,
+        })
+    }
+
+    fn utc_ms_at(&self, now: u64) -> u64 {
+        if now >= self.at {
+            self.utc_ms + (now - self.at)
+        } else {
+            self.utc_ms.saturating_sub(self.at - now)
+        }
+    }
+
+    /// UTC in epoch-s at System Time `now`.
+    pub fn utc_s(&self, now: u64) -> u64 {
+        self.utc_ms_at(now) / 1000
+    }
+
+    fn local_ms(&self, now: u64) -> u64 {
+        let l = i128::from(self.utc_ms_at(now)) + i128::from(self.offset_s) * 1000;
+        u64::try_from(l.max(0)).unwrap_or(0)
+    }
+
+    /// The local day of the week (Sunday 0) and minute of the day.
+    pub fn local(&self, now: u64) -> (u8, u16) {
+        let l = self.local_ms(now);
+        let days = l / 86_400_000;
+        // 2000-01-01 was a Saturday.
+        let day = ((6 + days) % 7) as u8;
+        let minute = ((l % 86_400_000) / 60_000) as u16;
+        (day, minute)
+    }
+
+    pub(crate) fn ms_into_minute(&self, now: u64) -> u64 {
+        self.local_ms(now) % 60_000
+    }
+
+    pub(crate) fn ms_into_second(&self, now: u64) -> u64 {
+        self.utc_ms_at(now) % 1000
+    }
+}
+
+/// What a request does besides its answer.
+pub(crate) struct Call {
+    /// Now, in System Time milliseconds.
+    pub now: u64,
+    /// The accessing fabric.
+    pub fabric: Option<u8>,
+    /// Whether the request came in a group message.
+    pub group: bool,
+    /// The Peer Node ID of a CASE session (Core 7.15.2).
+    pub writer: Option<u64>,
+    /// The privileges the requester holds on the cluster instance.
+    pub granted: weft_im::acl::Granted,
+}
+
+/// What changed in a device since the node last looked.
+#[derive(Default)]
+pub(crate) struct Out {
+    pub effects: Vec<Effect>,
+    pub changed: Vec<(u32, u32)>,
+    pub events: Vec<(u32, u32, Priority, Value)>,
+    pub persist: bool,
+}
+
+/// A cluster that keeps to itself on its endpoint: its state, its
+/// behaviour, what it saves. The clusters that act on each other (On/Off,
+/// Level Control, Scenes) are the device's own fields instead.
+pub(crate) trait Part: Send {
+    fn def(&self) -> &'static ClusterDef;
+    fn instance_config(&self) -> InstanceConfig;
+    /// Whether the configuration is one the cluster allows.
+    fn check(&self) -> Result<(), ()> {
+        Ok(())
+    }
+    fn read(&self, attribute: u32, now: u64) -> Result<Value, Status>;
+    fn write(
+        &mut self,
+        _attribute: u32,
+        _value: &Value,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Result<(), Status> {
+        Err(Status::UNSUPPORTED_WRITE)
+    }
+    fn invoke(&mut self, _command: u32, _fields: &Value, _call: &Call, _out: &mut Out) -> Invoked {
+        status(Status::UNSUPPORTED_COMMAND)
+    }
+    /// A value the application learnt from the thing.
+    fn report(
+        &mut self,
+        attribute: u32,
+        value: &Value,
+        now: u64,
+        out: &mut Out,
+    ) -> Result<(), Status>;
+    fn next_due(&self) -> Option<u64> {
+        None
+    }
+    fn tick(&mut self, _now: u64, _out: &mut Out) {}
+    fn save(&self) -> Option<Value> {
+        None
+    }
+    fn restore(&mut self, _saved: &Value) -> Result<(), Status> {
+        Ok(())
+    }
+}
+
+/// Why an endpoint's clusters cannot be built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceError {
+    /// A cluster's configuration.
+    Cluster(ConfigError),
+    /// A setting outside what its cluster allows, by cluster ID.
+    Setting(u32),
+}
+
+/// The application clusters of one endpoint.
+#[derive(Default)]
+pub struct Device {
+    pub(crate) identify: Option<identify::Identify>,
+    pub(crate) on_off: Option<on_off::OnOff>,
+    pub(crate) level: Option<level::Level>,
+    pub(crate) scenes: Option<scenes::Scenes>,
+    pub(crate) color: Option<color::Color>,
+    pub(crate) thermostat: Option<thermostat::Thermostat>,
+    /// The platform's wall clock, when its time is synchronized.
+    pub(crate) clock: Option<WallClock>,
+    /// The temporary Options bitmap of the Level Control command being
+    /// run (App 1.6.7.1.1), for the coupling of the color temperature.
+    pub(crate) level_command_options: Option<u8>,
+    /// The clusters that keep to themselves, by ID.
+    pub(crate) parts: BTreeMap<u32, Box<dyn Part>>,
+    /// Groups cluster with GroupNames, when the endpoint has one.
+    groups: Option<bool>,
+    /// The global scene of each fabric, without a Scenes Management
+    /// cluster to keep it (App 1.5.7.4.3).
+    pub(crate) global: BTreeMap<u8, Vec<scenes::FieldSet>>,
+    /// The fabric whose scene is being recalled.
+    pub(crate) recalling: Option<u8>,
+    /// When the StartUp attributes apply.
+    pub(crate) power_up: PowerUp,
+    pub(crate) out: Out,
+}
+
+impl Device {
+    /// A device with no clusters yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With an Identify cluster.
+    pub fn with_identify(mut self, config: identify::Config) -> Self {
+        self.identify = Some(identify::Identify::new(config));
+        self
+    }
+
+    /// With an On/Off cluster.
+    pub fn with_on_off(mut self, config: on_off::Config) -> Self {
+        self.on_off = Some(on_off::OnOff::new(config));
+        self
+    }
+
+    /// With a Level Control cluster.
+    pub fn with_level(mut self, config: level::Config) -> Self {
+        self.level = Some(level::Level::new(config));
+        self
+    }
+
+    fn with_part(mut self, p: impl Part + 'static) -> Self {
+        self.parts.insert(p.def().id, Box::new(p));
+        self
+    }
+
+    /// With a Boolean State cluster (App 1.7).
+    pub fn with_boolean_state(self, config: boolean_state::Config) -> Self {
+        self.with_part(boolean_state::BooleanState::new(config))
+    }
+
+    /// With a Switch cluster (App 1.13).
+    pub fn with_switch(self, config: switch::Config) -> Self {
+        self.with_part(switch::Switch::new(config))
+    }
+
+    /// With a measurement cluster (App 2.2 to 2.6).
+    pub fn with_measurement(self, config: measurement::Config) -> Self {
+        self.with_part(measurement::Measurement::new(config))
+    }
+
+    /// With an Occupancy Sensing cluster (App 2.7).
+    pub fn with_occupancy(self, config: occupancy::Config) -> Self {
+        self.with_part(occupancy::Occupancy::new(config))
+    }
+
+    /// Powered by itself, not with the node (see [`PowerUp`]).
+    pub fn powered_by_application(mut self) -> Self {
+        self.power_up = PowerUp::Application;
+        self
+    }
+
+    /// With a Groups cluster, with or without GroupNames (App 1.3).
+    pub fn with_groups(mut self, names: bool) -> Self {
+        self.groups = Some(names);
+        self
+    }
+
+    /// With a Scenes Management cluster (App 1.4), which needs a Groups
+    /// cluster beside it (App 1.4.5).
+    pub fn with_scenes(mut self, config: scenes::Config) -> Self {
+        self.scenes = Some(scenes::Scenes::new(config));
+        self
+    }
+
+    /// The clusters, ready for the endpoint, and the device they share.
+    pub(crate) fn build(
+        mut self,
+        core: &crate::clusters::Shared,
+    ) -> Result<(SharedDevice, Vec<(u32, Cluster)>), DeviceError> {
+        if self.scenes.is_some() && self.groups.is_none() {
+            return Err(DeviceError::Setting(scenes::ID));
+        }
+        let groups = self.groups;
+        let mut parts: Vec<(
+            u32,
+            InstanceConfig,
+            &'static weft_im::model::cluster::ClusterDef,
+        )> = Vec::new();
+        if let Some(i) = &self.identify {
+            parts.push((identify::ID, i.instance_config(), &identify::DEF));
+        }
+        if let Some(o) = &self.on_off {
+            parts.push((on_off::ID, o.instance_config(), &on_off::DEF));
+        }
+        if let Some(l) = &self.level {
+            l.check().map_err(|_| DeviceError::Setting(level::ID))?;
+            parts.push((level::ID, l.instance_config(), &level::DEF));
+        }
+        if let Some(c) = &self.color {
+            c.check().map_err(|_| DeviceError::Setting(color::ID))?;
+            parts.push((color::ID, c.instance_config(), &color::DEF));
+        }
+        if let Some(t) = &mut self.thermostat {
+            t.check()
+                .map_err(|_| DeviceError::Setting(thermostat::ID))?;
+            let mut ignore = Out::default();
+            t.set_clock(self.clock, 0, &mut ignore);
+            parts.push((thermostat::ID, t.instance_config(), &thermostat::DEF));
+        }
+        if let Some(s) = &self.scenes {
+            s.check().map_err(|_| DeviceError::Setting(scenes::ID))?;
+            parts.push((scenes::ID, s.instance_config(), &scenes::DEF));
+        }
+        for (id, p) in &self.parts {
+            p.check().map_err(|_| DeviceError::Setting(*id))?;
+            parts.push((*id, p.instance_config(), p.def()));
+        }
+        let dev = Arc::new(Mutex::new(self));
+        let mut out = Vec::new();
+        for (id, config, def) in parts {
+            let instance = ClusterInstance::new(def, &config, 0).map_err(DeviceError::Cluster)?;
+            out.push((
+                id,
+                Cluster {
+                    instance,
+                    server: Some(Box::new(Server {
+                        cluster: id,
+                        dev: dev.clone(),
+                        core: core.clone(),
+                    })),
+                },
+            ));
+        }
+        if let Some(names) = groups {
+            let d = dev.clone();
+            let identifying: crate::clusters::groups::Identifying =
+                Arc::new(move || lock(&d).identifying());
+            let g = crate::clusters::groups::cluster(core.clone(), names, identifying)
+                .map_err(DeviceError::Cluster)?;
+            out.push((crate::clusters::groups::ID, g));
+        }
+        Ok((dev, out))
+    }
+
+    /// The next time a cluster has something to do.
+    pub(crate) fn next_due(&self) -> Option<u64> {
+        [
+            self.identify.as_ref().and_then(|i| i.next_due()),
+            self.on_off.as_ref().and_then(|o| o.next_due()),
+            self.level.as_ref().and_then(|l| l.next_due()),
+            self.color.as_ref().and_then(|c| c.next_due()),
+            self.thermostat.as_ref().and_then(|t| t.next_due()),
+        ]
+        .into_iter()
+        .chain(self.parts.values().map(|p| p.next_due()))
+        .flatten()
+        .min()
+    }
+
+    /// Runs what is due at `now`.
+    pub(crate) fn tick(&mut self, now: u64) {
+        if let Some(i) = &mut self.identify {
+            i.tick(now, &mut self.out);
+        }
+        self.level_tick(now);
+        if let Some(c) = &mut self.color {
+            c.tick(now, &mut self.out);
+        }
+        self.on_off_tick(now);
+        if let Some(t) = &mut self.thermostat {
+            t.tick(now, &mut self.out);
+        }
+        for p in self.parts.values_mut() {
+            p.tick(now, &mut self.out);
+        }
+    }
+
+    /// What changed since the last call.
+    pub(crate) fn take_out(&mut self) -> Out {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Whether the endpoint is identifying (App 1.3.7.6).
+    pub fn identifying(&self) -> bool {
+        self.identify.as_ref().is_some_and(|i| i.time > 0)
+    }
+
+    fn read(
+        &self,
+        cluster: u32,
+        attribute: u32,
+        now: u64,
+        writer: Option<atomic::Writer>,
+    ) -> Result<Value, Status> {
+        match cluster {
+            thermostat::ID => self.thermostat.as_ref().map(|t| t.read(attribute, writer)),
+            identify::ID => self.identify.as_ref().map(|i| i.read(attribute)),
+            on_off::ID => self.on_off.as_ref().map(|o| o.read(attribute)),
+            level::ID => self.level.as_ref().map(|l| l.read(attribute, now)),
+            color::ID => self.color.as_ref().map(|c| c.read(attribute, now)),
+            _ => self.parts.get(&cluster).map(|p| p.read(attribute, now)),
+        }
+        .unwrap_or(Err(Status::UNSUPPORTED_ATTRIBUTE))
+    }
+
+    fn write(
+        &mut self,
+        cluster: u32,
+        attribute: u32,
+        op: WriteOp,
+        now: u64,
+        writer: Option<atomic::Writer>,
+    ) -> Result<(), Status> {
+        if cluster == thermostat::ID {
+            return match &mut self.thermostat {
+                Some(t) => t.write(attribute, op, writer, now, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            };
+        }
+        let WriteOp::Replace(value) = op else {
+            return Err(Status::UNSUPPORTED_WRITE);
+        };
+        let r = match cluster {
+            identify::ID => match &mut self.identify {
+                Some(i) => i.write(attribute, &value, now, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            },
+            on_off::ID => match &mut self.on_off {
+                Some(o) => o.write(attribute, &value, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            },
+            level::ID => match &mut self.level {
+                Some(l) => l.write(attribute, &value, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            },
+            color::ID => match &mut self.color {
+                Some(c) => c.write(attribute, &value, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            },
+            _ => match self.parts.get_mut(&cluster) {
+                Some(p) => p.write(attribute, &value, now, &mut self.out),
+                None => Err(Status::UNSUPPORTED_ATTRIBUTE),
+            },
+        };
+        if r.is_ok() {
+            self.out.effects.push(Effect::Written {
+                cluster,
+                attribute,
+                value,
+            });
+            self.out.persist = true;
+        }
+        r
+    }
+
+    fn invoke(&mut self, cluster: u32, command: u32, fields: &Value, call: &Call) -> Invoked {
+        match cluster {
+            identify::ID => self.identify_invoke(command, fields, call),
+            on_off::ID => self.on_off_invoke(command, fields, call),
+            level::ID => self.level_invoke(command, fields, call),
+            color::ID => self.color_invoke(command, fields, call),
+            thermostat::ID => match &mut self.thermostat {
+                Some(t) => t.invoke(command, fields, call, &mut self.out),
+                None => Invoked::Status(StatusIB::new(Status::UNSUPPORTED_COMMAND)),
+            },
+            _ => match self.parts.get_mut(&cluster) {
+                Some(p) => p.invoke(command, fields, call, &mut self.out),
+                None => Invoked::Status(StatusIB::new(Status::UNSUPPORTED_COMMAND)),
+            },
+        }
+    }
+
+    fn save(&self, cluster: u32) -> Option<Value> {
+        match cluster {
+            on_off::ID => self.on_off.as_ref().map(|o| o.save()),
+            level::ID => self.level.as_ref().map(|l| l.save()),
+            color::ID => self.color.as_ref().map(|c| c.save()),
+            thermostat::ID => self.thermostat.as_ref().map(|t| t.save()),
+            scenes::ID => self.scenes.as_ref().map(|s| s.save()),
+            _ => self.parts.get(&cluster).and_then(|p| p.save()),
+        }
+    }
+
+    fn restore(&mut self, cluster: u32, saved: &Value) -> Result<(), Status> {
+        match cluster {
+            on_off::ID => self.on_off.as_mut().map(|o| o.restore(saved)),
+            level::ID => self.level.as_mut().map(|l| l.restore(saved)),
+            color::ID => self.color.as_mut().map(|c| c.restore(saved)),
+            thermostat::ID => self.thermostat.as_mut().map(|t| {
+                t.restore(saved);
+                let now = t.now();
+                t.resume(now, &mut self.out);
+                Ok(())
+            }),
+            scenes::ID => self.scenes.as_mut().map(|s| s.restore(saved)),
+            _ => self.parts.get_mut(&cluster).map(|p| p.restore(saved)),
+        }
+        .unwrap_or(Ok(()))
+    }
+
+    /// A fabric left: its scenes go (App 1.4.6).
+    fn remove_fabric(&mut self, cluster: u32, fabric: u8) -> Vec<u32> {
+        if cluster == thermostat::ID
+            && let Some(t) = &mut self.thermostat
+        {
+            t.remove_fabric(fabric);
+        }
+        if cluster == scenes::ID {
+            self.global.remove(&fabric);
+            if let Some(s) = &mut self.scenes
+                && s.remove_fabric(fabric)
+            {
+                self.out.persist = true;
+                return vec![scenes::attr::FABRIC_SCENE_INFO];
+            }
+        }
+        Vec::new()
+    }
+
+    /// RemoveGroup or RemoveAllGroups on the endpoint (App 1.3.7.1.3).
+    pub(crate) fn groups_removed(&mut self, fabric: u8, group: Option<u16>) {
+        if let Some(s) = &mut self.scenes
+            && s.remove_group(fabric, group)
+        {
+            self.out.persist = true;
+            self.out
+                .changed
+                .push((scenes::ID, scenes::attr::FABRIC_SCENE_INFO));
+        }
+    }
+
+    /// The thing the endpoint stands for was supplied with power: the
+    /// StartUp attributes set the state (App 1.5.6.6, 1.6.6.15), and the
+    /// thing is put in the state the attributes show (CORE-7.12.1-002).
+    pub(crate) fn powered_up(&mut self, now: u64) {
+        let mut level = None;
+        if let Some(l) = &mut self.level {
+            l.power_up(now, &mut self.out);
+            level = l.current;
+        }
+        let mut on = None;
+        if let Some(o) = &mut self.on_off {
+            o.power_up(&mut self.out);
+            on = Some(o.on);
+        }
+        if let Some(level) = level {
+            self.out.effects.push(Effect::Level {
+                level,
+                transition_ms: 0,
+            });
+        }
+        if let Some(on) = on {
+            self.out.effects.push(Effect::OnOff {
+                on,
+                transition_ms: 0,
+            });
+        }
+        self.color_power_up(now);
+    }
+
+    /// The platform's wall clock changed: set, lost or corrected.
+    pub(crate) fn set_clock(&mut self, clock: Option<WallClock>, now: u64) {
+        self.clock = clock;
+        if let Some(t) = &mut self.thermostat {
+            t.set_clock(clock, now, &mut self.out);
+        }
+    }
+
+    /// The application reports a value it learnt from the thing (CORE
+    /// 9.12.4.2): a manual change of a controlled state, or a reading.
+    pub(crate) fn report(
+        &mut self,
+        cluster: u32,
+        attribute: u32,
+        value: &Value,
+        now: u64,
+    ) -> Result<(), Status> {
+        match cluster {
+            on_off::ID => {
+                let o = self.on_off.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
+                o.report(attribute, value, &mut self.out)
+            }
+            level::ID => {
+                let l = self.level.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
+                l.report(attribute, value, now, &mut self.out)?;
+                let options = l.options;
+                self.color_follow_level(options, now);
+                Ok(())
+            }
+            color::ID => {
+                let c = self.color.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
+                c.report(attribute, value, now, &mut self.out)
+            }
+            thermostat::ID => {
+                let t = self
+                    .thermostat
+                    .as_mut()
+                    .ok_or(Status::UNSUPPORTED_CLUSTER)?;
+                t.report(attribute, value, now, &mut self.out)
+            }
+            _ => match self.parts.get_mut(&cluster) {
+                Some(p) => p.report(attribute, value, now, &mut self.out),
+                None => Err(Status::UNSUPPORTED_CLUSTER),
+            },
+        }
+    }
+}
+
+/// The server of one application cluster on an endpoint.
+pub struct Server {
+    cluster: u32,
+    dev: SharedDevice,
+    core: crate::clusters::Shared,
+}
+
+impl Server {
+    /// The device the cluster belongs to.
+    pub fn device(&self) -> &SharedDevice {
+        &self.dev
+    }
+}
+
+pub(crate) fn lock(dev: &SharedDevice) -> MutexGuard<'_, Device> {
+    dev.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The Peer Node ID of a request on a CASE session.
+fn peer_node(req: &Request<'_>) -> Option<u64> {
+    (req.isd.auth_mode == Some(weft_im::acl::AuthMode::Case))
+        .then(|| req.isd.subjects.first().copied())
+        .flatten()
+}
+
+/// System Time in milliseconds.
+pub(crate) fn ms(t: Timestamp) -> u64 {
+    match t {
+        Timestamp::System(ms) | Timestamp::Posix(ms) => ms,
+    }
+}
+
+fn flush(out: &mut Out, req: &mut Request<'_>) {
+    for (c, a) in out.changed.drain(..) {
+        req.changed(req.endpoint, c, a);
+    }
+    for (c, e, p, data) in out.events.drain(..) {
+        let ev = req.new_event(c, e, p, None, data);
+        req.event(ev);
+    }
+}
+
+impl ClusterServer for Server {
+    fn read(&self, req: &Request<'_>, attribute: u32) -> Result<Value, Status> {
+        if self.cluster == scenes::ID {
+            let fabrics: Vec<u8> = crate::clusters::lock(&self.core)
+                .fabrics
+                .iter()
+                .map(|f| f.index)
+                .collect();
+            let fabric = req.accessing().fabric();
+            return lock(&self.dev).scenes_read(attribute, fabric, &fabrics);
+        }
+        let writer = atomic::Writer::of(req.accessing().fabric(), peer_node(req));
+        lock(&self.dev).read(self.cluster, attribute, ms(req.now), writer)
+    }
+
+    fn write(
+        &mut self,
+        req: &mut Request<'_>,
+        attribute: u32,
+        op: WriteOp,
+    ) -> Result<(), StatusIB> {
+        if self.cluster == scenes::ID && req.accessing().fabric().is_none() {
+            return Err(StatusIB::new(Status::UNSUPPORTED_ACCESS));
+        }
+        let writer = atomic::Writer::of(req.accessing().fabric(), peer_node(req));
+        let mut d = lock(&self.dev);
+        let r = d.write(self.cluster, attribute, op, ms(req.now), writer);
+        flush(&mut d.out, req);
+        r.map_err(StatusIB::new)
+    }
+
+    fn invoke(&mut self, req: &mut Request<'_>, command: u32, fields: &Value) -> Invoked {
+        let call = Call {
+            now: ms(req.now),
+            fabric: req.accessing().fabric(),
+            group: req.group,
+            writer: peer_node(req),
+            granted: req.granted,
+        };
+        let r = if self.cluster == scenes::ID {
+            let (fabric, ep) = (call.fabric.unwrap_or(0), req.endpoint);
+            let groups = crate::clusters::lock(&self.core)
+                .groups
+                .groups_of(fabric, ep);
+            let mut d = lock(&self.dev);
+            d.scenes_invoke(command, fields, &call, &|g| groups.contains(&g))
+        } else {
+            lock(&self.dev).invoke(self.cluster, command, fields, &call)
+        };
+        flush(&mut lock(&self.dev).out, req);
+        r
+    }
+
+    fn remove_fabric(&mut self, fabric: u8) -> Vec<u32> {
+        lock(&self.dev).remove_fabric(self.cluster, fabric)
+    }
+
+    fn save(&self) -> Option<Value> {
+        lock(&self.dev).save(self.cluster)
+    }
+
+    fn restore(&mut self, saved: &Value) -> Result<(), Status> {
+        lock(&self.dev).restore(self.cluster, saved)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+// ----- helpers for the clusters --------------------------------------------
+
+pub(crate) fn ctx(n: u8, v: Value) -> Element {
+    Element::new(Tag::Context(n), v)
+}
+
+pub(crate) fn status(s: Status) -> Invoked {
+    Invoked::Status(StatusIB::new(s))
+}
+
+pub(crate) fn uint(v: &Value) -> Option<u64> {
+    match v {
+        Value::Unsigned(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// A nullable unsigned value: `Some(None)` for null.
+pub(crate) fn nullable(v: &Value) -> Option<Option<u64>> {
+    match v {
+        Value::Null => Some(None),
+        Value::Unsigned(n) => Some(Some(*n)),
+        _ => None,
+    }
+}
+
+pub(crate) fn opt_u(v: Option<impl Into<u64>>) -> Value {
+    v.map_or(Value::Null, |n| Value::Unsigned(n.into()))
+}
+
+/// A saved structure's unsigned member.
+pub(crate) fn member(v: &Value, tag: u8) -> Option<&Value> {
+    crate::fields::get(v, tag)
+}
