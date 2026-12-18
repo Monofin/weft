@@ -31,6 +31,7 @@ Clusters, Device Library, Standard Namespaces), whatever its scope, as
 | 2026-12-18 | 4,666 (38.5%) | 6,991 | 0 | 473 | 12,131 |
 | 2026-12-18 (Fan Control) | 4,750 (39.2%) | 6,243 | 662 | 475 | 12,131 |
 | 2026-12-18 (Air Quality, Concentration) | 4,785 (39.4%) | 6,194 | 662 | 489 | 12,131 |
+| 2026-12-18 (Mode Select) | 4,804 (39.6%) | 6,172 | 662 | 492 | 12,131 |
 
 Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi
 transports, and robot vacuums) are still to be done, after the rest.

@@ -348,6 +348,11 @@ impl OnOff {
     }
 
     /// StartUpOnOff (App 1.5.6.6).
+    /// Whether StartUpOnOff is On.
+    pub(crate) fn starts_on(&self) -> bool {
+        self.start_up == Some(1)
+    }
+
     pub(crate) fn power_up(&mut self, out: &mut Out) {
         let on = match self.start_up {
             Some(0) => false,

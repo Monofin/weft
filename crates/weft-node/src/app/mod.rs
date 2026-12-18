@@ -37,6 +37,7 @@ pub mod fan_control;
 pub mod identify;
 pub mod level;
 pub mod measurement;
+pub mod mode_select;
 pub mod occupancy;
 pub mod on_off;
 pub(crate) mod quiet;
@@ -98,6 +99,13 @@ pub enum Effect {
     Fan(fan_control::Fan),
     /// Move a window covering (App 5.3.7).
     WindowCovering(window_covering::Motion),
+    /// Put a mode cluster (Mode Select, App 1.9) in a mode.
+    Mode {
+        /// The cluster.
+        cluster: u32,
+        /// The mode.
+        mode: u8,
+    },
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.
@@ -287,6 +295,14 @@ pub(crate) trait Part: Send {
         None
     }
     fn tick(&mut self, _now: u64, _out: &mut Out) {}
+    /// The device follows its thing's reports: a state the cluster sets
+    /// is the thing's to report back.
+    fn follow_reports(&mut self) {}
+    /// The thing was supplied with power; `starts_on` when the On/Off
+    /// cluster's StartUpOnOff is On.
+    fn power_up(&mut self, _starts_on: bool, _out: &mut Out) {}
+    /// The On/Off cluster on the endpoint went from off to on.
+    fn turned_on(&mut self, _out: &mut Out) {}
     fn save(&self) -> Option<Value> {
         None
     }
@@ -332,6 +348,8 @@ pub struct Device {
     /// Whether On/Off, Level Control and Color Control follow the
     /// thing's reports only.
     pub(crate) follows_reports: bool,
+    /// OnOff as last seen, to tell the parts it turned on.
+    last_on: Option<bool>,
     pub(crate) out: Out,
 }
 
@@ -461,6 +479,18 @@ impl Device {
             s.check().map_err(|_| DeviceError::Setting(scenes::ID))?;
             parts.push((scenes::ID, s.instance_config(), &scenes::DEF));
         }
+        let follows = self.follows_reports;
+        for p in self.parts.values_mut().filter(|_| follows) {
+            p.follow_reports();
+        }
+        if self.on_off.is_none()
+            && self.parts.get(&mode_select::ID).is_some_and(|p| {
+                p.instance_config().feature_map & mode_select::feature::DEPONOFF != 0
+            })
+        {
+            return Err(DeviceError::Setting(mode_select::ID));
+        }
+        self.last_on = self.on_off.as_ref().map(|o| o.on);
         for (id, p) in &self.parts {
             p.check().map_err(|_| DeviceError::Setting(*id))?;
             parts.push((*id, p.instance_config(), p.def()));
@@ -556,6 +586,13 @@ impl Device {
     }
 
     pub(crate) fn take_out(&mut self) -> Out {
+        let on = self.on_off.as_ref().map(|o| o.on);
+        if self.last_on == Some(false) && on == Some(true) {
+            for p in self.parts.values_mut() {
+                p.turned_on(&mut self.out);
+            }
+        }
+        self.last_on = on;
         std::mem::take(&mut self.out)
     }
 
@@ -718,9 +755,14 @@ impl Device {
             level = l.current;
         }
         let mut on = None;
+        let mut starts_on = false;
         if let Some(o) = &mut self.on_off {
             o.power_up(&mut self.out);
             on = Some(o.on);
+            starts_on = o.starts_on();
+        }
+        for p in self.parts.values_mut() {
+            p.power_up(starts_on, &mut self.out);
         }
         if let Some(level) = level {
             self.out.effects.push(Effect::Level {
