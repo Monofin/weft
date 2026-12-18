@@ -18,7 +18,7 @@ use weft_node::app::switch::{self as sw, event as se, feature as sf};
 use weft_node::app::{Device, DeviceError, Effect};
 use weft_node::runtime::ExposeError;
 use weft_onboarding::CommissioningFlow;
-use weft_tlv::Value;
+use weft_tlv::{Element, Tag, Value};
 
 const FEATURE_MAP: u32 = 0xFFFC;
 const CLUSTER_REVISION: u32 = 0xFFFD;
@@ -864,4 +864,123 @@ fn classified_presses() {
         )
         .is_err()
     );
+}
+
+// Soil Measurement: the limits are a single range over the whole
+// measurement range with PercentMax only; readings keep within them and
+// may be unknown.
+// req: APP-2.15.1-001, APP-2.15.4.1-001, APP-2.15.4.1-002, APP-2.15.4.1-003, APP-2.15.4.1-004, APP-2.15.4.1-005, APP-2.15.4.1-006, APP-2.15.4.1-007, APP-2.15.4.2-001, APP-2.1.3.2.1-001, APP-2.1.3.2.2-001, APP-2.1.3.2.3-001, APP-2.1.3.2.8-002, APP-2.1.3.2.8-003, APP-2.1.3.2.8-004, APP-2.1.3.2.8-005, APP-2.1.3.2.8-006
+#[test]
+fn soil_moisture() {
+    use weft_node::app::soil;
+    let mut t = setup(Device::new().with_soil_measurement(soil::Config {
+        min: 5,
+        max: 95,
+        percent_max: 500,
+        measured: true,
+    }));
+    assert_eq!(t.rd(soil::ID, CLUSTER_REVISION), Value::Unsigned(1));
+    let limits = t.rd(soil::ID, soil::attr::SOIL_MOISTURE_MEASUREMENT_LIMITS);
+    let range = Value::Structure(vec![
+        Element::new(Tag::Context(0), Value::Signed(5)),
+        Element::new(Tag::Context(1), Value::Signed(95)),
+        Element::new(Tag::Context(2), Value::Unsigned(500)),
+    ]);
+    assert_eq!(
+        limits,
+        Value::Structure(vec![
+            Element::new(Tag::Context(0), Value::Unsigned(17)),
+            Element::new(Tag::Context(1), Value::Bool(true)),
+            Element::new(Tag::Context(2), Value::Signed(5)),
+            Element::new(Tag::Context(3), Value::Signed(95)),
+            Element::new(
+                Tag::Context(4),
+                Value::Array(vec![Element::anonymous(range)])
+            ),
+        ])
+    );
+    let v = soil::attr::SOIL_MOISTURE_MEASURED_VALUE;
+    assert_eq!(t.rd(soil::ID, v), Value::Null);
+    t.report(soil::ID, v, Value::Unsigned(40)).unwrap();
+    assert_eq!(t.rd(soil::ID, v), Value::Unsigned(40));
+    assert!(t.report(soil::ID, v, Value::Unsigned(96)).is_err());
+    assert!(t.report(soil::ID, v, Value::Unsigned(4)).is_err());
+    t.report(soil::ID, v, Value::Null).unwrap();
+    assert_eq!(t.rd(soil::ID, v), Value::Null);
+    // Limits outside 0 to 100, an empty range, or an accuracy over 10%.
+    for c in [
+        soil::Config {
+            min: 100,
+            max: 100,
+            ..Default::default()
+        },
+        soil::Config {
+            min: 50,
+            max: 40,
+            ..Default::default()
+        },
+        soil::Config {
+            max: 101,
+            ..Default::default()
+        },
+        soil::Config {
+            percent_max: 1001,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            t.w.node
+                .device(Device::new().with_soil_measurement(c))
+                .is_err(),
+            "{c:?}"
+        );
+    }
+}
+
+// The accuracy struct keeps to its rules: ranges from MinMeasuredValue
+// upwards without gaps, within the limits, each with PercentMax or
+// FixedMax and Min ≤ Typical ≤ Max.
+// req: APP-2.1.3.2-001, APP-2.1.3.2.1-002, APP-2.1.3.2.1-003, APP-2.1.3.2.2-002, APP-2.1.3.2.2-003, APP-2.1.3.2.2-004, APP-2.1.3.2.4-001, APP-2.1.3.2.5-001, APP-2.1.3.2.6-001, APP-2.1.3.2.7-001, APP-2.1.3.2.8-001, APP-2.1.3.2.8-007, APP-2.1.3.2.8-008, APP-2.1.3.2.8-009
+#[test]
+fn measurement_accuracy() {
+    use weft_node::app::accuracy::{Accuracy, AccuracyRange, measurement_type as mt};
+    let a = |ranges: Vec<AccuracyRange>| Accuracy {
+        measurement_type: mt::ACTIVE_POWER,
+        measured: true,
+        min: -1000,
+        max: 1000,
+        ranges,
+    };
+    let ok = a(vec![
+        AccuracyRange::percent(-1000, -1, 200),
+        AccuracyRange::fixed(0, 1000, 5),
+    ]);
+    assert!(ok.valid());
+    // Not starting at MinMeasuredValue; a gap; beyond MaxMeasuredValue;
+    // none at all; an empty range.
+    assert!(!a(vec![AccuracyRange::percent(-999, 1000, 200)]).valid());
+    assert!(
+        !a(vec![
+            AccuracyRange::percent(-1000, -1, 200),
+            AccuracyRange::percent(1, 1000, 200),
+        ])
+        .valid()
+    );
+    assert!(!a(vec![AccuracyRange::percent(-1000, 1001, 200)]).valid());
+    assert!(!a(vec![]).valid());
+    assert!(!a(vec![AccuracyRange::percent(-1000, -1000, 200)]).valid());
+    // Neither PercentMax nor FixedMax; Min above Max; Typical without Min.
+    let mut r = AccuracyRange::percent(-1000, 1000, 200);
+    r.percent = [None; 3];
+    assert!(!a(vec![r]).valid());
+    r.percent = [Some(200), Some(300), None];
+    assert!(!a(vec![r]).valid());
+    r.percent = [Some(200), None, Some(100)];
+    assert!(!a(vec![r]).valid());
+    r.percent = [Some(200), Some(50), Some(100)];
+    assert!(a(vec![r]).valid());
+    // Beyond 2^62.
+    let mut big = a(vec![AccuracyRange::fixed(-1000, 1 << 62, 1)]);
+    big.max = (1 << 62) + 1;
+    assert!(!big.valid());
 }

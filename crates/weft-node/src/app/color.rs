@@ -1078,6 +1078,8 @@ pub struct Color {
     /// without end (App 3.2.7.4).
     command_end: Option<Option<u64>>,
     remaining_reported: bool,
+    /// When the thing's own transition ends, as it reported RemainingTime.
+    reported_end: Option<u64>,
 }
 
 /// ColorMode for an EnhancedColorMode (App 3.2.7.13).
@@ -1113,6 +1115,7 @@ impl Color {
             start_up: None,
             command_end: None,
             remaining_reported: false,
+            reported_end: None,
             config,
         }
     }
@@ -1217,11 +1220,100 @@ impl Color {
     }
 
     fn remaining_at(&self, now: u64) -> u16 {
-        match self.command_end {
+        let own = match self.command_end {
             Some(Some(end)) if end > now => (end - now).div_ceil(100).min(65534) as u16,
             Some(None) => UNENDING,
             _ => 0,
+        };
+        let thing = match self.reported_end {
+            Some(end) if end > now => (end - now).div_ceil(100).min(65534) as u16,
+            _ => 0,
+        };
+        own.max(thing)
+    }
+
+    /// A setting a device that follows its thing's reports learnt from
+    /// the thing: RemainingTime of its own transition, the color mode,
+    /// Options, CoupleColorTempToLevelMinMireds,
+    /// StartUpColorTemperatureMireds.
+    pub(crate) fn report_setting(
+        &mut self,
+        attribute: u32,
+        v: &Value,
+        now: u64,
+        out: &mut Out,
+    ) -> Result<(), Status> {
+        // Only the attributes the cluster has.
+        self.read(attribute, now)?;
+        if matches!(
+            attribute,
+            attr::COUPLE_COLOR_TEMP_TO_LEVEL_MIN_MIREDS | attr::START_UP_COLOR_TEMPERATURE_MIREDS
+        ) && !self.has(feature::CT)
+        {
+            return Err(Status::UNSUPPORTED_ATTRIBUTE);
         }
+        let n = super::nullable(v).ok_or(Status::CONSTRAINT_ERROR)?;
+        let some = n.ok_or(Status::CONSTRAINT_ERROR);
+        match attribute {
+            attr::REMAINING_TIME => {
+                let t = some?;
+                if t > 65534 {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                let old = self.remaining_at(now);
+                self.reported_end = (t > 0).then_some(now + t * 100);
+                if self.remaining_at(now) != old {
+                    out.changed.push((ID, attr::REMAINING_TIME));
+                }
+                return Ok(());
+            }
+            attr::COLOR_MODE | attr::ENHANCED_COLOR_MODE => {
+                let m = some?;
+                let supported = match m {
+                    0 => self.has(feature::HS),
+                    1 => self.has(feature::XY),
+                    2 => self.has(feature::CT),
+                    3 => attribute == attr::ENHANCED_COLOR_MODE && self.has(feature::EHUE),
+                    _ => false,
+                };
+                if !supported {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                // ColorMode HS of an enhanced hue stays enhanced.
+                let m = if attribute == attr::COLOR_MODE && m == 0 && self.mode == mode::EHS {
+                    mode::EHS
+                } else {
+                    m as u8
+                };
+                self.set_mode(m, out);
+            }
+            // OptionsBitmap: bit 0.
+            attr::OPTIONS => {
+                if some? > 1 {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.write(attribute, v, out)?;
+            }
+            attr::COUPLE_COLOR_TEMP_TO_LEVEL_MIN_MIREDS => {
+                let m = some?;
+                let t = self
+                    .config
+                    .temperatures
+                    .as_mut()
+                    .ok_or(Status::UNSUPPORTED_ATTRIBUTE)?;
+                if m < u64::from(t.physical_min) || m > u64::from(t.physical_max) {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                if t.couple_min != m as u16 {
+                    t.couple_min = m as u16;
+                    out.changed.push((ID, attribute));
+                }
+            }
+            attr::START_UP_COLOR_TEMPERATURE_MIREDS => self.write(attribute, v, out)?,
+            _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
+        }
+        out.persist = true;
+        Ok(())
     }
 
     pub(crate) fn read(&self, attribute: u32, now: u64) -> Result<Value, Status> {

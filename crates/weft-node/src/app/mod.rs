@@ -25,6 +25,7 @@ use weft_im::model::event::Timestamp;
 use weft_im::{Status, StatusIB};
 use weft_tlv::{Element, Tag, Value};
 
+pub mod accuracy;
 pub mod atomic;
 pub mod boolean_state;
 pub mod color;
@@ -34,9 +35,11 @@ pub mod measurement;
 pub mod occupancy;
 pub mod on_off;
 pub mod scenes;
+pub mod soil;
 pub mod switch;
 pub mod thermostat;
 pub mod ui_configuration;
+pub mod window_covering;
 
 /// One endpoint's application clusters, shared by their servers.
 pub type SharedDevice = Arc<Mutex<Device>>;
@@ -85,6 +88,8 @@ pub enum Effect {
     Color(color::ColorEffect),
     /// Heat or cool to these setpoints in this SystemMode (App 4.3).
     Thermostat(thermostat::ThermostatEffect),
+    /// Move a window covering (App 5.3.7).
+    WindowCovering(window_covering::Motion),
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.
@@ -751,20 +756,38 @@ impl Device {
         now: u64,
     ) -> Result<(), Status> {
         match cluster {
+            // A device that follows its thing's reports takes the
+            // clusters' other attributes from the thing too.
             on_off::ID => {
+                let follows = self.follows_reports;
                 let o = self.on_off.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
-                o.report(attribute, value, &mut self.out)
+                match o.report(attribute, value, &mut self.out) {
+                    Err(Status::UNSUPPORTED_ATTRIBUTE) if follows => {
+                        o.report_setting(attribute, value, &mut self.out)
+                    }
+                    r => r,
+                }
             }
             level::ID => {
+                let follows = self.follows_reports;
                 let l = self.level.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
+                if attribute != level::attr::CURRENT_LEVEL && follows {
+                    return l.report_setting(attribute, value, now, &mut self.out);
+                }
                 l.report(attribute, value, now, &mut self.out)?;
                 let options = l.options;
                 self.color_follow_level(options, now);
                 Ok(())
             }
             color::ID => {
+                let follows = self.follows_reports;
                 let c = self.color.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
-                c.report(attribute, value, now, &mut self.out)
+                match c.report(attribute, value, now, &mut self.out) {
+                    Err(Status::UNSUPPORTED_ATTRIBUTE) if follows => {
+                        c.report_setting(attribute, value, now, &mut self.out)
+                    }
+                    r => r,
+                }
             }
             thermostat::ID => {
                 let t = self

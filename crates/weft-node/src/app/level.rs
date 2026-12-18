@@ -315,6 +315,8 @@ pub struct Level {
     last_mark: Option<u64>,
     held_mark: Option<u64>,
     remaining_reported: bool,
+    /// When the thing's own transition ends, as it reported RemainingTime.
+    reported_end: Option<u64>,
 }
 
 impl Level {
@@ -334,6 +336,7 @@ impl Level {
             last_mark: None,
             held_mark: None,
             remaining_reported: false,
+            reported_end: None,
         }
     }
 
@@ -406,10 +409,57 @@ impl Level {
     }
 
     fn remaining_at(&self, now: u64) -> u16 {
-        match &self.ramp {
-            Some(r) if r.end > now => ((r.end - now).div_ceil(100)).min(0xFFFF) as u16,
+        let end = match (&self.ramp, self.reported_end) {
+            (Some(r), e) => Some(e.map_or(r.end, |e| e.max(r.end))),
+            (None, e) => e,
+        };
+        match end {
+            Some(end) if end > now => ((end - now).div_ceil(100)).min(0xFFFF) as u16,
             _ => 0,
         }
+    }
+
+    /// A setting a device that follows its thing's reports learnt from
+    /// the thing: RemainingTime of the thing's own transition, Options,
+    /// OnLevel, StartUpCurrentLevel.
+    pub(crate) fn report_setting(
+        &mut self,
+        attribute: u32,
+        v: &Value,
+        now: u64,
+        out: &mut Out,
+    ) -> Result<(), Status> {
+        // Only the attributes the cluster has.
+        self.read(attribute, now)?;
+        if matches!(
+            attribute,
+            attr::REMAINING_TIME | attr::START_UP_CURRENT_LEVEL
+        ) && !self.lighting()
+        {
+            return Err(Status::UNSUPPORTED_ATTRIBUTE);
+        }
+        let n = super::nullable(v).ok_or(Status::CONSTRAINT_ERROR)?;
+        match attribute {
+            attr::REMAINING_TIME => {
+                let t = n.filter(|t| *t <= 0xFFFF).ok_or(Status::CONSTRAINT_ERROR)?;
+                let old = self.remaining_at(now);
+                self.reported_end = (t > 0).then_some(now + t * 100);
+                if self.remaining_at(now) != old {
+                    out.changed.push((ID, attr::REMAINING_TIME));
+                }
+                return Ok(());
+            }
+            // OptionsBitmap: bits 0 and 1.
+            attr::OPTIONS if n.is_none_or(|o| o > 3) => return Err(Status::CONSTRAINT_ERROR),
+            attr::START_UP_CURRENT_LEVEL if n.is_some_and(|l| l > 254) => {
+                return Err(Status::CONSTRAINT_ERROR);
+            }
+            attr::OPTIONS | attr::ON_LEVEL | attr::START_UP_CURRENT_LEVEL => {}
+            _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
+        }
+        self.write(attribute, v, out)?;
+        out.persist = true;
+        Ok(())
     }
 
     pub(crate) fn read(&self, attribute: u32, now: u64) -> Result<Value, Status> {

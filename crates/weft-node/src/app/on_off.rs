@@ -373,6 +373,43 @@ impl OnOff {
             _ => Err(Status::UNSUPPORTED_ATTRIBUTE),
         }
     }
+
+    /// A setting a device that follows its thing's reports learnt from
+    /// the thing (or from the application's own emulation of it).
+    pub(crate) fn report_setting(
+        &mut self,
+        attribute: u32,
+        v: &Value,
+        out: &mut Out,
+    ) -> Result<(), Status> {
+        // Only the attributes the cluster has: these four are Lighting's.
+        self.read(attribute)?;
+        if !self.lighting() {
+            return Err(Status::UNSUPPORTED_ATTRIBUTE);
+        }
+        match attribute {
+            attr::GLOBAL_SCENE_CONTROL => {
+                let Value::Bool(b) = *v else {
+                    return Err(Status::CONSTRAINT_ERROR);
+                };
+                self.set_global_scene_control(b, out);
+            }
+            attr::START_UP_ON_OFF => {
+                // StartUpOnOffEnum: 0 to 2, or null.
+                if super::nullable(v)
+                    .ok_or(Status::CONSTRAINT_ERROR)?
+                    .is_some_and(|n| n > 2)
+                {
+                    return Err(Status::CONSTRAINT_ERROR);
+                }
+                self.write(attribute, v, out)?;
+            }
+            attr::ON_TIME | attr::OFF_WAIT_TIME => self.write(attribute, v, out)?,
+            _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
+        }
+        out.persist = true;
+        Ok(())
+    }
 }
 
 fn u16v(v: &Value) -> Result<u16, Status> {

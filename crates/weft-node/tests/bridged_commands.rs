@@ -243,3 +243,165 @@ fn a_scene_recalled_comes_with_its_targets() {
     assert!(w.node.complete_command(cmd.ticket, Ok(()), now).unwrap());
     assert_eq!(responses(&mut w, a, i), vec![Status::SUCCESS]);
 }
+
+// A device that follows its thing's reports takes the On/Off, Level
+// Control and Color Control settings from the thing too, checked against
+// their constraints, without telling the application of them as writes.
+// req: CORE-9.12.4.2-001
+#[test]
+fn a_following_device_takes_its_settings_from_the_thing() {
+    use std::time::Duration;
+    use weft_node::app::color as cc;
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (_, c) = w.commission(a, NODE);
+    let d = Device::new()
+        .with_on_off(oo::Config {
+            features: oof::LT,
+            on: false,
+        })
+        .with_level(lvl::Config::light())
+        .with_color(cc::Config::extended_color())
+        .following_reports();
+    let (_, clusters) = w.node.device(d).unwrap();
+    let mut e = Endpoint {
+        device_types: vec![(0xFFF1_0001, 1)],
+        ..Default::default()
+    };
+    e.clusters.extend(clusters);
+    let now = w.now;
+    let n = w.node.expose(b"lamp", e, now).unwrap();
+    w.node.take_effects();
+    let u = Value::Unsigned;
+    let report = |w: &mut World, cl: u32, at: u32, v: Value| {
+        let now = w.now;
+        let r = w.node.report_attribute(b"lamp", cl, at, v, now);
+        w.pump();
+        r.is_ok()
+    };
+    let rd = |w: &mut World, cl: u32, at: u32| w.read_at(a, c, n, cl, at).unwrap();
+    // On/Off.
+    assert!(report(
+        &mut w,
+        oo::ID,
+        oo::attr::GLOBAL_SCENE_CONTROL,
+        Value::Bool(false)
+    ));
+    assert!(report(&mut w, oo::ID, oo::attr::ON_TIME, u(50)));
+    assert!(report(&mut w, oo::ID, oo::attr::OFF_WAIT_TIME, u(20)));
+    assert!(report(&mut w, oo::ID, oo::attr::START_UP_ON_OFF, u(2)));
+    assert!(!report(&mut w, oo::ID, oo::attr::START_UP_ON_OFF, u(3)));
+    assert_eq!(
+        rd(&mut w, oo::ID, oo::attr::GLOBAL_SCENE_CONTROL),
+        Value::Bool(false)
+    );
+    assert_eq!(rd(&mut w, oo::ID, oo::attr::ON_TIME), u(50));
+    assert_eq!(rd(&mut w, oo::ID, oo::attr::OFF_WAIT_TIME), u(20));
+    assert_eq!(rd(&mut w, oo::ID, oo::attr::START_UP_ON_OFF), u(2));
+    assert!(report(
+        &mut w,
+        oo::ID,
+        oo::attr::START_UP_ON_OFF,
+        Value::Null
+    ));
+    assert_eq!(rd(&mut w, oo::ID, oo::attr::START_UP_ON_OFF), Value::Null);
+    // Level Control: the thing's own transition counts down.
+    assert!(report(&mut w, lvl::ID, lvl::attr::REMAINING_TIME, u(30)));
+    assert_eq!(rd(&mut w, lvl::ID, lvl::attr::REMAINING_TIME), u(30));
+    w.advance(Duration::from_secs(1));
+    assert_eq!(rd(&mut w, lvl::ID, lvl::attr::REMAINING_TIME), u(20));
+    assert!(report(&mut w, lvl::ID, lvl::attr::OPTIONS, u(1)));
+    assert!(!report(&mut w, lvl::ID, lvl::attr::OPTIONS, u(4)));
+    assert!(report(&mut w, lvl::ID, lvl::attr::ON_LEVEL, u(200)));
+    assert!(!report(&mut w, lvl::ID, lvl::attr::ON_LEVEL, u(255)));
+    assert!(report(
+        &mut w,
+        lvl::ID,
+        lvl::attr::START_UP_CURRENT_LEVEL,
+        Value::Null
+    ));
+    assert_eq!(rd(&mut w, lvl::ID, lvl::attr::OPTIONS), u(1));
+    assert_eq!(rd(&mut w, lvl::ID, lvl::attr::ON_LEVEL), u(200));
+    // Color Control.
+    assert!(report(&mut w, cc::ID, cc::attr::REMAINING_TIME, u(10)));
+    assert_eq!(rd(&mut w, cc::ID, cc::attr::REMAINING_TIME), u(10));
+    assert!(report(&mut w, cc::ID, cc::attr::ENHANCED_COLOR_MODE, u(3)));
+    assert_eq!(rd(&mut w, cc::ID, cc::attr::COLOR_MODE), u(0));
+    assert!(report(&mut w, cc::ID, cc::attr::COLOR_MODE, u(1)));
+    assert_eq!(rd(&mut w, cc::ID, cc::attr::ENHANCED_COLOR_MODE), u(1));
+    assert!(!report(&mut w, cc::ID, cc::attr::COLOR_MODE, u(3)));
+    assert!(report(&mut w, cc::ID, cc::attr::OPTIONS, u(1)));
+    assert!(!report(&mut w, cc::ID, cc::attr::OPTIONS, u(2)));
+    assert!(report(
+        &mut w,
+        cc::ID,
+        cc::attr::COUPLE_COLOR_TEMP_TO_LEVEL_MIN_MIREDS,
+        u(200)
+    ));
+    assert!(!report(
+        &mut w,
+        cc::ID,
+        cc::attr::COUPLE_COLOR_TEMP_TO_LEVEL_MIN_MIREDS,
+        u(100)
+    ));
+    assert!(report(
+        &mut w,
+        cc::ID,
+        cc::attr::START_UP_COLOR_TEMPERATURE_MIREDS,
+        u(300)
+    ));
+    assert!(!report(
+        &mut w,
+        cc::ID,
+        cc::attr::START_UP_COLOR_TEMPERATURE_MIREDS,
+        u(0)
+    ));
+    assert_eq!(
+        rd(
+            &mut w,
+            cc::ID,
+            cc::attr::COUPLE_COLOR_TEMP_TO_LEVEL_MIN_MIREDS
+        ),
+        u(200)
+    );
+    assert_eq!(
+        rd(&mut w, cc::ID, cc::attr::START_UP_COLOR_TEMPERATURE_MIREDS),
+        u(300)
+    );
+    // Reports are not writes: nothing comes back as Written.
+    assert!(
+        !w.node
+            .take_effects()
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Written { .. }))
+    );
+    // A device that does not follow its thing refuses them.
+    let (mut w2, _, _, _) = setup_plain();
+    let now = w2.now;
+    assert!(
+        w2.node
+            .report_attribute(b"lamp", oo::ID, oo::attr::ON_TIME, u(5), now)
+            .is_err()
+    );
+}
+
+fn setup_plain() -> (World, usize, SessionHandle, u16) {
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (_, c) = w.commission(a, NODE);
+    let d = Device::new()
+        .with_on_off(oo::Config {
+            features: oof::LT,
+            on: false,
+        })
+        .with_level(lvl::Config::light());
+    let (_, clusters) = w.node.device(d).unwrap();
+    let mut e = Endpoint {
+        device_types: vec![(0xFFF1_0001, 1)],
+        ..Default::default()
+    };
+    e.clusters.extend(clusters);
+    let now = w.now;
+    let n = w.node.expose(b"lamp", e, now).unwrap();
+    (w, a, c, n)
+}
