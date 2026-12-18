@@ -31,6 +31,7 @@ pub mod boolean_state;
 pub mod color;
 pub mod electrical_energy;
 pub mod electrical_power;
+pub mod fan_control;
 pub mod identify;
 pub mod level;
 pub mod measurement;
@@ -91,6 +92,8 @@ pub enum Effect {
     Color(color::ColorEffect),
     /// Heat or cool to these setpoints in this SystemMode (App 4.3).
     Thermostat(thermostat::ThermostatEffect),
+    /// Run a fan with these settings (App 4.4).
+    Fan(fan_control::Fan),
     /// Move a window covering (App 5.3.7).
     WindowCovering(window_covering::Motion),
     /// A client changed a setting the thing may keep itself.

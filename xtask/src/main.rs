@@ -199,6 +199,26 @@ fn trace(args: &[String]) -> ExitCode {
         println!("{s:<8} {t:>8} {d:>8} {n:>8}");
     }
 
+    // The whole of 1.6.1: every row of the matrix, whatever its scope.
+    let total = rows.len();
+    let tested = rows
+        .iter()
+        .filter(|r| r.scope == "in" && found.contains_key(&r.id))
+        .count();
+    let na = rows.iter().filter(|r| r.scope.starts_with("n/a")).count();
+    let later = rows.iter().filter(|r| r.scope.starts_with("later")).count();
+    let deferred = rows
+        .iter()
+        .filter(|r| r.scope.starts_with("deferred"))
+        .count();
+    let open = total - tested - na - later - deferred;
+    println!(
+        "\nWhole Matter 1.6.1 matrix: {tested} of {total} requirements tested ({:.1}%); \
+         {later} not yet implemented; {deferred} deferred; {open} in scope but untested; \
+         {na} not applicable to a node (with reasons)",
+        tested as f64 * 100.0 / total as f64
+    );
+
     if let Some(seg) = args
         .iter()
         .position(|a| a == "--segment")

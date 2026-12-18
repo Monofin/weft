@@ -650,6 +650,48 @@ fn hold_time() {
     assert!(t.w.node.device(Device::new().with_occupancy(bad)).is_err());
 }
 
+// A sensor that keeps its own hold time reports the value it applied:
+// a refused write is put back, the legacy delays follow, and a value
+// outside HoldTimeLimits is refused as a write would be.
+// req: CORE-9.12.4.2-001, APP-2.7.6.3-001
+#[test]
+fn hold_time_as_the_sensor_applied_it() {
+    let mut t = setup(
+        Device::new()
+            .with_occupancy(holding(of::PIR, true))
+            .following_reports(),
+    );
+    assert_eq!(
+        t.write(occ::ID, occ::attr::HOLD_TIME, Value::Unsigned(60)),
+        Status::SUCCESS
+    );
+    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), Value::Unsigned(60));
+    // The sensor kept 45.
+    t.report(occ::ID, occ::attr::HOLD_TIME, Value::Unsigned(45))
+        .unwrap();
+    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), Value::Unsigned(45));
+    assert_eq!(
+        t.rd(occ::ID, occ::attr::PIR_OCCUPIED_TO_UNOCCUPIED_DELAY),
+        Value::Unsigned(45)
+    );
+    t.report(
+        occ::ID,
+        occ::attr::PIR_OCCUPIED_TO_UNOCCUPIED_DELAY,
+        Value::Unsigned(50),
+    )
+    .unwrap();
+    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), Value::Unsigned(50));
+    assert!(
+        t.report(occ::ID, occ::attr::HOLD_TIME, Value::Unsigned(601))
+            .is_err()
+    );
+    assert_eq!(t.rd(occ::ID, occ::attr::HOLD_TIME), Value::Unsigned(50));
+    assert!(
+        t.report(occ::ID, occ::attr::HOLD_TIME_LIMITS, Value::Unsigned(1))
+            .is_err()
+    );
+}
+
 // The UnoccupiedToOccupied delay and threshold, applied by the node: the
 // threshold of detections within the delay after the first.
 // req: APP-2.7.6.7-001, APP-2.7.6.8-001, APP-2.7.6.10-001, APP-2.7.6.11-001, APP-2.7.6.13-001, APP-2.7.6.14-001
@@ -983,4 +1025,66 @@ fn measurement_accuracy() {
     let mut big = a(vec![AccuracyRange::fixed(-1000, 1 << 62, 1)]);
     big.max = (1 << 62) + 1;
     assert!(!big.valid());
+}
+
+// A Generic Switch sends its events to subscribers without delay: a press
+// is reported at once, not at the next maximum interval.
+// req: DEV-6.6.4.1-001, DEV-6.6.5-001
+#[test]
+fn switch_events_go_out_at_once() {
+    let mut t = setup(Device::new().with_switch(sw::Config::momentary(sf::MSR)));
+    let (a, c, n) = (t.a, t.c, t.n);
+    t.w.subscribe_events_at(a, c, n, sw::ID, 3600)
+        .expect("subscribed");
+    t.w.take_event_reports(a);
+    gesture(
+        &mut t,
+        sw::Gesture::Presses {
+            position: 1,
+            count: 1,
+        },
+    )
+    .unwrap();
+    t.w.advance(Duration::ZERO);
+    let got = t.w.take_event_reports(a);
+    assert!(!got.is_empty(), "no report");
+}
+
+// MaxMeasuredValue above MinMeasuredValue when both are known, and each
+// reading within them and within the physical range: a temperature not
+// below absolute zero.
+// req: APP-2.1.4.1-001, APP-2.1.4.1-002, APP-2.1.4.1-003, APP-2.1.4.1-004, APP-2.1.5.1-001, APP-2.1.5.1-004, APP-2.1.5.1-005
+#[test]
+fn measurement_limits() {
+    let w = World::new(CommissioningFlow::Standard);
+    for (min, max) in [(Some(10), Some(10)), (Some(20), Some(10))] {
+        let c = ms::Config::new(Measure::Temperature, min, max);
+        assert!(w.node.device(Device::new().with_measurement(c)).is_err());
+    }
+    let mut c = ms::Config::new(Measure::Temperature, Some(-1000), Some(5000));
+    c.tolerance = Some(50);
+    let mut t = setup(Device::new().with_measurement(c));
+    let id = ms::id::TEMPERATURE;
+    assert_eq!(t.rd(id, ms::attr::TOLERANCE), Value::Unsigned(50));
+    t.report(id, ms::attr::MEASURED_VALUE, Value::Signed(-1000))
+        .unwrap();
+    t.report(id, ms::attr::MEASURED_VALUE, Value::Unsigned(5000))
+        .unwrap();
+    assert!(
+        t.report(id, ms::attr::MEASURED_VALUE, Value::Signed(-1001))
+            .is_err()
+    );
+    assert!(
+        t.report(id, ms::attr::MEASURED_VALUE, Value::Unsigned(5001))
+            .is_err()
+    );
+    // Unknown limits: the physical range still holds.
+    let mut t =
+        setup(Device::new().with_measurement(ms::Config::new(Measure::Temperature, None, None)));
+    t.report(id, ms::attr::MEASURED_VALUE, Value::Signed(-27315))
+        .unwrap();
+    assert!(
+        t.report(id, ms::attr::MEASURED_VALUE, Value::Signed(-27316))
+            .is_err()
+    );
 }

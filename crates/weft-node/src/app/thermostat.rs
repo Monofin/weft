@@ -313,6 +313,11 @@ pub struct Config {
     pub schedules: Option<Schedules>,
     /// MaxThermostatSuggestions, with TSUGGEST.
     pub max_suggestions: u8,
+    /// The thing applies LocalTemperatureCalibration itself, so the
+    /// LocalTemperature it reports is already the Calculated Local
+    /// Temperature (App 4.3.11.1, 4.3.11.10). Writes pass on as
+    /// [`Effect::Written`] and the thing reports the value it applied.
+    pub calibrated_by_thing: bool,
 }
 
 impl Config {
@@ -331,6 +336,7 @@ impl Config {
             presets: None,
             schedules: None,
             max_suggestions: 5,
+            calibrated_by_thing: false,
         }
     }
 
@@ -1145,7 +1151,9 @@ pub static DEF: ClusterDef = ClusterDef {
     events: &[],
 };
 
-/// The optional attributes a thermostat may have.
+/// The optional attributes a thermostat may have. PICoolingDemand, PIHeatingDemand and
+/// HVACSystemTypeConfiguration (0x0007 to 0x0009) are deprecated (D), so
+/// not among them.
 const OPTIONAL: [u32; 26] = [
     attr::OUTDOOR_TEMPERATURE,
     attr::ABS_MIN_HEAT_SETPOINT_LIMIT,
@@ -1858,7 +1866,9 @@ impl State {
     /// The Calculated Local Temperature (App 4.3.11.1).
     fn calculated(&self) -> Option<i16> {
         let m = self.measured?;
-        let calibration = if self.attribute(attr::LOCAL_TEMPERATURE_CALIBRATION) {
+        let calibration = if self.attribute(attr::LOCAL_TEMPERATURE_CALIBRATION)
+            && !self.config.calibrated_by_thing
+        {
             i16::from(self.calibration) * 10
         } else {
             0
@@ -2663,6 +2673,16 @@ impl State {
                     Value::Null => None,
                     v => Some(temp(v).ok_or(bad)?),
                 };
+            }
+            attr::LOCAL_TEMPERATURE_CALIBRATION
+                if self.attribute(attribute) && self.config.calibrated_by_thing =>
+            {
+                let (lo, hi) = self.config.calibration;
+                self.calibration = super::quiet::int(value)
+                    .and_then(|n| i8::try_from(n).ok())
+                    .filter(|c| (lo..=hi).contains(c))
+                    .ok_or(bad)?;
+                self.emergency_check();
             }
             attr::AC_COIL_TEMPERATURE if self.attribute(attribute) => {
                 self.ac_coil = match value {

@@ -4,8 +4,24 @@ A Matter implementation in Rust, built from scratch against the Matter 1.6.1
 specifications: Core, Application Clusters, Device Library and Standard
 Namespaces. Each is treated as a complete, standalone work.
 
-Weft's first target is a mains-powered, IP-connected bridge for non-Matter
-devices (the Zigbee bridge in `zigbee-matter-rs`).
+Weft aims at the whole of Matter 1.6.1. Its first user is a bridge for
+non-Matter devices (the Zigbee bridge in `zigbee-matter-rs`).
+
+## Status against the whole of Matter 1.6.1
+
+Counted over every requirement of the 1.6.1 matrix (Core, Application
+Clusters, Device Library, Standard Namespaces), whatever its scope, as
+`cargo xtask trace` prints it:
+
+| Date | Tested | Not yet implemented | Deferred | Not applicable (with reasons) | Total |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | 4,666 (38.5%) | 6,991 | 0 | 473 | 12,131 |
+| 2026-12-18 (Fan Control) | 4,750 (39.2%) | 6,243 | 662 | 475 | 12,131 |
+
+Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi
+transports, and robot vacuums) are still to be done, after the rest.
+Weft is not done until every requirement is tested or recorded as not
+applicable with its reason. The plan is in `docs/PLAN.md`.
 
 ## Layout
 

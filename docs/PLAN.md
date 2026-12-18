@@ -18,29 +18,38 @@ Matter 1.6.1" in the project. This file keeps the parts the code depends on.
 | S09 | System model and bridge | Core 2.10, 9.2 to 9.9, 9.12 to 9.14; Device Library 1, 2, 11 |
 | S10 | Groups and groupcast | Core 2.11.1.2, 2.12, 4.16 to 4.18, 11.2, 11.27; App 1.3 |
 | S11 | Diagnostics and utility clusters | Core 11.3 to 11.8, 11.12, 11.13, 11.16 |
-| S14 | Application clusters for bridged devices | App 1 to 3, 4.3, 4.5; Device Library 4 to 7, 9.1; Namespaces |
+| S14 | Application clusters and device types | App 1 to 11; Device Library 2 to 16; Namespaces |
 | S15 | Security requirements and certification run | Core 13 |
 
-Out by default (the matrix scope column says `out:<area>`):
-S08 controller and commissioner, S12 OTA and BDX, S13 ICD and check-in,
-S16 BLE, Wi-Fi PAF, NFC and Thread commissioning transports, S17 Joint
-Fabric, Fabric Sync and TLS, S18 other application domains. Further
-application clusters are `later:AppClusters`, added as the bridge maps the
-matching Zigbee devices.
+Weft implements the whole of Matter 1.6.1. Nothing is left out because
+one installation cannot test it or does not use it: others bring their
+own devices and testing. A requirement is out only when it is genuinely
+impossible to meet in a node core, and the matrix then says why
+(`n/a:<reason>`: spec conventions, manufacturer-only facts, deprecated
+items, extraction artefacts and the like).
 
-## Scope defaults
+Work not yet done is `later:<area>` in the matrix scope column, done in
+waves, each followed by a public cut:
 
-These are recorded in `docs/requirements/requirements.csv` and the build
-follows them. Any of them can be changed.
+1. App 1 to 5 and their device types (`later:AppClusters`).
+2. The other application domains: `later:Media`,
+   `later:Appliances`, `later:Energy`, `later:NetworkInfra`,
+   `later:Cameras`.
+3. The core features: `later:Controller` (S08), `later:OTA` (S12),
+   `later:ICD` (S13), `later:TimeSync`, `later:DiagLogs`, `later:TCP`,
+   `later:GroupcastSender`, `later:FabricSync`, `later:JointFabric`,
+   `later:TLS` (S17), `later:EcosystemInfo`, `later:NetworkRecovery`,
+   `later:FirmwareDigests`, `later:ARL`, `later:NTL`,
+   `later:NonConcurrent`, and `later:Provisional`: provisional items are
+   implemented with their intended conformance and are off unless the
+   application turns them on (they are not certifiable).
 
-* In: everything a mains-powered, IP-connected bridge node needs, including
-  Groups, Groupcast and Scenes Management (the Device Library makes Groups
-  and Scenes Management mandatory on light device types, and the Root Node
-  must meet the Groupcast listener condition) and the Thermostat cluster.
-* Out: controller role, OTA, ICD, TCP, BLE, Wi-Fi PAF, NFC, Thread
-  commissioning, Thread and Wi-Fi network features, Time Synchronization,
-  Diagnostic Logs, Joint Fabric, Fabric Sync, TLS, and the
-  provisional items of Core 2.13.
+Deferred (Edwin, 2026-12-18), `deferred:<area>`: still counted in the
+whole-spec figure and still to be done, after the waves above. The
+transports (S16: `deferred:BLE`, `deferred:WiFiPAF`, `deferred:NFC`,
+`deferred:Thread`, `deferred:ThreadCommissioning`, `deferred:WiFi`), each
+to sit behind a platform interface so that the core builds without the
+hardware, and robot vacuums (`deferred:Robots`).
 
 ## Acceptance
 

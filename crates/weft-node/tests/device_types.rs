@@ -697,7 +697,7 @@ fn power_source_tags_need_their_feature() {
 
 // The Generic Switch, Dimmable Plug-In Unit, Water Leak Detector, Soil
 // Sensor and Window Covering tables are held and enforced.
-// req: DEV-5.2.5-001, DEV-5.2.5-T001, DEV-5.2.5-T002, DEV-5.2.5-T003, DEV-5.2.5-T004, DEV-5.2.5-T005, DEV-5.2.5-T006, DEV-5.2.6-T001, DEV-5.2.6-T002, DEV-5.2.6-T003, DEV-5.2.6-T004, DEV-5.2.6-T005, DEV-5.2.6-T006, DEV-5.2.6-T007, DEV-5.2.6-T008, DEV-6.6.4-001, DEV-6.6.4-T001, DEV-6.6.4-T002, DEV-7.12.4-001, DEV-7.12.4-T001, DEV-7.12.4-T002, DEV-7.12.4-T003, DEV-7.12.5-T001, DEV-7.12.5-T002, DEV-7.14.4-001, DEV-7.14.4-T001, DEV-7.14.4-T002, DEV-7.14.4-T003, DEV-8.3.5-001, DEV-8.3.5-T001, DEV-8.3.5-T002, DEV-8.3.5-T003
+// req: DEV-5.2.5-001, DEV-5.2.5-T001, DEV-5.2.5-T002, DEV-5.2.5-T003, DEV-5.2.5-T004, DEV-5.2.5-T005, DEV-5.2.5-T006, DEV-5.2.6-T001, DEV-5.2.6-T002, DEV-5.2.6-T003, DEV-5.2.6-T004, DEV-5.2.6-T005, DEV-5.2.6-T006, DEV-5.2.6-T007, DEV-5.2.6-T008, DEV-6.6.4-001, DEV-6.6.4-T001, DEV-6.6.4-T002, DEV-7.12.4-001, DEV-7.12.4-T001, DEV-7.12.4-T002, DEV-7.12.4-T003, DEV-7.12.5-T001, DEV-7.12.5-T002, DEV-7.14.4-001, DEV-7.14.4-T001, DEV-7.14.4-T002, DEV-7.14.4-T003, DEV-8.3.5-001, DEV-8.3.5-T001, DEV-8.3.5-T002, DEV-8.3.5-T003, DEV-9.2.4-001, DEV-9.2.6-001, DEV-9.2.6-T001, DEV-9.2.6-T002, DEV-9.2.6-T003, DEV-9.2.6-T004
 #[test]
 fn bridged_device_type_tables_are_enforced() {
     for (dt, rev, clusters) in [
@@ -706,6 +706,7 @@ fn bridged_device_type_tables_are_enforced() {
         (0x0202, 7, &[0x0003, 0x0102][..]),
         (0x0043, 1, &[0x0003, 0x0045][..]),
         (0x010B, 6, &[0x0003, 0x0004, 0x0006, 0x0008, 0x0062][..]),
+        (0x002B, 5, &[0x0003, 0x0004, 0x0202][..]),
     ] {
         let got = check(&endpoint(&[(dt, rev)], &[]), &[]);
         for c in clusters {
@@ -734,4 +735,43 @@ fn bridged_device_type_tables_are_enforced() {
         };
         assert_eq!(full, want, "{dt:#x}");
     }
+}
+
+// A Window Covering endpoint holds no Closure Control or Closure
+// Dimension cluster.
+// req: DEV-8.3.5-002, DEV-8.3.5-T004, DEV-8.3.5-T005
+#[test]
+fn a_window_covering_has_no_closure_clusters() {
+    let base = [0x0003, 0x0004, 0x0102];
+    assert!(check(&endpoint(&[(0x0202, 7)], &base), &["Active"]).is_empty());
+    for c in [0x0104, 0x0105] {
+        let mut with = base.to_vec();
+        with.push(c);
+        assert_eq!(
+            check(&endpoint(&[(0x0202, 7)], &with), &["Active"]),
+            vec![Violation::DisallowedCluster {
+                device_type: 0x0202,
+                cluster: c,
+                server: true
+            }]
+        );
+    }
+}
+
+// Two Generic Switches side by side are told apart by their TagList.
+// req: DEV-6.6.4.2-001
+#[test]
+fn twin_switches_carry_a_tag_list() {
+    let mut model = DataModel::default();
+    model
+        .endpoints
+        .insert(1, endpoint(&[(0x000F, 3)], &[0x0003, 0x003B]));
+    let twin = endpoint(&[(0x000F, 3)], &[0x0003, 0x003B]);
+    assert!(
+        check_in(&model, 2, &twin, &[]).contains(&Violation::Element {
+            device_type: 0,
+            cluster: 0x001D,
+            name: "TagList"
+        })
+    );
 }

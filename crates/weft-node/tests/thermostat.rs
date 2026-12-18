@@ -511,6 +511,51 @@ fn configurations_out_of_bounds() {
     assert!(!bad(th::Config::heating()));
 }
 
+// A thing that applies the calibration itself reports the Calculated
+// Local Temperature: it is shown as reported, a write goes to the thing,
+// and the calibration it applied is reported back.
+// req: CORE-9.12.4.1-001, CORE-9.12.4.2-001, APP-4.3.11.10-001
+#[test]
+fn calibration_kept_by_the_thing() {
+    let mut c = th::Config::heat_cool();
+    c.attributes.insert(attr::LOCAL_TEMPERATURE_CALIBRATION);
+    c.calibration = (-25, 25);
+    c.calibrated_by_thing = true;
+    let mut t = setup_with(c);
+    t.report(attr::LOCAL_TEMPERATURE, s(2100));
+    assert_eq!(
+        t.write(attr::LOCAL_TEMPERATURE_CALIBRATION, s(15)),
+        Status::SUCCESS
+    );
+    assert!(t.w.node.take_effects().iter().any(|(_, e)| matches!(
+        e,
+        Effect::Written {
+            cluster: th::ID,
+            attribute: attr::LOCAL_TEMPERATURE_CALIBRATION,
+            value: Value::Signed(15),
+        }
+    )));
+    assert_eq!(t.get(attr::LOCAL_TEMPERATURE), 2100);
+    // The thing applied 10 and now reports 22.0 °C.
+    t.report(attr::LOCAL_TEMPERATURE_CALIBRATION, s(10));
+    t.report(attr::LOCAL_TEMPERATURE, s(2200));
+    assert_eq!(t.get(attr::LOCAL_TEMPERATURE_CALIBRATION), 10);
+    assert_eq!(t.get(attr::LOCAL_TEMPERATURE), 2200);
+    let now = t.w.now;
+    assert!(
+        t.w.node
+            .report_attribute(
+                b"thermostat",
+                th::ID,
+                attr::LOCAL_TEMPERATURE_CALIBRATION,
+                s(30),
+                now
+            )
+            .is_err()
+    );
+    assert_eq!(t.get(attr::LOCAL_TEMPERATURE_CALIBRATION), 10);
+}
+
 // LocalTemperature is the measured temperature with the calibration, or
 // null; with LTNE always null.
 // req: APP-4.3.11.1-001, APP-4.3.11.1-002, APP-4.3.11.1-003, APP-4.3.11.2-001, APP-4.3.11.2-002, APP-4.3.11.2-003, APP-4.3.11.2-004, APP-4.3.11.10-001, APP-4.3.11.10-002, APP-4.3.11.3-001, APP-4.3.11.20-001, APP-4.3.11.20-002, APP-4.3.11.20-003, APP-4.3.5-001, APP-4.3.5-003

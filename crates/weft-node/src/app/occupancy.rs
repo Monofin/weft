@@ -588,7 +588,10 @@ impl Part for Occupancy {
     }
 
     /// Occupancy as the thing reports it: the processed state, or with
-    /// `hold_by_node` a detection starting (1) or ending (0).
+    /// `hold_by_node` a detection starting (1) or ending (0). Or a
+    /// setting the sensor applied (HoldTime and the legacy delays and
+    /// thresholds), as a client may have written it or the sensor kept
+    /// its own (CORE 9.12.4.2); held to the same limits as a write.
     fn report(
         &mut self,
         attribute: u32,
@@ -597,7 +600,10 @@ impl Part for Occupancy {
         out: &mut Out,
     ) -> Result<(), Status> {
         if attribute != attr::OCCUPANCY {
-            return Err(Status::UNSUPPORTED_ATTRIBUTE);
+            return match self.write(attribute, value, now, out) {
+                Err(Status::UNSUPPORTED_WRITE) => Err(Status::UNSUPPORTED_ATTRIBUTE),
+                r => r,
+            };
         }
         let occupied = match value {
             Value::Bool(b) => *b,

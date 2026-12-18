@@ -312,6 +312,23 @@ pub static BRIDGED_NODE: DeviceTypeDef = DeviceTypeDef {
     elements: &[],
 };
 
+/// Fan (DEV 9.2).
+pub static FAN: DeviceTypeDef = DeviceTypeDef {
+    id: 0x002B,
+    name: "Fan",
+    revision: 5,
+    class: Class::Simple,
+    scope: Scope::Endpoint,
+    superset_of: None,
+    clusters: &[
+        s(0x0003, "M"),
+        s(0x0004, "M"),
+        s(0x0006, "O"),
+        s(0x0202, "M"),
+    ],
+    elements: &[],
+};
+
 /// Electrical Sensor (DEV 2.6).
 pub static ELECTRICAL_SENSOR: DeviceTypeDef = DeviceTypeDef {
     id: 0x0510,
@@ -713,7 +730,7 @@ pub static THERMOSTAT: DeviceTypeDef = simple(
 );
 
 /// Every device type the tables hold.
-pub static ALL: [&DeviceTypeDef; 30] = [
+pub static ALL: [&DeviceTypeDef; 31] = [
     &ROOT_NODE,
     &POWER_SOURCE,
     &OTA_REQUESTOR,
@@ -744,6 +761,7 @@ pub static ALL: [&DeviceTypeDef; 30] = [
     &SOIL_SENSOR,
     &WINDOW_COVERING,
     &THERMOSTAT,
+    &FAN,
 ];
 
 /// The definition of a device type.
@@ -775,6 +793,15 @@ pub enum Violation {
     /// A mandatory cluster is missing.
     Cluster {
         /// Device type (0 for the Base Device Type).
+        device_type: u32,
+        /// Cluster ID.
+        cluster: u32,
+        /// Server or client.
+        server: bool,
+    },
+    /// A cluster the device type disallows here.
+    DisallowedCluster {
+        /// Device type.
         device_type: u32,
         /// Cluster ID.
         cluster: u32,
@@ -1040,6 +1067,15 @@ fn check_def(d: &DeviceTypeDef, e: &Endpoint, conds: &BTreeSet<String>, out: &mu
             }),
             Status::Optional(Some(ch)) => {
                 sets.entry(ch.set).or_insert((ch, 0)).1 += usize::from(has_cluster(e, r));
+            }
+            // A cluster the device type disallows outright (X) SHALL NOT
+            // be there (DEV 8.3.5, for one).
+            Status::Disallowed if r.conformance.trim() == "X" && has_cluster(e, r) => {
+                out.push(Violation::DisallowedCluster {
+                    device_type: d.id,
+                    cluster: r.id,
+                    server: r.server,
+                })
             }
             _ => {}
         }

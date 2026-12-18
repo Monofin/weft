@@ -661,6 +661,18 @@ impl World {
         cluster: u32,
         max: u16,
     ) -> Option<u32> {
+        self.subscribe_events_at(a, s, 0, cluster, max)
+    }
+
+    /// Subscribes to the events of `cluster` on `endpoint`, none urgent.
+    pub fn subscribe_events_at(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        endpoint: u16,
+        cluster: u32,
+        max: u16,
+    ) -> Option<u32> {
         let now = self.now;
         let ad = &mut self.admins[a];
         let mut t = Glue {
@@ -674,7 +686,7 @@ impl World {
             attribute_requests: vec![],
             event_requests: vec![EventPath {
                 node: None,
-                endpoint: Some(0),
+                endpoint: Some(endpoint),
                 cluster: Some(cluster),
                 event: None,
                 is_urgent: None,

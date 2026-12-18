@@ -1117,7 +1117,14 @@ impl<St: Store> Node<St> {
             self.engine.changed_all(&changed);
             for (c, e, p, data) in out.events {
                 let ev = self.event_at(n, c, e, p, data, now);
-                self.engine.emit(ev);
+                // A switch's presses go to subscribers without delay (DEV
+                // 6.6.4.1), so they trigger a report as an urgent path
+                // would; Core 8.5 lets queued events go at any report.
+                if c == crate::app::switch::ID {
+                    self.engine.emit_urgent(ev);
+                } else {
+                    self.engine.emit(ev);
+                }
             }
             self.effects.extend(out.effects.into_iter().map(|e| (n, e)));
             for c in out.commands {
