@@ -440,6 +440,13 @@ pub struct Config {
     /// Joint Fabric Administrator device type and publishes the JF key.
     /// `None`: the node takes no part in a Joint Fabric.
     pub joint_fabric: Option<crate::joint_fabric::Config>,
+    /// The established secure sessions (CASE and PASE) the node keeps at
+    /// once. When a new session would pass it, the least recently used
+    /// one is closed (4.11.1.1), sparing each fabric its
+    /// CaseSessionsPerFabric share while another session can go instead
+    /// (4.14.2.8). At least CaseSessionsPerFabric times SupportedFabrics,
+    /// plus one for PASE; a bridge with many controllers sets more.
+    pub max_secure_sessions: usize,
 }
 
 /// Request paths the node accepts in one subscription by default.
@@ -452,6 +459,7 @@ impl Config {
     /// The defaults on Ethernet interface `interface`.
     pub fn new(interface: &str) -> Self {
         Self {
+            max_secure_sessions: weft_session::manager::DEFAULT_MAX_SECURE_SESSIONS,
             root: RootConfig {
                 minima: bi::CapabilityMinima {
                     case_sessions_per_fabric: 3,
@@ -993,6 +1001,10 @@ impl<St: Store> Node<St> {
             || cfg.engine.subscriptions_per_fabric < usize::from(m.subscriptions_per_fabric)
             || cfg.engine.paths_per_subscription < usize::from(m.subscribe_paths)
             || !cfg.group_limits.valid()
+            || cfg.max_secure_sessions
+                < usize::from(m.case_sessions_per_fabric)
+                    * usize::from(factory.commissioning.supported_fabrics)
+                    + 1
         {
             return Err(StartError::Limits);
         }
@@ -1202,7 +1214,8 @@ impl<St: Store> Node<St> {
             layer.set_max_tcp_message_size(max);
         }
         let mrp = local.mrp;
-        let sessions = SessionManager::new(layer, local);
+        let mut sessions = SessionManager::new(layer, local);
+        sessions.set_max_secure_sessions(cfg.max_secure_sessions);
 
         let mdns = host.map(|h| {
             let (vendor_id, product_id) = {
