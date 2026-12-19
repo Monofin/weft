@@ -21,8 +21,12 @@
 //! door's position, ActuatorEnabled and LockState it reports as
 //! attributes.
 //!
-//! The RFIDCredential, FingerCredentials and FaceCredentials features are
-//! provisional in this revision and are not offered.
+//! The RFIDCredential, FingerCredentials and FaceCredentials features
+//! are provisional in this revision: they are offered only with the
+//! `provisional` cargo feature ([`Config::rfid`], [`Config::fingers`],
+//! [`Config::faces`]). Biometric credentials are enrolled at the lock and
+//! reported as [`Activity::CredentialProgrammed`]; the cluster defines no
+//! way for a client to create one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,9 +53,10 @@ pub const REVISION: u16 = 10;
 pub mod feature {
     /// PINCredential.
     pub const PIN: u32 = 1 << 0;
-    /// RFIDCredential (provisional; not offered).
+    /// RFIDCredential: provisional, with the `provisional` feature only.
     pub const RID: u32 = 1 << 1;
-    /// FingerCredentials (provisional; not offered).
+    /// FingerCredentials: provisional, with the `provisional` feature
+    /// only.
     pub const FGP: u32 = 1 << 2;
     /// WeekDayAccessSchedules.
     pub const WDSCH: u32 = 1 << 4;
@@ -370,11 +375,26 @@ const fn feat(bit: u8, code: &'static str, name: &'static str, c: &'static str) 
 
 static FEATURES: [FeatureDef; 13] = [
     feat(0, "PIN", "PINCredential", "O"),
-    feat(1, "RID", "RFIDCredential", "P, O"),
-    feat(2, "FGP", "FingerCredentials", "P, O"),
+    feat(
+        1,
+        "RID",
+        "RFIDCredential",
+        crate::device_types::provisional("P, O", "O"),
+    ),
+    feat(
+        2,
+        "FGP",
+        "FingerCredentials",
+        crate::device_types::provisional("P, O", "O"),
+    ),
     feat(4, "WDSCH", "WeekDayAccessSchedules", "O"),
     feat(5, "DPS", "DoorPositionSensor", "O"),
-    feat(6, "FACE", "FaceCredentials", "P, O"),
+    feat(
+        6,
+        "FACE",
+        "FaceCredentials",
+        crate::device_types::provisional("P, O", "O"),
+    ),
     feat(7, "COTA", "CredentialOverTheAirAccess", "O"),
     feat(8, "USR", "User", "PIN | RID | FGP | FACE | ALIRO"),
     feat(10, "YDSCH", "YearDayAccessSchedules", "O"),
@@ -1183,6 +1203,18 @@ impl Pin {
     }
 }
 
+/// The RFIDCredential feature's settings (App 5.2.4.2), provisional.
+#[cfg(feature = "provisional")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rfid {
+    /// NumberOfRFIDUsersSupported: RFID credential slots 1 to this.
+    pub users: u16,
+    /// MinRFIDCodeLength, in bytes.
+    pub min_length: u8,
+    /// MaxRFIDCodeLength, in bytes.
+    pub max_length: u8,
+}
+
 /// The User feature's settings (App 5.2.4.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Users {
@@ -1263,7 +1295,19 @@ pub struct Config {
     pub operating_mode: u8,
     /// PINCredential.
     pub pin: Option<Pin>,
-    /// User (needs PIN or Aliro).
+    /// RFIDCredential (provisional).
+    #[cfg(feature = "provisional")]
+    pub rfid: Option<Rfid>,
+    /// FingerCredentials (provisional): the slots of each of the
+    /// Fingerprint and FingerVein credential types, 1 to this. The lock
+    /// enrols them itself.
+    #[cfg(feature = "provisional")]
+    pub fingers: Option<u16>,
+    /// FaceCredentials (provisional): the slots of the Face credential
+    /// type, 1 to this, enrolled by the lock.
+    #[cfg(feature = "provisional")]
+    pub faces: Option<u16>,
+    /// User (needs PIN, RFID or Aliro).
     pub users: Option<Users>,
     /// The ProgrammingPIN credential type, its one slot set locally.
     pub programming_pin: Option<Vec<u8>>,
@@ -1330,6 +1374,12 @@ impl Config {
             pin: None,
             users: None,
             programming_pin: None,
+            #[cfg(feature = "provisional")]
+            rfid: None,
+            #[cfg(feature = "provisional")]
+            fingers: None,
+            #[cfg(feature = "provisional")]
+            faces: None,
             programming_pin_creator: None,
             week_day_schedules: None,
             year_day_schedules: None,
@@ -1404,6 +1454,15 @@ impl Config {
         if self.pin.as_ref().is_some_and(|p| p.over_the_air) {
             m |= feature::COTA;
         }
+        if self.rfid_on() {
+            m |= feature::RID;
+        }
+        if self.biometric_slots(credential::FINGERPRINT).is_some() {
+            m |= feature::FGP;
+        }
+        if self.biometric_slots(credential::FACE).is_some() {
+            m |= feature::FACE;
+        }
         if self.users.is_some() {
             m |= feature::USR;
         }
@@ -1429,6 +1488,41 @@ impl Config {
             }
         }
         m
+    }
+
+    /// Whether RFID credentials are offered.
+    fn rfid_on(&self) -> bool {
+        #[cfg(feature = "provisional")]
+        let on = self.rfid.is_some();
+        #[cfg(not(feature = "provisional"))]
+        let on = false;
+        on
+    }
+
+    /// The slots of a biometric credential type, when its feature is on.
+    fn biometric_slots(&self, _kind: u8) -> Option<u16> {
+        #[cfg(feature = "provisional")]
+        let n = match _kind {
+            credential::FINGERPRINT | credential::FINGER_VEIN => self.fingers,
+            credential::FACE => self.faces,
+            _ => None,
+        };
+        #[cfg(not(feature = "provisional"))]
+        let n = None;
+        n
+    }
+
+    /// NumberOfRFIDUsersSupported, MinRFIDCodeLength and
+    /// MaxRFIDCodeLength.
+    fn rfid_limits(&self) -> (u16, u8, u8) {
+        #[cfg(feature = "provisional")]
+        let l = self
+            .rfid
+            .as_ref()
+            .map_or((0, 0, 0), |r| (r.users, r.min_length, r.max_length));
+        #[cfg(not(feature = "provisional"))]
+        let l = (0, 0, 0);
+        l
     }
 
     /// DefaultConfigurationRegister: the interface bits as configured,
@@ -1842,6 +1936,14 @@ fn data_type_of(kind: u8) -> u8 {
     }
 }
 
+/// The biometric credential types, which the lock enrols itself.
+fn is_biometric(kind: u8) -> bool {
+    matches!(
+        kind,
+        credential::FINGERPRINT | credential::FINGER_VEIN | credential::FACE
+    )
+}
+
 fn is_endpoint_key(kind: u8) -> bool {
     matches!(
         kind,
@@ -1940,6 +2042,8 @@ impl DoorLock {
         match kind {
             credential::PROGRAMMING_PIN => self.config.programming_pin.is_some(),
             credential::PIN => self.config.pin.is_some(),
+            credential::RFID => self.config.rfid_on(),
+            k if is_biometric(k) => self.config.biometric_slots(k).is_some(),
             k if is_aliro(k) => self.config.aliro.is_some(),
             _ => false,
         }
@@ -1950,6 +2054,8 @@ impl DoorLock {
     fn kind_max(&self, kind: u8) -> u16 {
         match kind {
             credential::PIN => self.config.pin.as_ref().map_or(0, |p| p.users),
+            credential::RFID => self.config.rfid_limits().0,
+            k if is_biometric(k) => self.config.biometric_slots(k).unwrap_or(0),
             credential::ALIRO_CREDENTIAL_ISSUER_KEY => {
                 self.config.aliro.as_ref().map_or(0, |a| a.issuer_keys)
             }
@@ -1976,6 +2082,15 @@ impl DoorLock {
                     .map_or((1, 255), |p| (p.min_length, p.max_length));
                 (usize::from(min)..=usize::from(max)).contains(&data.len()) && data.is_ascii()
             }
+            // RFID codes are ASCII too (App 5.2.8): a card's UID as its
+            // hex digits, say.
+            credential::RFID => {
+                let (_, min, max) = self.config.rfid_limits();
+                (usize::from(min)..=usize::from(max)).contains(&data.len()) && data.is_ascii()
+            }
+            // The lock's own reference to a biometric template: the
+            // cluster gives no format, so any data but none.
+            k if is_biometric(k) => !data.is_empty(),
             // An uncompressed elliptic curve point (SEC 1, 2.3.3).
             _ => data.len() == 65 && data[0] == 0x04,
         }
@@ -2513,7 +2628,7 @@ impl DoorLock {
         self.now = now;
         let source_ok = |s: u8| match s {
             source::SCHEDULE => self.has(feature::HDSCH),
-            source::RFID => false,
+            source::RFID => self.has(feature::RID),
             source::BIOMETRIC => self.has(feature::USR),
             source::ALIRO => self.has(feature::ALIRO),
             s => s <= source::REMOTE,
@@ -3093,12 +3208,12 @@ impl DoorLock {
                 forced,
             } => {
                 // In Vacation mode the keypad serves the programming user
-                // only.
+                // only, and RFID no one (App 5.2.6.15).
                 let programming = user.is_none()
                     || user
                         .and_then(|u| self.users.get(&u))
                         .is_some_and(|r| r.kind == user_type::PROGRAMMING);
-                if self.mode == operating_mode::VACATION && !programming {
+                if self.mode == operating_mode::VACATION && (src == source::RFID || !programming) {
                     self.error_event(op, src, error::UNSPECIFIED, user, who, &creds, out);
                     return;
                 }
@@ -3421,7 +3536,14 @@ impl DoorLock {
         };
         let code_invalid = Status::INVALID_COMMAND.0;
         let fail = |code: u8| Self::set_credential_response(code, None, None);
-        if kind > 0xFF || !self.kind_supported(kind as u8) || !self.index_ok(kind as u8, index) {
+        // A biometric credential is enrolled at the lock: the cluster
+        // defines no data a client could send for one (App 5.2.4.3,
+        // 5.2.4.6).
+        if kind > 0xFF
+            || !self.kind_supported(kind as u8)
+            || !self.index_ok(kind as u8, index)
+            || is_biometric(kind as u8)
+        {
             return fail(code_invalid);
         }
         let kind = kind as u8;
@@ -4130,9 +4252,13 @@ impl DoorLock {
             | attr::NUMBER_OF_CREDENTIALS_SUPPORTED_PER_USER => self.has(feature::USR),
             attr::NUMBER_OF_PIN_USERS_SUPPORTED
             | attr::MAX_PIN_CODE_LENGTH
-            | attr::MIN_PIN_CODE_LENGTH
-            | attr::WRONG_CODE_ENTRY_LIMIT
-            | attr::USER_CODE_TEMPORARY_DISABLE_TIME => self.has(feature::PIN),
+            | attr::MIN_PIN_CODE_LENGTH => self.has(feature::PIN),
+            attr::WRONG_CODE_ENTRY_LIMIT | attr::USER_CODE_TEMPORARY_DISABLE_TIME => {
+                self.has(feature::PIN) || self.has(feature::RID)
+            }
+            attr::NUMBER_OF_RFID_USERS_SUPPORTED
+            | attr::MAX_RFID_CODE_LENGTH
+            | attr::MIN_RFID_CODE_LENGTH => self.has(feature::RID),
             attr::NUMBER_OF_WEEK_DAY_SCHEDULES_SUPPORTED_PER_USER => self.has(feature::WDSCH),
             attr::NUMBER_OF_YEAR_DAY_SCHEDULES_SUPPORTED_PER_USER => self.has(feature::YDSCH),
             attr::NUMBER_OF_HOLIDAY_SCHEDULES_SUPPORTED => self.has(feature::HDSCH),
@@ -4356,7 +4482,12 @@ impl Part for DoorLock {
         let ok = c.lock_type <= lock_type::EUROCYLINDER
             && c.lock_state.is_none_or(|s| s <= lock_state::UNLATCHED)
             && c.mode_supported(c.operating_mode)
-            && (!usr || c.pin.is_some() || c.aliro.is_some())
+            && (!usr
+                || c.pin.is_some()
+                || c.rfid_on()
+                || c.biometric_slots(credential::FINGERPRINT).is_some()
+                || c.biometric_slots(credential::FACE).is_some()
+                || c.aliro.is_some())
             && (c.week_day_schedules.is_none() || usr)
             && (c.year_day_schedules.is_none() || usr)
             && (c.aliro.is_none() || usr)
@@ -4374,6 +4505,13 @@ impl Part for DoorLock {
                     && p.wrong_code_entry_limit >= 1
                     && p.temporary_disable_time >= 1
             })
+            && [credential::FINGERPRINT, credential::FACE]
+                .into_iter()
+                .all(|k| c.biometric_slots(k) != Some(0))
+            && {
+                let (_, min, max) = c.rfid_limits();
+                !c.rfid_on() || (min >= 1 && min <= max)
+            }
             && c.programming_pin
                 .as_ref()
                 .is_none_or(|p| self.data_ok(0, p))
@@ -4421,6 +4559,9 @@ impl Part for DoorLock {
             attr::NUMBER_OF_HOLIDAY_SCHEDULES_SUPPORTED => u(self.holiday_max().into()),
             attr::MAX_PIN_CODE_LENGTH => u(pin.map_or(0, |p| p.max_length).into()),
             attr::MIN_PIN_CODE_LENGTH => u(pin.map_or(0, |p| p.min_length).into()),
+            attr::NUMBER_OF_RFID_USERS_SUPPORTED => u(c.rfid_limits().0.into()),
+            attr::MAX_RFID_CODE_LENGTH => u(c.rfid_limits().2.into()),
+            attr::MIN_RFID_CODE_LENGTH => u(c.rfid_limits().1.into()),
             attr::CREDENTIAL_RULES_SUPPORT => u(users.map_or(1, |u| u.rules | 1).into()),
             attr::NUMBER_OF_CREDENTIALS_SUPPORTED_PER_USER => {
                 u(users.map_or(0, |u| u.credentials_per_user).into())

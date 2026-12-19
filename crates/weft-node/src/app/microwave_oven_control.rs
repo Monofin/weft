@@ -15,8 +15,9 @@
 //! [`Effect::MicrowaveOven`](super::Effect::MicrowaveOven), beside the
 //! effects of the mode and operational state clusters. On a device that
 //! follows its thing's reports, CookTime, PowerSetting and CountdownTime
-//! wait for the thing's reports. Only the PowerAsNumber way of giving the
-//! power is offered: PowerInWatts is provisional.
+//! wait for the thing's reports. The power is a number (PowerAsNumber), or,
+//! with the `provisional` cargo feature, a choice among wattages
+//! (PowerInWatts, [`Config::watts`]).
 
 use std::collections::BTreeMap;
 
@@ -55,7 +56,8 @@ pub const NORMAL_TAG: u16 = 0x4000;
 pub mod feature {
     /// PowerAsNumber (PWRNUM).
     pub const PWRNUM: u32 = 1 << 0;
-    /// PowerInWatts (WATTS), provisional: never set.
+    /// PowerInWatts (WATTS): provisional, with the `provisional` feature
+    /// only.
     pub const WATTS: u32 = 1 << 1;
     /// PowerNumberLimits (PWRLMTS).
     pub const PWRLMTS: u32 = 1 << 2;
@@ -70,6 +72,8 @@ pub mod attr {
     pub const MIN_POWER: u32 = 0x0003;
     pub const MAX_POWER: u32 = 0x0004;
     pub const POWER_STEP: u32 = 0x0005;
+    pub const SUPPORTED_WATTS: u32 = 0x0006;
+    pub const SELECTED_WATT_INDEX: u32 = 0x0007;
     pub const WATT_RATING: u32 = 0x0008;
 }
 
@@ -85,20 +89,31 @@ pub const DEFAULT_COOK_TIME: u32 = 30;
 /// The largest MaxCookTime, a day in seconds.
 pub const MAX_COOK_TIME: u32 = 86_400;
 
-static FEATURES: [FeatureDef; 2] = [
+#[cfg(not(feature = "provisional"))]
+static FEATURES: [FeatureDef; 2] = [PWRNUM_DEF, PWRLMTS_DEF];
+#[cfg(feature = "provisional")]
+static FEATURES: [FeatureDef; 3] = [
+    PWRNUM_DEF,
     FeatureDef {
-        bit: 0,
-        code: "PWRNUM",
-        name: "PowerAsNumber",
+        bit: 1,
+        code: "WATTS",
+        name: "PowerInWatts",
         conformance: "O.a",
     },
-    FeatureDef {
-        bit: 2,
-        code: "PWRLMTS",
-        name: "PowerNumberLimits",
-        conformance: "[PWRNUM]",
-    },
+    PWRLMTS_DEF,
 ];
+const PWRNUM_DEF: FeatureDef = FeatureDef {
+    bit: 0,
+    code: "PWRNUM",
+    name: "PowerAsNumber",
+    conformance: "O.a",
+};
+const PWRLMTS_DEF: FeatureDef = FeatureDef {
+    bit: 2,
+    code: "PWRLMTS",
+    name: "PowerNumberLimits",
+    conformance: "[PWRNUM]",
+};
 
 const F: u16 = quality::FIXED;
 
@@ -108,20 +123,73 @@ static POWER: DataType = t::UINT8.constrained(Constraint::Desc);
 static MIN_POWER: DataType = t::UINT8.constrained(Constraint::Range(1, 99));
 static MAX_POWER: DataType = t::UINT8.constrained(Constraint::Desc);
 
-static ATTRIBUTES: [AttributeDef; 7] = [
-    AttributeDef::ro(attr::COOK_TIME, "CookTime", &COOK_TIME, "M"),
-    AttributeDef::ro(attr::MAX_COOK_TIME, "MaxCookTime", &MAX_TIME, "M").q(F),
-    AttributeDef::ro(attr::POWER_SETTING, "PowerSetting", &POWER, "PWRNUM"),
-    AttributeDef::ro(attr::MIN_POWER, "MinPower", &MIN_POWER, "PWRLMTS").q(F),
-    AttributeDef::ro(attr::MAX_POWER, "MaxPower", &MAX_POWER, "PWRLMTS").q(F),
-    AttributeDef::ro(attr::POWER_STEP, "PowerStep", &POWER, "PWRLMTS").q(F),
-    AttributeDef::ro(attr::WATT_RATING, "WattRating", &t::UINT16, "O").q(F),
-];
+#[cfg(feature = "provisional")]
+static WATTS_LIST: DataType = DataType {
+    kind: weft_im::model::types::Kind::List(&t::UINT16),
+    nullable: false,
+    constraint: Constraint::Range(1, MAX_WATTS as i128),
+};
 
+#[cfg(not(feature = "provisional"))]
+static ATTRIBUTES: [AttributeDef; 7] = [
+    COOK_TIME_DEF,
+    MAX_COOK_TIME_DEF,
+    POWER_SETTING_DEF,
+    MIN_POWER_DEF,
+    MAX_POWER_DEF,
+    POWER_STEP_DEF,
+    WATT_RATING_DEF,
+];
+#[cfg(feature = "provisional")]
+static ATTRIBUTES: [AttributeDef; 9] = [
+    COOK_TIME_DEF,
+    MAX_COOK_TIME_DEF,
+    POWER_SETTING_DEF,
+    MIN_POWER_DEF,
+    MAX_POWER_DEF,
+    POWER_STEP_DEF,
+    AttributeDef::ro(
+        attr::SUPPORTED_WATTS,
+        "SupportedWatts",
+        &WATTS_LIST,
+        "WATTS",
+    )
+    .q(F),
+    AttributeDef::ro(
+        attr::SELECTED_WATT_INDEX,
+        "SelectedWattIndex",
+        &POWER,
+        "WATTS",
+    ),
+    WATT_RATING_DEF,
+];
+const COOK_TIME_DEF: AttributeDef = AttributeDef::ro(attr::COOK_TIME, "CookTime", &COOK_TIME, "M");
+const MAX_COOK_TIME_DEF: AttributeDef =
+    AttributeDef::ro(attr::MAX_COOK_TIME, "MaxCookTime", &MAX_TIME, "M").q(F);
+const POWER_SETTING_DEF: AttributeDef =
+    AttributeDef::ro(attr::POWER_SETTING, "PowerSetting", &POWER, "PWRNUM");
+const MIN_POWER_DEF: AttributeDef =
+    AttributeDef::ro(attr::MIN_POWER, "MinPower", &MIN_POWER, "PWRLMTS").q(F);
+const MAX_POWER_DEF: AttributeDef =
+    AttributeDef::ro(attr::MAX_POWER, "MaxPower", &MAX_POWER, "PWRLMTS").q(F);
+const POWER_STEP_DEF: AttributeDef =
+    AttributeDef::ro(attr::POWER_STEP, "PowerStep", &POWER, "PWRLMTS").q(F);
+const WATT_RATING_DEF: AttributeDef =
+    AttributeDef::ro(attr::WATT_RATING, "WattRating", &t::UINT16, "O").q(F);
+
+#[cfg(not(feature = "provisional"))]
 static SET_FIELDS: [Field; 4] = [
     f(0, "CookMode", &POWER, "O.b+"),
     f(1, "CookTime", &COOK_TIME, "O.b+"),
     f(2, "PowerSetting", &POWER, "[PWRNUM].b+"),
+    f(4, "StartAfterSetting", &t::BOOL, "O"),
+];
+#[cfg(feature = "provisional")]
+static SET_FIELDS: [Field; 5] = [
+    f(0, "CookMode", &POWER, "O.b+"),
+    f(1, "CookTime", &COOK_TIME, "O.b+"),
+    f(2, "PowerSetting", &POWER, "[PWRNUM].b+"),
+    f(3, "WattSettingIndex", &POWER, "[WATTS].b+"),
     f(4, "StartAfterSetting", &t::BOOL, "O"),
 ];
 static ADD_FIELDS: [Field; 1] = [f(0, "TimeToAdd", &COOK_TIME, "M")];
@@ -191,6 +259,52 @@ impl Power {
     }
 }
 
+/// The most wattages a PowerInWatts oven offers.
+#[cfg(feature = "provisional")]
+pub const MAX_WATTS: usize = 10;
+
+/// PowerInWatts: the wattages the oven offers, and which its modes use
+/// (provisional).
+#[cfg(feature = "provisional")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watts {
+    /// SupportedWatts, in W: 1 to [`MAX_WATTS`] of them.
+    pub supported: Vec<u16>,
+    /// SelectedWattIndex at first start.
+    pub selected: u8,
+    /// For a CookMode, the indexes into `supported` the mode cooks with;
+    /// a mode not listed cooks with all of them. A SetCookingParameters
+    /// without WattSettingIndex picks the highest wattage of its mode.
+    pub by_mode: Vec<(u8, Vec<u8>)>,
+}
+
+#[cfg(feature = "provisional")]
+impl Watts {
+    /// The index of the highest wattage for `mode`, or of all.
+    fn highest(&self, mode: Option<u8>) -> u8 {
+        let allowed = mode.and_then(|m| self.by_mode.iter().find(|(x, _)| *x == m));
+        let candidates: Vec<u8> = match allowed {
+            Some((_, ix)) => ix.clone(),
+            None => (0..self.supported.len() as u8).collect(),
+        };
+        candidates
+            .into_iter()
+            .filter(|i| usize::from(*i) < self.supported.len())
+            .max_by_key(|i| (self.supported[usize::from(*i)], std::cmp::Reverse(*i)))
+            .unwrap_or(0)
+    }
+
+    fn valid(&self) -> bool {
+        let n = self.supported.len();
+        (1..=MAX_WATTS).contains(&n)
+            && usize::from(self.selected) < n
+            && self
+                .by_mode
+                .iter()
+                .all(|(_, ix)| !ix.is_empty() && ix.iter().all(|i| usize::from(*i) < n))
+    }
+}
+
 /// A Microwave Oven Control cluster's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -217,6 +331,10 @@ pub struct Config {
     /// Whether CookTime and PowerSetting go back to their defaults when
     /// the oven stops (DEV 13.11.8.3).
     pub defaults_when_stopped: bool,
+    /// PowerInWatts in place of PowerAsNumber: the power is chosen among
+    /// wattages, and `power` and `power_setting` are not used.
+    #[cfg(feature = "provisional")]
+    pub watts: Option<Watts>,
 }
 
 impl Config {
@@ -235,6 +353,8 @@ impl Config {
             settable_in: vec![state::STOPPED],
             add_time_in: vec![state::STOPPED, state::RUNNING, state::PAUSED],
             defaults_when_stopped: true,
+            #[cfg(feature = "provisional")]
+            watts: None,
         }
     }
 }
@@ -250,6 +370,17 @@ pub enum Action {
         /// PowerSetting.
         power: u8,
     },
+    /// Cook for `cook_time` seconds at the wattage at `watt_index` of
+    /// SupportedWatts, `watts` W (SetCookingParameters, PowerInWatts).
+    #[cfg(feature = "provisional")]
+    SetWatts {
+        /// CookTime, in seconds.
+        cook_time: u32,
+        /// SelectedWattIndex.
+        watt_index: u8,
+        /// The wattage at that index.
+        watts: u16,
+    },
     /// Cook `seconds` longer (AddMoreTime).
     AddTime {
         /// TimeToAdd.
@@ -262,6 +393,9 @@ pub(crate) struct MicrowaveOvenControl {
     config: Config,
     cook_time: u32,
     power: u8,
+    /// SelectedWattIndex, with PowerInWatts.
+    #[cfg(feature = "provisional")]
+    watt_index: u8,
     /// OperationalState as last seen.
     state: Option<u8>,
     follows: bool,
@@ -305,11 +439,45 @@ fn mode_changed(r: &Invoked) -> Result<(), Status> {
     }
 }
 
+/// Puts the mode cluster `p` in mode `m`. A cluster that takes
+/// ChangeToMode is asked with it; Microwave Oven Mode has no such command
+/// (App 8.12.6), so its CurrentMode is set from here (App 8.13.6.2.1),
+/// at once unless the thing is to report it, and the application is told
+/// as the mode cluster would tell it.
+fn put_mode(
+    p: &mut Box<dyn Part>,
+    m: u8,
+    follows: bool,
+    call: &Call,
+    out: &mut Out,
+) -> Result<(), Status> {
+    let f = Value::Structure(vec![ctx(0, Value::Unsigned(m.into()))]);
+    match p.invoke(CHANGE_TO_MODE, &f, call, out) {
+        Invoked::Status(s) if s.status == Status::UNSUPPORTED_COMMAND => {
+            let before = p.read(CURRENT_MODE, call.now).ok();
+            if !follows {
+                p.report(CURRENT_MODE, &Value::Unsigned(m.into()), call.now, out)
+                    .map_err(|_| Status::FAILURE)?;
+            }
+            if before != Some(Value::Unsigned(m.into())) {
+                out.effects.push(Effect::Mode {
+                    cluster: p.def().id,
+                    mode: m,
+                });
+            }
+            Ok(())
+        }
+        r => mode_changed(&r),
+    }
+}
+
 impl MicrowaveOvenControl {
     pub(crate) fn new(config: Config) -> Self {
         Self {
             cook_time: config.cook_time,
             power: config.power_setting,
+            #[cfg(feature = "provisional")]
+            watt_index: config.watts.as_ref().map_or(0, |w| w.selected),
             state: None,
             follows: false,
             config,
@@ -330,6 +498,24 @@ impl MicrowaveOvenControl {
             out.changed.push((ID, attr::POWER_SETTING));
             out.persist = true;
         }
+    }
+
+    #[cfg(feature = "provisional")]
+    fn set_watt_index(&mut self, i: u8, out: &mut Out) {
+        if i != self.watt_index {
+            self.watt_index = i;
+            out.changed.push((ID, attr::SELECTED_WATT_INDEX));
+            out.persist = true;
+        }
+    }
+
+    /// Whether the power is a number (PowerAsNumber), not a wattage.
+    fn by_number(&self) -> bool {
+        #[cfg(feature = "provisional")]
+        let by_number = self.config.watts.is_none();
+        #[cfg(not(feature = "provisional"))]
+        let by_number = true;
+        by_number
     }
 
     fn default_cook_time(&self) -> u32 {
@@ -355,10 +541,14 @@ impl MicrowaveOvenControl {
         let now = call.now;
         let mode = crate::fields::get(fields, 0);
         let time = crate::fields::get(fields, 1);
-        let power = crate::fields::get(fields, 2);
+        let power = crate::fields::get(fields, 2).filter(|_| self.by_number());
+        #[cfg(feature = "provisional")]
+        let watt = crate::fields::get(fields, 3).filter(|_| !self.by_number());
+        #[cfg(not(feature = "provisional"))]
+        let watt: Option<&Value> = None;
         let start = crate::fields::get(fields, 4);
         // One of the settings at least (O.b+).
-        if mode.is_none() && time.is_none() && power.is_none() {
+        if mode.is_none() && time.is_none() && power.is_none() && watt.is_none() {
             return status(Status::INVALID_COMMAND);
         }
         let s = self.operational_state(peers, now);
@@ -400,6 +590,23 @@ impl MicrowaveOvenControl {
             },
             None => self.config.power.default_setting(),
         };
+        // The wattage by its index into SupportedWatts; without one, the
+        // highest the chosen mode cooks with.
+        #[cfg(feature = "provisional")]
+        let watt = match (&self.config.watts, watt) {
+            (None, _) => None,
+            (Some(w), Some(v)) => match super::uint(v)
+                .filter(|i| *i < w.supported.len() as u64)
+                .map(|i| i as u8)
+            {
+                Some(i) => Some((i, w.supported[usize::from(i)])),
+                None => return status(Status::CONSTRAINT_ERROR),
+            },
+            (Some(w), None) => {
+                let i = w.highest(mode);
+                Some((i, w.supported[usize::from(i)]))
+            }
+        };
         let start = match start {
             None => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -424,6 +631,8 @@ impl MicrowaveOvenControl {
             out.persist,
         );
         let before = (self.cook_time, self.power);
+        #[cfg(feature = "provisional")]
+        let watt_before = self.watt_index;
         let old_mode = peers
             .get(&MODE_CLUSTER)
             .and_then(|p| p.read(CURRENT_MODE, now).ok());
@@ -432,15 +641,20 @@ impl MicrowaveOvenControl {
             .and_then(|p| p.read(os::attr::COUNTDOWN_TIME, now).ok());
         // The mode first: if the mode cluster refuses it, nothing else has
         // changed yet and the command fails as a whole.
-        if let (Some(m), Some(p)) = (mode, peers.get_mut(&MODE_CLUSTER)) {
-            let f = Value::Structure(vec![ctx(0, Value::Unsigned(m.into()))]);
-            if let Err(s) = mode_changed(&p.invoke(CHANGE_TO_MODE, &f, call, out)) {
-                return status(s);
-            }
+        if let (Some(m), Some(p)) = (mode, peers.get_mut(&MODE_CLUSTER))
+            && let Err(s) = put_mode(p, m, self.follows, call, out)
+        {
+            return status(s);
         }
         if !self.follows {
             self.set_cook_time(cook_time, out);
-            self.set_power(power, out);
+            if self.by_number() {
+                self.set_power(power, out);
+            }
+            #[cfg(feature = "provisional")]
+            if let Some((i, _)) = watt {
+                self.set_watt_index(i, out);
+            }
             if let Some(p) = peers.get_mut(&op) {
                 let _ = p.report(
                     os::attr::COUNTDOWN_TIME,
@@ -450,8 +664,17 @@ impl MicrowaveOvenControl {
                 );
             }
         }
-        out.effects
-            .push(Effect::MicrowaveOven(Action::Set { cook_time, power }));
+        let action = Action::Set { cook_time, power };
+        #[cfg(feature = "provisional")]
+        let action = match watt {
+            Some((watt_index, watts)) => Action::SetWatts {
+                cook_time,
+                watt_index,
+                watts,
+            },
+            None => action,
+        };
+        out.effects.push(Effect::MicrowaveOven(action));
         if start == Some(true)
             && let Some(p) = peers.get_mut(&op)
         {
@@ -467,14 +690,21 @@ impl MicrowaveOvenControl {
                 // Not started: the settings go back, and what they told
                 // is taken back.
                 (self.cook_time, self.power) = before;
+                #[cfg(feature = "provisional")]
+                {
+                    self.watt_index = watt_before;
+                }
                 let mut scratch = Out::default();
                 if let Some(c) = old_countdown {
                     let _ = p.report(os::attr::COUNTDOWN_TIME, &c, now, &mut scratch);
                 }
-                if let (Some(_), Some(m), Some(p)) = (mode, old_mode, peers.get_mut(&MODE_CLUSTER))
+                if let (Some(_), Some(m), Some(p)) = (
+                    mode,
+                    old_mode.as_ref().and_then(super::uint),
+                    peers.get_mut(&MODE_CLUSTER),
+                ) && let Ok(m) = u8::try_from(m)
                 {
-                    let f = Value::Structure(vec![ctx(0, m)]);
-                    p.invoke(CHANGE_TO_MODE, &f, call, &mut scratch);
+                    let _ = put_mode(p, m, self.follows, call, &mut scratch);
                 }
                 out.effects.truncate(marks.0);
                 out.commands.truncate(marks.1);
@@ -543,7 +773,11 @@ impl Part for MicrowaveOvenControl {
 
     fn instance_config(&self) -> InstanceConfig {
         let mut i = InstanceConfig {
-            feature_map: feature::PWRNUM,
+            feature_map: if self.by_number() {
+                feature::PWRNUM
+            } else {
+                feature::WATTS
+            },
             ..InstanceConfig::default()
         };
         if let Power::Limits { .. } = self.config.power {
@@ -576,6 +810,12 @@ impl Part for MicrowaveOvenControl {
             && (1..=c.max_cook_time).contains(&c.cook_time)
             && power_ok
             && c.power.allows(c.power_setting.into());
+        // With wattages, the number limits are not offered.
+        #[cfg(feature = "provisional")]
+        let ok = ok
+            && c.watts
+                .as_ref()
+                .is_none_or(|w| w.valid() && c.power == Power::Percent);
         ok.then_some(()).ok_or(())
     }
 
@@ -585,6 +825,22 @@ impl Part for MicrowaveOvenControl {
             Power::Percent => None,
         };
         let u = |n: u64| Ok(Value::Unsigned(n));
+        #[cfg(feature = "provisional")]
+        if let Some(w) = &self.config.watts {
+            match attribute {
+                attr::SUPPORTED_WATTS => {
+                    return Ok(Value::Array(
+                        w.supported
+                            .iter()
+                            .map(|x| weft_tlv::Element::anonymous(Value::Unsigned((*x).into())))
+                            .collect(),
+                    ));
+                }
+                attr::SELECTED_WATT_INDEX => return u(self.watt_index.into()),
+                attr::POWER_SETTING => return Err(Status::UNSUPPORTED_ATTRIBUTE),
+                _ => {}
+            }
+        }
         match attribute {
             attr::COOK_TIME => u(self.cook_time.into()),
             attr::MAX_COOK_TIME => u(self.config.max_cook_time.into()),
@@ -640,7 +896,20 @@ impl Part for MicrowaveOvenControl {
                 self.set_cook_time(t, out);
                 Ok(())
             }
-            attr::POWER_SETTING => {
+            #[cfg(feature = "provisional")]
+            attr::SELECTED_WATT_INDEX => {
+                let n = self.config.watts.as_ref().map_or(0, |w| w.supported.len());
+                let i = super::uint(value)
+                    .filter(|i| *i < n as u64)
+                    .ok_or(if n == 0 {
+                        Status::UNSUPPORTED_ATTRIBUTE
+                    } else {
+                        Status::CONSTRAINT_ERROR
+                    })?;
+                self.set_watt_index(i as u8, out);
+                Ok(())
+            }
+            attr::POWER_SETTING if self.by_number() => {
                 let p = super::uint(value)
                     .filter(|p| self.config.power.allows(*p))
                     .ok_or(Status::CONSTRAINT_ERROR)?;
@@ -670,14 +939,24 @@ impl Part for MicrowaveOvenControl {
             self.set_cook_time(t, out);
             let p = self.config.power.default_setting();
             self.set_power(p, out);
+            #[cfg(feature = "provisional")]
+            if let Some(i) = self.config.watts.as_ref().map(|w| w.highest(None)) {
+                self.set_watt_index(i, out);
+            }
         }
     }
 
     fn save(&self) -> Option<Value> {
-        Some(Value::Structure(vec![
+        #[allow(unused_mut)]
+        let mut v = vec![
             ctx(0, Value::Unsigned(self.cook_time.into())),
             ctx(1, Value::Unsigned(self.power.into())),
-        ]))
+        ];
+        #[cfg(feature = "provisional")]
+        if self.config.watts.is_some() {
+            v.push(ctx(2, Value::Unsigned(self.watt_index.into())));
+        }
+        Some(Value::Structure(v))
     }
 
     fn restore(&mut self, saved: &Value) -> Result<(), Status> {
@@ -689,6 +968,12 @@ impl Part for MicrowaveOvenControl {
         }
         if let Some(p) = crate::fields::uint(saved, 1).filter(|p| self.config.power.allows(*p)) {
             self.power = p as u8;
+        }
+        #[cfg(feature = "provisional")]
+        if let (Some(w), Some(i)) = (&self.config.watts, crate::fields::uint(saved, 2))
+            && i < w.supported.len() as u64
+        {
+            self.watt_index = i as u8;
         }
         Ok(())
     }
@@ -836,6 +1121,35 @@ mod tests {
             set(&mut m, &mut peers, vec![field(0, 9)]),
             Status::CONSTRAINT_ERROR
         );
+        assert_eq!(current(&peers), Value::Unsigned(2));
+    }
+
+    // Without WattSettingIndex the highest wattage the chosen mode cooks
+    // with is selected; a given index past the list changes nothing.
+    // req: APP-8.13.6.2.4-002, APP-8.13.6.2.4-003
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn watts_for_the_mode() {
+        let (_, mut peers) = endpoint(CHANGE_SUCCESS);
+        let mut c = Config::new(3600);
+        c.watts = Some(Watts {
+            supported: vec![600, 900, 300, 100],
+            selected: 0,
+            by_mode: vec![(3, vec![2, 3])],
+        });
+        let mut m = MicrowaveOvenControl::new(c);
+        let field = |t, n| ctx(t, Value::Unsigned(n));
+        // Mode 3 cooks at 300 or 100 W: 300 W.
+        assert_eq!(set(&mut m, &mut peers, vec![field(0, 3)]), Status::SUCCESS);
+        assert_eq!(m.watt_index, 2);
+        // The Normal mode (2) may use any: 900 W.
+        assert_eq!(set(&mut m, &mut peers, vec![field(1, 60)]), Status::SUCCESS);
+        assert_eq!(m.watt_index, 1);
+        assert_eq!(
+            set(&mut m, &mut peers, vec![field(0, 3), field(3, 4)]),
+            Status::CONSTRAINT_ERROR
+        );
+        assert_eq!(m.watt_index, 1);
         assert_eq!(current(&peers), Value::Unsigned(2));
     }
 

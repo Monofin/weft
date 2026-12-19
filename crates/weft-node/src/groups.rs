@@ -37,9 +37,25 @@ pub const GROUPCAST_EPOCH_START: u64 = 1;
 pub enum SecurityPolicy {
     /// TrustFirst (0).
     TrustFirst = 0,
-    /// CacheAndSync (1), with the provisional CS feature, which Weft does
-    /// not support (2.13.4).
+    /// CacheAndSync (1), with the provisional CS feature: only with the
+    /// `provisional` cargo feature.
     CacheAndSync = 1,
+}
+
+/// Whether the node offers the provisional CacheAndSync policy and MCSP
+/// (Core 4.18.1.2, 11.2.4.1): with the `provisional` cargo feature.
+pub const CACHE_AND_SYNC: bool = cfg!(feature = "provisional");
+
+impl SecurityPolicy {
+    /// The policy with this value; anything but 1 is TrustFirst (the
+    /// value is checked before it gets here).
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            Self::CacheAndSync
+        } else {
+            Self::TrustFirst
+        }
+    }
 }
 
 /// MulticastAddrPolicyEnum (11.27.5.1).
@@ -97,6 +113,9 @@ pub struct FabricGroups {
     pub key_map: BTreeMap<u16, u16>,
     /// Memberships, in the order they were joined.
     pub members: Vec<Membership>,
+    /// The fabric's GroupcastAdoption entry (provisional, 11.2.6.5):
+    /// `None` until it writes one, which counts as not adopted.
+    pub groupcast_adopted: Option<bool>,
 }
 
 impl FabricGroups {
@@ -189,6 +208,7 @@ impl KeySetWrite {
         // is outside the enum.
         match self.policy {
             0 => {}
+            1 if CACHE_AND_SYNC => {}
             1 => return Err(bad),
             _ => return Err(Status::CONSTRAINT_ERROR),
         }
@@ -330,7 +350,7 @@ impl GroupStore {
         }
         let set = KeySet {
             id: w.id,
-            policy: SecurityPolicy::TrustFirst,
+            policy: SecurityPolicy::from_u8(w.policy),
             epochs: epochs
                 .into_iter()
                 .map(|(k, start)| Epoch {
@@ -371,6 +391,28 @@ impl GroupStore {
             .get(&fabric)
             .map(|f| f.key_sets.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    // ----- GroupcastAdoption (11.2.6.5, provisional) ------------------
+
+    /// Whether a fabric has adopted Groupcast: its GroupcastAdoption
+    /// entry, or not adopted without one (CORE-11.2.6.5-003).
+    pub fn groupcast_adopted(&self, fabric: u8) -> bool {
+        self.fabrics
+            .get(&fabric)
+            .and_then(|f| f.groupcast_adopted)
+            .unwrap_or(false)
+    }
+
+    /// A fabric's GroupcastAdoption entry, if it wrote one.
+    pub fn groupcast_adoption(&self, fabric: u8) -> Option<bool> {
+        self.fabrics.get(&fabric).and_then(|f| f.groupcast_adopted)
+    }
+
+    /// Sets or clears a fabric's GroupcastAdoption entry: one at most per
+    /// fabric (CORE-11.2.6.5-002).
+    pub fn set_groupcast_adoption(&mut self, fabric: u8, entry: Option<bool>) {
+        self.fabric_mut(fabric).groupcast_adopted = entry;
     }
 
     // ----- GroupKeyMap (11.2.6.1) --------------------------------------
@@ -808,6 +850,7 @@ impl GroupStore {
                         session_id: group_session_id(&key),
                         key,
                         groups: groups.clone(),
+                        cache_and_sync: set.policy == SecurityPolicy::CacheAndSync,
                     });
                 }
             }
@@ -891,12 +934,16 @@ impl GroupStore {
                         ])
                     })
                     .collect();
-                Value::Structure(vec![
+                let mut v = vec![
                     c(0, Value::Unsigned((*idx).into())),
                     c(1, list(sets)),
                     c(2, list(map)),
                     c(3, list(members)),
-                ])
+                ];
+                if let Some(a) = f.groupcast_adopted {
+                    v.push(c(4, Value::Bool(a)));
+                }
+                Value::Structure(v)
             })
             .collect();
         list(fabrics)
@@ -915,9 +962,13 @@ impl GroupStore {
             for s in m.array(1)? {
                 let sm = Fields::of(&s.value)?;
                 let id: u16 = sm.small(0)?;
-                if sm.uint(1)? != 0 {
-                    return Err(Corrupt("security policy"));
-                }
+                // CacheAndSync only where the build offers it, as
+                // KeySetWrite does; elsewhere the record is not ours.
+                let policy = match sm.uint(1)? {
+                    0 => SecurityPolicy::TrustFirst,
+                    1 if CACHE_AND_SYNC => SecurityPolicy::CacheAndSync,
+                    _ => return Err(Corrupt("security policy")),
+                };
                 let mut epochs = Vec::new();
                 for x in sm.array(2)? {
                     let xm = Fields::of(&x.value)?;
@@ -926,14 +977,7 @@ impl GroupStore {
                         key: fixed(xm.bytes(1)?, "group key")?,
                     });
                 }
-                f.key_sets.insert(
-                    id,
-                    KeySet {
-                        id,
-                        policy: SecurityPolicy::TrustFirst,
-                        epochs,
-                    },
-                );
+                f.key_sets.insert(id, KeySet { id, policy, epochs });
             }
             for x in m.array(2)? {
                 let xm = Fields::of(&x.value)?;
@@ -959,6 +1003,11 @@ impl GroupStore {
                     },
                     name: xm.string(4)?,
                 });
+            }
+            // GroupcastAdoption is provisional: a build without it acts as
+            // if no fabric had written an entry.
+            if let Some(e) = m.get(4).filter(|_| cfg!(feature = "provisional")) {
+                f.groupcast_adopted = Some(matches!(e, Value::Bool(true)));
             }
             fabrics.insert(m.small(0)?, f);
         }
@@ -1075,7 +1124,11 @@ mod tests {
         assert_eq!(three.epochs(false).unwrap().len(), 3);
         let mut cs = one(2);
         cs.policy = 1;
-        assert_eq!(cs.epochs(false).err(), Some(Status::INVALID_COMMAND));
+        if CACHE_AND_SYNC {
+            assert!(cs.epochs(false).is_ok());
+        } else {
+            assert_eq!(cs.epochs(false).err(), Some(Status::INVALID_COMMAND));
+        }
     }
 
     // req: CORE-11.2.5.4-001, CORE-11.2.5.4-003, CORE-11.2.5.4-004, CORE-11.2.5.4-012, CORE-11.2.5.4-013, CORE-11.2.7.1-017, CORE-11.2.7.1-018, CORE-11.2.7.1-019, CORE-11.2.7.1-022
@@ -1386,5 +1439,32 @@ mod tests {
         let mut back = store();
         back.restore(&s.to_value()).unwrap();
         assert_eq!(back, s);
+    }
+
+    // A record holding the provisional state (a GroupcastAdoption entry,
+    // a CacheAndSync key set) comes back whole with the feature. A build
+    // without it takes no adoption from it, so the fabric keeps its
+    // GroupKeyMap, and refuses a CacheAndSync key set as KeySetWrite does.
+    // req: CORE-11.2.6.5-003, CORE-11.2.5.4-002
+    #[test]
+    fn provisional_group_state_restores_only_with_the_feature() {
+        let mut s = store();
+        s.key_set_write(1, &CFID, &one(1));
+        s.set_groupcast_adoption(1, Some(true));
+        let mut back = store();
+        back.restore(&s.to_value()).unwrap();
+        assert_eq!(back.groupcast_adopted(1), cfg!(feature = "provisional"));
+        // What a build with the feature stores for a CacheAndSync set.
+        let mut cs = store();
+        cs.key_set_write(1, &CFID, &one(2));
+        cs.fabric_mut(1).key_sets.get_mut(&2).unwrap().policy = SecurityPolicy::CacheAndSync;
+        let mut back = store();
+        let r = back.restore(&cs.to_value());
+        if CACHE_AND_SYNC {
+            assert!(r.is_ok());
+            assert_eq!(back, cs);
+        } else {
+            assert!(r.is_err());
+        }
     }
 }

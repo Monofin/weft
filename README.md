@@ -25,6 +25,11 @@ Clusters, Device Library, Standard Namespaces), whatever its scope, as
 | 2026-12-18 (no-optimistic-state guard, Time Synchronization, BDX, Diagnostic Logs, media, network infrastructure, OTA, ICD, cameras, TLS, TCP, Service Area, Zone Management, Ecosystem Information, Network Recovery, remaining device types) | 7,684 (63.3%) | 3,355 | 467 | 624 | 12,131 |
 | 2026-12-19 (weft-controller: commissioner, attestation verification, IM client, UDC, groups, Fabric Sync, Distributed Compliance Ledger; Joint Fabric; remaining rows) | 10,305 (84.9%) | 439 | 491 | 895 | 12,131 |
 | 2026-12-19 (Joint Fabric flows, controller leftovers, Network Commissioning Wi-Fi and Thread interfaces, node-started invokes) | 10,449 (86.1%) | 382 | 391 | 909 | 12,131 |
+| 2026-12-19 (Provisional elements behind the off-by-default `provisional` feature: Content Control, provisional app and Core elements, groupcast adoption, MCSP; extraction rows verified) | 10,789 (88.9%) | 40 | 391 | 911 | 12,131 |
+
+Provisional elements of 1.6.1 (conformance P) are implemented behind the
+`provisional` cargo feature of `weft-node` and `weft-controller`, off by
+default: a default build serves only the non-provisional surface.
 
 Not applicable includes elements deprecated in 1.6.1 (conformance D),
 which Weft leaves out. Deferred requirements (the BLE, Wi-Fi PAF, NFC, Thread and Wi-Fi

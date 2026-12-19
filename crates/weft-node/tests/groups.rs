@@ -405,9 +405,15 @@ fn the_root_offers_groups() {
     assert!(servers.contains(&u(gc::ID.into())));
     let r = |w: &mut World, cl, at| uint(Some(&w.read(a, c, cl, at).unwrap()));
     assert_eq!(r(&mut w, gkm::ID, CLUSTER_REVISION), 4);
+    // With the provisional feature, CacheAndSync too.
+    let cs = if cfg!(feature = "provisional") {
+        gkm::feature::CACHE_AND_SYNC
+    } else {
+        0
+    };
     assert_eq!(
         r(&mut w, gkm::ID, FEATURE_MAP),
-        u64::from(gkm::feature::GROUPCAST)
+        u64::from(gkm::feature::GROUPCAST | cs)
     );
     assert_eq!(r(&mut w, gkm::ID, gkm::attr::MAX_GROUPS_PER_FABRIC), 0);
     let keys = r(&mut w, gkm::ID, gkm::attr::MAX_GROUP_KEYS_PER_FABRIC);
@@ -503,7 +509,7 @@ fn key_sets_are_written_read_and_removed() {
         "the operational key is kept"
     );
     // Refused: in 11.2.7.1's order.
-    let bad = [
+    let mut bad = vec![
         // CacheAndSync without the feature.
         (
             fields(&[(
@@ -553,6 +559,10 @@ fn key_sets_are_written_read_and_removed() {
             Status::INVALID_COMMAND,
         ),
     ];
+    if cfg!(feature = "provisional") {
+        // CacheAndSync is accepted with the feature.
+        bad.remove(0);
+    }
     for (v, want) in bad {
         assert_eq!(key_set_write(&mut w, a, c, v.clone()), want, "{v:?}");
     }

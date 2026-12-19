@@ -409,6 +409,10 @@ pub struct Config {
     /// and the required acknowledgement bits, from the Enhanced Setup Flow.
     /// `None`: the node offers no terms.
     pub terms: Option<(u16, u16)>,
+    /// The provisional NetworkRecovery feature of General Commissioning
+    /// (5.9, 11.10.4): RecoveryIdentifier and NetworkRecoveryReason.
+    #[cfg(feature = "provisional")]
+    pub network_recovery: bool,
     /// The node as an Intermittently Connected Device (Core 9.15), with
     /// the ICD Management cluster on its root endpoint (9.16). `None`: the
     /// node is always active, as a mains-powered bridge is.
@@ -476,6 +480,8 @@ impl Config {
             acl_extension: false,
             group_limits: crate::groups::GroupLimits::default(),
             terms: None,
+            #[cfg(feature = "provisional")]
+            network_recovery: false,
             icd: None,
             tcp: None,
             joint_fabric: None,
@@ -977,6 +983,10 @@ impl<St: Store> Node<St> {
         )
         .map_err(StartError::Config)?;
         core.groups = crate::groups::GroupStore::new(cfg.group_limits);
+        #[cfg(feature = "provisional")]
+        if cfg.network_recovery {
+            core.enable_network_recovery();
+        }
         core.diagnostics.config = cfg.root.diagnostics.clone();
         core.diagnostics.matter_interface = cfg.root.interface.clone();
         core.localization_config = cfg.root.localization.clone();
@@ -1675,6 +1685,11 @@ impl<St: Store> Node<St> {
         for (_, d) in self.devices() {
             app::lock(&d).factory_reset();
         }
+        // 4.6.1.3: the group control message counter starts again from a
+        // new random value.
+        let counter = weft_message::counter::initial_counter(&mut self.drbg);
+        self.sessions.layer().set_group_control_counter(counter);
+        self.core().group_control_counter = Some(counter);
         // 9.13.5.3: the UniqueIDs generated for bridged devices change.
         self.drbg.generate(&mut self.entity_secret, &[]);
         let exposed: Vec<(Vec<u8>, u16)> = self
@@ -3335,6 +3350,37 @@ impl<St: Store> Node<St> {
         self.pump(now).map_err(ExposeError::Io)
     }
 
+    /// The thermostat of an entity suggests a preset of its own accord,
+    /// as it acts on what an Ambient Context Sensing server tells it (DEV
+    /// 9.1.6): the suggestion joins the clients' Thermostat Suggestions
+    /// (App 4.3.12.4.4) rather than changing the setpoints directly, and
+    /// the node weighs them all. `effective` is in epoch-s, now when
+    /// `None`; `minutes` is how long it lasts. Answers the suggestion's
+    /// UniqueID, or the status AddThermostatSuggestion would answer.
+    /// Provisional, with the `provisional` cargo feature only.
+    #[cfg(feature = "provisional")]
+    pub fn suggest_thermostat(
+        &mut self,
+        key: &[u8],
+        preset: &[u8],
+        effective: Option<u32>,
+        minutes: u16,
+        now: Instant,
+    ) -> Result<Result<u8, weft_im::Status>, ExposeError> {
+        let n = self.entity(key)?;
+        let e = self
+            .engine
+            .model
+            .endpoints
+            .get_mut(&n)
+            .ok_or(ExposeError::NotExposed)?;
+        let d = device_of(e).ok_or(ExposeError::NotApplication)?;
+        let ms = self.ms(now);
+        let r = app::lock(&d).thermostat_suggest(preset, effective, minutes, ms);
+        self.pump(now).map_err(ExposeError::Io)?;
+        Ok(r)
+    }
+
     /// The thing behind an entity's Switch cluster classified a press
     /// itself (a bridged button that reports single, double or held
     /// presses): the node moves CurrentPosition and generates the
@@ -3812,6 +3858,8 @@ impl<St: Store> Node<St> {
             let mut other = std::mem::take(&mut self.ota.other);
             busy |= self.pump_peer_invokes(&mut other);
             self.ota.other = other;
+            #[cfg(feature = "provisional")]
+            self.keep_group_control_counter();
             let actions = self.core().take_actions();
             for a in actions {
                 busy = true;
@@ -4283,6 +4331,18 @@ impl<St: Store> Node<St> {
         }
     }
 
+    /// Saves the Global Group Encrypted Control Message Counter when MCSP
+    /// has used it (4.6.1.3).
+    #[cfg(feature = "provisional")]
+    fn keep_group_control_counter(&mut self) {
+        let v = self.sessions.layer().group_control_counter();
+        let mut c = self.core();
+        if c.group_control_counter != Some(v) {
+            c.group_control_counter = Some(v);
+            c.push_persist();
+        }
+    }
+
     /// Brings what follows the group state into line with it: the group
     /// keys the message layer tries, the group membership request path
     /// expansion uses, and the generated AuxiliaryACL (11.27.10), with
@@ -4313,6 +4373,18 @@ impl<St: Store> Node<St> {
         };
         self.engine.model.groups = members;
         self.sessions.layer().set_group_keys(keys);
+        // MCSP requests come from the node's Node ID on the key's fabric
+        // (CORE-4.18.5-009); the control counter carries on from where it
+        // was (4.6.1.3).
+        let (ids, counter) = {
+            let c = self.core();
+            let ids: Vec<(u8, u64)> = c.fabrics.iter().map(|f| (f.index, f.node_id)).collect();
+            (ids, c.group_control_counter)
+        };
+        self.sessions.layer().set_group_node_ids(ids);
+        if let (false, Some(v)) = (events, counter) {
+            self.sessions.layer().set_group_control_counter(v);
+        }
         let limits = self.engine.access_control.limits;
         let subjects = usize::from(limits.subjects_per_entry);
         let targets = usize::from(limits.targets_per_entry);
@@ -4401,6 +4473,13 @@ impl<St: Store> Node<St> {
             .map(|f| f.credentials())
             .collect();
         self.sessions.set_fabrics(creds);
+        let ids: Vec<(u8, u64)> = self
+            .core()
+            .fabrics
+            .iter()
+            .map(|f| (f.index, f.node_id))
+            .collect();
+        self.sessions.layer().set_group_node_ids(ids);
         self.dirty = true;
         self.operational_advertising(now);
     }

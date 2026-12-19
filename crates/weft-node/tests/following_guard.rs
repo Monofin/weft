@@ -1016,6 +1016,22 @@ fn cases() -> Vec<Case> {
                 .with_operational_state(operational_state::Config::new())
                 .with_microwave_oven_control(microwave_oven_control::Config::new(600))
         }),
+        #[cfg(feature = "provisional")]
+        (&["ContentControl"], || {
+            use content_control::{BlockChannel, TimePeriod, TimeWindow, days};
+            let mut c = content_control::Config::all("1234");
+            c.enabled = true;
+            c.block_channels = vec![BlockChannel {
+                index: Some(0),
+                ..BlockChannel::numbered(5, 1)
+            }];
+            c.block_applications = vec![content_control::AppInfo::new(0, "PruneVideo")];
+            c.time_windows = vec![TimeWindow {
+                index: Some(0),
+                ..TimeWindow::new(days::MONDAY, vec![TimePeriod::new((20, 0), (22, 30))])
+            }];
+            Device::new().with_content_control(c)
+        }),
         (&["ModeBase"], || {
             use mode_base::{ModeOption as M, refrigerator, tag};
             Device::new().with_mode(
@@ -1216,6 +1232,54 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+/// The parts built only with the `provisional` cargo feature, by the
+/// name of their type: defined in the sources either way.
+const PROVISIONAL_PARTS: &[&str] = &["AmbientContextSensing", "TemperatureAlarm"];
+
+/// The cases of [`PROVISIONAL_PARTS`], with the feature.
+fn provisional_cases() -> Vec<Case> {
+    #[cfg(feature = "provisional")]
+    {
+        vec![
+            (&["AmbientContextSensing"], || {
+                use ambient_context_sensing as acs;
+                let mut c = acs::Config::new(vec![
+                    acs::tag(acs::namespace::IDENTIFIED_HUMAN_ACTIVITY, 1),
+                    acs::tag(acs::namespace::IDENTIFIED_OBJECT, 0),
+                ]);
+                c.features |= acs::feature::OC | acs::feature::PRED;
+                c.object_count = true;
+                c.object_count_config = Some(acs::ObjectCountConfig {
+                    counting_object: acs::tag(acs::namespace::IDENTIFIED_OBJECT, 0),
+                    threshold: 2,
+                });
+                Device::new().with_ambient_context_sensing(c)
+            }),
+            (&["TemperatureAlarm"], || {
+                use temperature_alarm as ta;
+                Device::new()
+                    .with_measurement(measurement::Config::new(
+                        measurement::Measure::Temperature,
+                        None,
+                        None,
+                    ))
+                    .with_temperature_alarm(ta::Config::new(ta::Thresholds {
+                        critical_over: Some(1000),
+                        major_over: Some(800),
+                        minor_over: Some(600),
+                        minor_under: Some(200),
+                        major_under: Some(0),
+                        critical_under: Some(-2000),
+                    }))
+            }),
+        ]
+    }
+    #[cfg(not(feature = "provisional"))]
+    {
+        Vec::new()
+    }
+}
+
 /// The application clusters kept as parts, by the name of their type, as
 /// the sources define them.
 fn part_types() -> BTreeSet<String> {
@@ -1223,6 +1287,10 @@ fn part_types() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for e in std::fs::read_dir(dir).unwrap() {
         let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
+        // A provisional cluster is built only with the feature.
+        if !cfg!(feature = "provisional") && text.contains("#![cfg(feature = \"provisional\")]") {
+            continue;
+        }
         // A part defined only for a module's own tests is not served.
         let text = text.split("#[cfg(test)]").next().unwrap_or("");
         for line in text.lines() {
@@ -1244,16 +1312,19 @@ fn part_types() -> BTreeSet<String> {
 // req: CORE-9.12.4.1-001, CORE-9.12.4.2-001, CORE-9.12.4.2-002, CORE-7.10.3-004, CORE-8.7.3.3-005
 #[test]
 fn nothing_changes_before_the_thing_reports() {
-    let listed: BTreeSet<String> = cases()
+    let mut all = cases();
+    all.extend(provisional_cases());
+    let mut listed: BTreeSet<String> = all
         .iter()
         .flat_map(|(names, _)| names.iter().map(|s| s.to_string()))
         .collect();
+    listed.extend(PROVISIONAL_PARTS.iter().map(|s| s.to_string()));
     let defined = part_types();
     let missing: Vec<_> = defined.difference(&listed).collect();
     assert!(missing.is_empty(), "parts not checked: {missing:?}");
     let mut commands = 0;
     let mut writes = 0;
-    for (names, d) in cases() {
+    for (names, d) in all {
         let tally = check(d, &format!("{names:?}"));
         commands += tally.commands.len();
         writes += tally.writes.len();

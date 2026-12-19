@@ -37,9 +37,9 @@ pub mod feature {
     pub const CUME: u32 = 1 << 2;
     /// PeriodicEnergy.
     pub const PERE: u32 = 1 << 3;
-    /// ApparentEnergy: provisional, not supported.
+    /// ApparentEnergy: provisional, with the `provisional` feature only.
     pub const APPE: u32 = 1 << 4;
-    /// ReactiveEnergy: provisional, not supported.
+    /// ReactiveEnergy: provisional, with the `provisional` feature only.
     pub const REAE: u32 = 1 << 5;
 }
 
@@ -90,13 +90,13 @@ static FEATURES: [FeatureDef; 6] = [
         bit: 4,
         code: "APPE",
         name: "ApparentEnergy",
-        conformance: "P, O",
+        conformance: crate::device_types::provisional("P, O", "O"),
     },
     FeatureDef {
         bit: 5,
         code: "REAE",
         name: "ReactiveEnergy",
-        conformance: "P, O",
+        conformance: crate::device_types::provisional("P, O", "O"),
     },
 ];
 
@@ -109,8 +109,18 @@ static ENERGY_FIELDS: [Field; 7] = [
     f(2, "EndTimestamp", &END_TIMESTAMP, "desc"),
     f(3, "StartSystime", &t::SYSTIME_MS, "desc"),
     f(4, "EndSystime", &END_SYSTIME, "desc"),
-    f(5, "ApparentEnergy", &ENERGY_VALUE, "P, APPE"),
-    f(6, "ReactiveEnergy", &ENERGY_VALUE, "P, REAE"),
+    f(
+        5,
+        "ApparentEnergy",
+        &ENERGY_VALUE,
+        crate::device_types::provisional("P, APPE", "APPE"),
+    ),
+    f(
+        6,
+        "ReactiveEnergy",
+        &ENERGY_VALUE,
+        crate::device_types::provisional("P, REAE", "REAE"),
+    ),
 ];
 static ENERGY_STRUCT: StructDef = StructDef {
     name: "EnergyMeasurementStruct",
@@ -285,6 +295,12 @@ pub struct Energy {
     pub start_systime: Option<u64>,
     /// EndSystime.
     pub end_systime: Option<u64>,
+    /// ApparentEnergy, in mVAh: with that feature only.
+    #[cfg(feature = "provisional")]
+    pub apparent_energy: Option<i64>,
+    /// ReactiveEnergy, in mVARh: with that feature only.
+    #[cfg(feature = "provisional")]
+    pub reactive_energy: Option<i64>,
 }
 
 impl Energy {
@@ -302,12 +318,19 @@ impl Energy {
             .into_iter()
             .flatten(),
         );
+        #[cfg(feature = "provisional")]
+        v.extend(
+            [(5, self.apparent_energy), (6, self.reactive_energy)]
+                .into_iter()
+                .filter_map(|(n, x)| x.map(|x| ctx(n, Value::Signed(x)))),
+        );
         Value::Structure(v)
     }
 
     fn parse(v: &Value) -> Option<Self> {
         let m = members(v)?;
-        if m.keys().any(|k| *k > 4) {
+        let last = if cfg!(feature = "provisional") { 6 } else { 4 };
+        if m.keys().any(|k| *k > last) {
             return None;
         }
         let u = |n: u8| -> Option<Option<u64>> {
@@ -322,6 +345,10 @@ impl Energy {
             end_timestamp: ts(2)?,
             start_systime: u(3)?,
             end_systime: u(4)?,
+            #[cfg(feature = "provisional")]
+            apparent_energy: m.get(&5).map_or(Some(None), |v| int(v).map(Some))?,
+            #[cfg(feature = "provisional")]
+            reactive_energy: m.get(&6).map_or(Some(None), |v| int(v).map(Some))?,
         })
     }
 
@@ -329,7 +356,21 @@ impl Energy {
     /// 2.12.5.2): cumulative energy has no start; the end is in UTC, or
     /// in systime when UTC is unknown; a periodic start likewise, and not
     /// in UTC if the end is not; the end after the start.
-    fn valid(&self, cumulative: bool) -> bool {
+    fn valid(&self, cumulative: bool, _kinds: Kinds) -> bool {
+        // Each further energy is there exactly when its feature is, and
+        // in the same range as the active energy.
+        #[cfg(feature = "provisional")]
+        {
+            let fits = |on: bool, x: Option<i64>| match x {
+                Some(x) => on && (0..=LIMIT).contains(&x),
+                None => !on,
+            };
+            if !fits(_kinds.apparent, self.apparent_energy)
+                || !fits(_kinds.reactive, self.reactive_energy)
+            {
+                return false;
+            }
+        }
         let after = |s: Option<u64>, e: Option<u64>| match (s, e) {
             (Some(s), Some(e)) => e > s,
             _ => true,
@@ -350,9 +391,33 @@ impl Energy {
     }
 }
 
+/// The provisional further kinds of energy measured (App 2.12.4): with
+/// the `provisional` feature only; without it neither can be on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    /// ApparentEnergy.
+    pub apparent: bool,
+    /// ReactiveEnergy.
+    pub reactive: bool,
+}
+
+impl Kinds {
+    fn features(self) -> u32 {
+        let mut m = 0;
+        if self.apparent {
+            m |= feature::APPE;
+        }
+        if self.reactive {
+            m |= feature::REAE;
+        }
+        m
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ElectricalEnergy {
     config: Config,
+    kinds: Kinds,
     values: BTreeMap<u32, Value>,
     reset: Value,
     quiet: Quiet,
@@ -408,7 +473,7 @@ impl Part for ElectricalEnergy {
 
     fn instance_config(&self) -> InstanceConfig {
         let mut c = InstanceConfig {
-            feature_map: self.config.features(),
+            feature_map: self.config.features() | self.kinds.features(),
             ..Default::default()
         };
         if self.supports(attr::CUMULATIVE_ENERGY_RESET) {
@@ -422,6 +487,7 @@ impl Part for ElectricalEnergy {
         let ok = (c.imported || c.exported)
             && (c.cumulative || c.periodic)
             && (!c.reset || c.cumulative)
+            && (cfg!(feature = "provisional") || self.kinds == Kinds::default())
             && c.accuracy.measurement_type == measurement_type::ELECTRICAL_ENERGY
             && c.accuracy.valid();
         ok.then_some(()).ok_or(())
@@ -468,7 +534,7 @@ impl Part for ElectricalEnergy {
             Value::Null => None,
             v => {
                 let e = Energy::parse(v).ok_or(Status::INVALID_DATA_TYPE)?;
-                if !e.valid(cumulative) {
+                if !e.valid(cumulative, self.kinds) {
                     return Err(Status::CONSTRAINT_ERROR);
                 }
                 Some(e.value())
@@ -527,8 +593,16 @@ impl ElectricalEnergy {
 impl super::Device {
     /// With an Electrical Energy Measurement cluster (App 2.12).
     pub fn with_electrical_energy(self, config: Config) -> Self {
+        self.with_electrical_energy_kinds(config, Kinds::default())
+    }
+
+    /// With an Electrical Energy Measurement cluster that also measures
+    /// the further kinds of energy in `kinds`: provisional, and refused
+    /// when built without the `provisional` feature.
+    pub fn with_electrical_energy_kinds(self, config: Config, kinds: Kinds) -> Self {
         self.with_part(ElectricalEnergy {
             config,
+            kinds,
             values: BTreeMap::new(),
             reset: Value::Null,
             quiet: Quiet::default(),

@@ -82,6 +82,9 @@ pub struct ReceptionState {
     rule: CounterRule,
     max: u32,
     bitmap: u32,
+    /// `max` was given by message counter synchronization and has not
+    /// arrived yet.
+    max_unseen: bool,
 }
 
 impl ReceptionState {
@@ -95,6 +98,23 @@ impl ReceptionState {
             rule,
             max,
             bitmap: u32::MAX,
+            max_unseen: false,
+        }
+    }
+
+    /// The state of a group peer whose data counter MCSP has just given
+    /// (4.18.5): max_message_counter the Synchronized Counter and the
+    /// bitmap cleared, so that the counters in the window up to and
+    /// including it are each new once, and later ones are new. The
+    /// Synchronized Counter is the sender's last used value, usually the
+    /// counter of the very message that started the synchronization;
+    /// that message is therefore new too.
+    pub fn synchronized(synchronized: u32) -> Self {
+        Self {
+            rule: CounterRule::Group,
+            max: synchronized,
+            bitmap: 0,
+            max_unseen: true,
         }
     }
 
@@ -105,6 +125,7 @@ impl ReceptionState {
             rule: CounterRule::Unencrypted,
             max: counter,
             bitmap: u32::MAX,
+            max_unseen: false,
         }
     }
 
@@ -164,7 +185,9 @@ impl ReceptionState {
     fn check_window(&mut self, counter: u32) -> Option<bool> {
         let behind = self.max.wrapping_sub(counter);
         if behind == 0 {
-            return Some(true);
+            let first = self.max_unseen;
+            self.max_unseen = false;
+            return Some(!first);
         }
         if behind > MSG_COUNTER_WINDOW_SIZE {
             return None;
@@ -189,9 +212,13 @@ impl ReceptionState {
             } else {
                 self.bitmap << shift
             };
-            moved | 1 << (shift - 1)
+            // The old max counts as received, unless MCSP gave it and it
+            // never came.
+            let old = if self.max_unseen { 0 } else { 1 << (shift - 1) };
+            moved | old
         };
         self.max = counter;
+        self.max_unseen = false;
     }
 }
 

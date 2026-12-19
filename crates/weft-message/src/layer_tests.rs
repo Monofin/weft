@@ -952,3 +952,331 @@ fn every_candidate_key_is_tried() {
         ] if *t == to
     ));
 }
+
+// ----- message counter synchronization (4.18) --------------------------------
+
+const SENDER: u64 = 0x5E5E;
+const RECEIVER: u64 = 0x7E7E;
+
+/// A sender (port 1) and a receiver (port 2) of group 7 on fabric 1, the
+/// receiver's key cache-and-sync.
+fn mcsp_pair() -> (MessageLayer, MessageLayer, GroupKey) {
+    let mut a = layer(b"mcsp-a");
+    let mut b = layer(b"mcsp-b");
+    let k = gkey(1, 0x0101, 5, &[0x0007]);
+    let mut cs = k.clone();
+    cs.cache_and_sync = true;
+    a.set_group_keys(vec![k.clone()]);
+    a.set_group_node_ids([(1, SENDER)]);
+    a.set_group_data_counter(Some(0));
+    b.set_group_keys(vec![cs]);
+    b.set_group_node_ids([(1, RECEIVER)]);
+    (a, b, k)
+}
+
+fn send(a: &mut MessageLayer, k: &GroupKey, counter: u32, body: &[u8]) -> Vec<Transmit> {
+    a.send_group(k, SENDER, 0x0007, counter, msg(body, false), addr(99))
+        .unwrap();
+    drain(a)
+}
+
+/// Runs B's timers until its MsgCounterSyncReq goes out; that request.
+fn request_out(b: &mut MessageLayer, now: Instant) -> (Transmit, Instant) {
+    let at = b.poll_timeout().expect("a request waits");
+    assert!(at <= now + MSG_COUNTER_SYNC_REQ_JITTER, "{:?}", at - now);
+    b.handle_timeout(at);
+    let out = drain(b);
+    let [t] = &out[..] else { panic!("{out:?}") };
+    (t.clone(), at)
+}
+
+fn delivered(l: &mut MessageLayer) -> Vec<Vec<u8>> {
+    events(l)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::GroupMessage(g) => Some(g.payload),
+            _ => None,
+        })
+        .collect()
+}
+
+// A data message under a cache-and-sync key from an unknown sender is
+// held; after a random wait of at most MSG_COUNTER_SYNC_REQ_JITTER the
+// receiver sends a MsgCounterSyncReq to the sender's unicast address:
+// a group control message under the same key with S, DSIZ 1, P and C
+// set, Session Type 1, the key's Group Session ID, its own Node ID as
+// source and the sender as destination, a new exchange with I and R set
+// and no A, and an 8-byte challenge. The sender answers with its data
+// counter and the challenge; the receiver then takes the counter and
+// delivers the held message, and later ones by the usual counter rules.
+// req: CORE-4.18.3.1-001, CORE-4.18.3.1-002, CORE-4.18.3.1-003, CORE-4.18.3.2-001, CORE-4.18.3.2-002, CORE-4.18.3.2-003, CORE-4.18.4-003, CORE-4.18.5-001, CORE-4.18.5-002, CORE-4.18.5-003, CORE-4.18.5-004, CORE-4.18.5-005, CORE-4.18.5-006, CORE-4.18.5-007, CORE-4.18.5-008, CORE-4.18.5-009, CORE-4.18.5-010, CORE-4.18.5-011, CORE-4.18.5-012, CORE-4.18.5-013, CORE-4.18.5-014, CORE-4.18.5-017, CORE-4.18.5-018, CORE-4.18.5-019, CORE-4.18.5-020, CORE-4.18.5-037, CORE-4.18.6-001, CORE-4.18.6-002, CORE-4.18.6-003
+#[test]
+fn cache_and_sync_holds_the_message_until_mcsp() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    deliver(&mut b, 1, &send(&mut a, &k, 500, b"on"), t0);
+    assert!(delivered(&mut b).is_empty(), "held");
+    assert!(b.counter_sync_pending(1, SENDER));
+    let before = b.group_control_counter();
+    let (req, at) = request_out(&mut b, t0);
+    assert_eq!(req.to, addr(1), "to the sender's unicast address");
+    let fixed = FixedHeader::parse(&req.data).unwrap();
+    assert!(fixed.has_source());
+    assert_eq!(fixed.dsiz(), 1);
+    assert!(fixed.privacy() && fixed.control());
+    assert_eq!(fixed.session_type(), SessionType::Group);
+    assert_eq!(fixed.session_id, k.session_id);
+    let o = open(&req.data, &k.key, NonceSource::Header).expect("under the same key");
+    assert_eq!(o.header.source, Some(RECEIVER));
+    assert_eq!(o.header.destination, Destination::Node(SENDER));
+    // The Global Group Encrypted Control Message Counter, advanced.
+    assert_eq!(o.header.counter, before.wrapping_add(1));
+    assert_eq!(b.group_control_counter(), o.header.counter);
+    let (ph, n) = PayloadHeader::decode(&o.payload).unwrap();
+    assert!(ph.initiator && ph.reliable && ph.ack.is_none());
+    assert_eq!(ph.protocol, ProtocolId::SECURE_CHANNEL);
+    assert_eq!(ph.opcode, opcode::MSG_COUNTER_SYNC_REQ);
+    let challenge = o.payload[n..].to_vec();
+    assert_eq!(challenge.len(), 8);
+    // The sender answers.
+    deliver(&mut a, 2, std::slice::from_ref(&req), at);
+    let rsp = drain(&mut a);
+    let [r] = &rsp[..] else { panic!("{rsp:?}") };
+    assert_eq!(r.to, addr(2));
+    let ro = open(&r.data, &k.key, NonceSource::Header).unwrap();
+    assert!(ro.header.control);
+    assert_eq!(ro.header.destination, Destination::Node(RECEIVER));
+    let (rph, rn) = PayloadHeader::decode(&ro.payload).unwrap();
+    assert_eq!(rph.exchange_id, ph.exchange_id);
+    assert_eq!(&ro.payload[rn..rn + 4], &500u32.to_le_bytes());
+    assert_eq!(&ro.payload[rn + 4..], &challenge[..]);
+    deliver(&mut b, 1, &rsp, at);
+    assert_eq!(delivered(&mut b), vec![b"on".to_vec()]);
+    assert!(!b.counter_sync_pending(1, SENDER));
+    // Synchronized: no new request, later counters go through, replays
+    // do not.
+    deliver(&mut b, 1, &send(&mut a, &k, 501, b"next"), at);
+    assert_eq!(delivered(&mut b), vec![b"next".to_vec()]);
+    let replay = a.send_group(&k, SENDER, 7, 500, msg(b"on", false), addr(99));
+    assert!(replay.is_ok());
+    deliver(&mut b, 1, &drain(&mut a), at);
+    assert!(delivered(&mut b).is_empty());
+    assert!(b.poll_timeout().is_none());
+}
+
+// While a synchronization runs, more messages from the same peer under
+// the same key wait on it (one request only) and are processed in the
+// order they came once it completes.
+// req: CORE-4.18.4-004, CORE-4.18.5-043
+#[test]
+fn messages_waiting_on_mcsp_keep_their_order() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    // Sent 10, 11, 12; they arrive 10, 12, 11 and 11 again.
+    let m10 = send(&mut a, &k, 10, b"1");
+    let m11 = send(&mut a, &k, 11, b"2");
+    let m12 = send(&mut a, &k, 12, b"3");
+    let held: Vec<Transmit> = [&m10, &m12, &m11, &m11]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    deliver(&mut b, 1, &held, t0);
+    let (req, at) = request_out(&mut b, t0);
+    assert!(drain(&mut b).is_empty(), "one request");
+    deliver(&mut a, 2, &[req], at);
+    deliver(&mut b, 1, &drain(&mut a), at);
+    assert_eq!(
+        delivered(&mut b),
+        vec![b"1".to_vec(), b"3".to_vec(), b"2".to_vec()]
+    );
+}
+
+// A request unanswered for MSG_COUNTER_SYNC_TIMEOUT closes the
+// synchronization and discards what waited on it; a later message starts
+// a new one.
+// req: CORE-4.11.2-001, CORE-4.18.5-015, CORE-4.18.5-016
+#[test]
+fn an_unanswered_mcsp_request_times_out() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    deliver(&mut b, 1, &send(&mut a, &k, 40, b"x"), t0);
+    let (_, at) = request_out(&mut b, t0);
+    assert_eq!(b.poll_timeout(), Some(at + MSG_COUNTER_SYNC_TIMEOUT));
+    b.handle_timeout(at + MSG_COUNTER_SYNC_TIMEOUT - Duration::from_millis(1));
+    assert!(b.counter_sync_pending(1, SENDER));
+    b.handle_timeout(at + MSG_COUNTER_SYNC_TIMEOUT);
+    assert!(!b.counter_sync_pending(1, SENDER));
+    let ev = events(&mut b);
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::Dropped {
+                reason: DropReason::Unsynchronized,
+                ..
+            }
+        )),
+        "{ev:?}"
+    );
+    assert!(!ev.iter().any(|e| matches!(e, Event::GroupMessage(_))));
+    let later = at + Duration::from_secs(1);
+    deliver(&mut b, 1, &send(&mut a, &k, 41, b"y"), later);
+    assert!(b.counter_sync_pending(1, SENDER));
+}
+
+// If the peer table has filled while the request was out, the answer
+// cannot be kept: the held message is dropped as one from an untracked
+// source, and reported as an undelivered group message like any other.
+// req: CORE-4.16.1-003
+#[test]
+fn held_messages_are_dropped_and_reported_when_the_peer_cannot_be_tracked() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    // One data peer per fabric, and a trust-first key from someone else.
+    b.set_group_peer_limits(PeerLimits {
+        data_per_fabric: 1,
+        control_per_fabric: 2,
+    });
+    let other_key = gkey(1, 0x0202, 6, &[0x0008]);
+    let mut keys = b.group_keys.clone();
+    keys.push(other_key.clone());
+    b.set_group_keys(keys);
+    deliver(&mut b, 1, &send(&mut a, &k, 80, b"x"), t0);
+    let (req, at) = request_out(&mut b, t0);
+    let mut c = layer(b"mcsp-c");
+    c.set_group_keys(vec![other_key.clone()]);
+    c.send_group(&other_key, 0x0C0C, 0x0008, 5, msg(b"c", false), addr(99))
+        .unwrap();
+    deliver(&mut b, 3, &drain(&mut c), at);
+    assert_eq!(delivered(&mut b), vec![b"c".to_vec()], "the slot is taken");
+    deliver(&mut a, 2, &[req], at);
+    deliver(&mut b, 1, &drain(&mut a), at);
+    assert!(!b.counter_sync_pending(1, SENDER));
+    let ev = events(&mut b);
+    assert!(!ev.iter().any(|e| matches!(e, Event::GroupMessage(_))));
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        Event::Dropped {
+            reason: DropReason::UntrackedPeer,
+            ..
+        }
+    )));
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::GroupDropped(GroupDropped {
+                reason: GroupDropReason::GeneralError,
+                group: Some((1, 0x0007)),
+                ..
+            })
+        )),
+        "{ev:?}"
+    );
+}
+
+// A MsgCounterSyncRsp is taken only if it matches the request: a
+// synchronization in progress with its source, the request's exchange,
+// the challenge, and the Node IDs the other way round. Others are
+// ignored and the synchronization goes on.
+// req: CORE-4.18.5-038, CORE-4.18.5-039, CORE-4.18.5-040, CORE-4.18.5-041, CORE-4.18.5-042
+#[test]
+fn mismatched_mcsp_responses_are_ignored() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    deliver(&mut b, 1, &send(&mut a, &k, 70, b"x"), t0);
+    let (req, at) = request_out(&mut b, t0);
+    let o = open(&req.data, &k.key, NonceSource::Header).unwrap();
+    let (ph, n) = PayloadHeader::decode(&o.payload).unwrap();
+    let challenge: [u8; 8] = o.payload[n..].try_into().unwrap();
+    let mut counter = 900;
+    let mut rsp = |src: u64, dst: u64, exchange: u16, response: [u8; 8]| {
+        counter += 1;
+        let p = PayloadHeader {
+            initiator: false,
+            reliable: true,
+            ack: Some(o.header.counter),
+            opcode: opcode::MSG_COUNTER_SYNC_RSP,
+            exchange_id: exchange,
+            protocol: ProtocolId::SECURE_CHANNEL,
+        };
+        let mut plain = Vec::new();
+        p.encode(&mut plain);
+        plain.extend_from_slice(&70u32.to_le_bytes());
+        plain.extend_from_slice(&response);
+        let h = MessageHeader {
+            session_id: k.session_id,
+            session_type: SessionType::Group,
+            privacy: true,
+            control: true,
+            counter,
+            source: Some(src),
+            destination: Destination::Node(dst),
+        };
+        Transmit {
+            to: addr(2),
+            data: seal(&h, &plain, &k.key, src),
+        }
+    };
+    let bad = [
+        // Another source: no synchronization with it.
+        rsp(0x9999, RECEIVER, ph.exchange_id, challenge),
+        // Another exchange.
+        rsp(SENDER, RECEIVER, ph.exchange_id.wrapping_add(1), challenge),
+        // Another challenge.
+        rsp(SENDER, RECEIVER, ph.exchange_id, [0; 8]),
+        // Not to this node.
+        rsp(SENDER, 0x1234, ph.exchange_id, challenge),
+    ];
+    deliver(&mut b, 1, &bad, at);
+    assert!(delivered(&mut b).is_empty());
+    assert!(b.counter_sync_pending(1, SENDER));
+    deliver(
+        &mut b,
+        1,
+        &[rsp(SENDER, RECEIVER, ph.exchange_id, challenge)],
+        at,
+    );
+    assert_eq!(delivered(&mut b), vec![b"x".to_vec()]);
+}
+
+// The receiver of a MsgCounterSyncReq answers only one addressed to its
+// own Node ID, and only if it sends group messages.
+// req: CORE-4.18.5-020, CORE-4.18.5-021
+#[test]
+fn mcsp_requests_for_another_node_are_dropped() {
+    let t0 = Instant::now();
+    let (mut a, mut b, k) = mcsp_pair();
+    deliver(&mut b, 1, &send(&mut a, &k, 5, b"x"), t0);
+    let (req, at) = request_out(&mut b, t0);
+    // To a node with another Node ID on the fabric: discarded.
+    let mut c = layer(b"mcsp-c");
+    c.set_group_keys(vec![k.clone()]);
+    c.set_group_node_ids([(1, 0x4444)]);
+    c.set_group_data_counter(Some(3));
+    deliver(&mut c, 2, std::slice::from_ref(&req), at);
+    assert!(drain(&mut c).is_empty());
+    // A node that sends no group messages does not answer.
+    let mut d = layer(b"mcsp-d");
+    d.set_group_keys(vec![k.clone()]);
+    d.set_group_node_ids([(1, SENDER)]);
+    deliver(&mut d, 2, std::slice::from_ref(&req), at);
+    assert!(drain(&mut d).is_empty());
+    // The sender itself does.
+    deliver(&mut a, 2, &[req], at);
+    assert_eq!(drain(&mut a).len(), 1);
+}
+
+// Control messages and trust-first keys need no synchronization.
+// req: CORE-4.18.4-002
+#[test]
+fn trust_first_keys_need_no_mcsp() {
+    let t0 = Instant::now();
+    let mut a = layer(b"tf-a");
+    let mut b = layer(b"tf-b");
+    let k = gkey(1, 0x0101, 5, &[0x0007]);
+    b.set_group_keys(vec![k.clone()]);
+    b.set_group_node_ids([(1, RECEIVER)]);
+    deliver(&mut b, 1, &send(&mut a, &k, 9, b"now"), t0);
+    assert_eq!(delivered(&mut b), vec![b"now".to_vec()]);
+    assert!(b.poll_timeout().is_none());
+}

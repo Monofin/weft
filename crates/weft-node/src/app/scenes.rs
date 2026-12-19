@@ -807,6 +807,10 @@ impl Device {
             });
         }
         if let Some(l) = &self.level {
+            #[cfg(feature = "provisional")]
+            let frequency = l.frequency.map_or(0, |(_, f)| i128::from(f));
+            #[cfg(not(feature = "provisional"))]
+            let frequency = 0;
             v.push(FieldSet {
                 cluster: super::level::ID,
                 pairs: vec![
@@ -815,11 +819,12 @@ impl Device {
                         tag: 1,
                         value: l.level_at(now).map_or(0xFF, i128::from),
                     },
-                    // Not supported, so present but ignored (App 1.6.6.1).
+                    // Present but ignored without the Frequency feature
+                    // (App 1.6.6.1).
                     Pair {
                         attr: super::level::attr::CURRENT_FREQUENCY,
                         tag: 3,
-                        value: 0,
+                        value: frequency,
                     },
                 ],
             });
@@ -850,6 +855,8 @@ impl Device {
         };
         let on = value(super::on_off::ID, super::on_off::attr::ON_OFF).flatten();
         let level = value(super::level::ID, super::level::attr::CURRENT_LEVEL);
+        #[cfg(feature = "provisional")]
+        let frequency = value(super::level::ID, super::level::attr::CURRENT_FREQUENCY);
         // A null level is not a level MoveToLevel takes, so it is skipped
         // (App 1.6.6.1).
         if let (Some(Some(l)), Some(lv)) = (level, &self.level) {
@@ -860,6 +867,18 @@ impl Device {
                 transition_ms
             };
             self.level_move(to, ms, false, now);
+        }
+        // A frequency MoveToClosestFrequency would refuse, or the unknown
+        // 0, is ignored.
+        #[cfg(feature = "provisional")]
+        if let Some(Some(f)) = frequency
+            && let Ok(f) = u16::try_from(f)
+            && self
+                .level
+                .as_ref()
+                .is_some_and(|l| l.closest_frequency(f).is_some())
+        {
+            let _ = self.frequency_move(f, now);
         }
         if let (Some(set), Some(c)) = (
             sets.iter().find(|s| s.cluster == super::color::ID),

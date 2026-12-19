@@ -715,7 +715,12 @@ static PROVIDE_OFFER_FIELDS: [Field; 9] = [
     f(3, "OriginatingEndpointID", &t::ENDPOINT_NO, "O"),
     f(6, "ICEServers", &ICE_SERVERS, "O"),
     f(7, "ICETransportPolicy", &POLICY, "O"),
-    f(8, "MetadataEnabled", &t::BOOL, "METADATA"),
+    f(
+        8,
+        "MetadataEnabled",
+        &t::BOOL,
+        "METADATA & (WebRTCSessionID == NULL)",
+    ),
     f(10, "VideoStreams", &STREAM_IDS, "O"),
     f(11, "AudioStreams", &STREAM_IDS, "O"),
 ];
@@ -951,13 +956,34 @@ pub struct ProviderConfig {
     /// it is out of the camera's resources (App 11.5.6.1.10,
     /// 11.5.6.3.12).
     pub max_sessions: u16,
+    /// Metadata (provisional): a session may ask for AVMetadataStruct
+    /// metadata, which goes over a data channel named
+    /// [`METADATA_PROTOCOL`] (App 11.5.4.1).
+    #[cfg(feature = "provisional")]
+    pub metadata: bool,
 }
 
 impl ProviderConfig {
     /// A Provider serving up to `max_sessions` sessions at once.
     pub fn new(max_sessions: u16) -> Self {
-        Self { max_sessions }
+        Self {
+            max_sessions,
+            #[cfg(feature = "provisional")]
+            metadata: false,
+        }
     }
+}
+
+/// The protocol name of the data channel carrying a session's metadata
+/// (App 11.5.4.1), with the provisional Metadata feature.
+#[cfg(feature = "provisional")]
+pub const METADATA_PROTOCOL: &str = super::camera_av_stream::AV_METADATA_URN;
+
+/// Provider feature bits (App 11.5.4).
+pub mod provider_feature {
+    /// Metadata (METADATA), provisional.
+    #[cfg(feature = "provisional")]
+    pub const METADATA: u32 = 1 << 0;
 }
 
 /// The streams a new session asks for, checked against the Camera AV
@@ -1112,6 +1138,7 @@ impl Provider {
             return Err(s);
         }
         let policy = policy(fields, 5)?;
+        let metadata = self.metadata_enabled(fields, 6)?;
         let fabric = call.fabric.ok_or(Status::UNSUPPORTED_ACCESS)?;
         let id = self.allocate_id().ok_or(Status::RESOURCE_EXHAUSTED)?;
         let session = Session {
@@ -1120,7 +1147,7 @@ impl Provider {
             peer_node: call.writer.unwrap_or(0),
             peer_endpoint: endpoint,
             stream_usage: usage,
-            metadata: false,
+            metadata,
             video: video.unwrap_or_default(),
             audio: audio.unwrap_or_default(),
         };
@@ -1155,6 +1182,21 @@ impl Provider {
         ))
     }
 
+    /// MetadataEnabled of a new session: what the request asks with the
+    /// Metadata feature; off otherwise, the field not looked at.
+    fn metadata_enabled(&self, fields: &Value, tag: u8) -> Result<bool, Status> {
+        #[cfg(feature = "provisional")]
+        if self.config.metadata {
+            return match crate::fields::get(fields, tag) {
+                None => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(Status::INVALID_COMMAND),
+            };
+        }
+        let _ = (fields, tag);
+        Ok(false)
+    }
+
     fn provide_offer(
         &mut self,
         fields: &Value,
@@ -1167,6 +1209,7 @@ impl Provider {
         let sdp = sdp(fields)?;
         let servers = ice_servers(fields, 6)?;
         let policy = policy(fields, 7)?;
+        let metadata = self.metadata_enabled(fields, 8)?;
         let (session, renegotiation) = match id {
             Some(id) => {
                 let id = u16::try_from(id).map_err(|_| Status::NOT_FOUND)?;
@@ -1201,7 +1244,7 @@ impl Provider {
                     peer_node: call.writer.unwrap_or(0),
                     peer_endpoint: endpoint,
                     stream_usage: usage,
-                    metadata: false,
+                    metadata,
                     video: video.unwrap_or_default(),
                     audio: audio.unwrap_or_default(),
                 };
@@ -1321,7 +1364,15 @@ impl Part for Provider {
     }
 
     fn instance_config(&self) -> InstanceConfig {
-        InstanceConfig::default()
+        #[allow(unused_mut)]
+        let mut i = InstanceConfig::default();
+        // The provisional Metadata feature ("P, O"), offered as optional.
+        #[cfg(feature = "provisional")]
+        if self.config.metadata {
+            i.feature_map |= provider_feature::METADATA;
+            i.feature_conformance.insert("METADATA", "O");
+        }
+        i
     }
 
     /// At least one session, and a Camera AV Stream Management cluster
@@ -2643,5 +2694,73 @@ mod tests {
             sessions(&r.read(attr::CURRENT_SESSIONS, 0).unwrap()).len(),
             1
         );
+    }
+
+    // With the Metadata feature a session takes MetadataEnabled from
+    // SolicitOffer or ProvideOffer and shows it in CurrentSessions; the
+    // FeatureMap names the feature; the data channel protocol is the
+    // metadata URN. Without the feature the field is not looked at.
+    // req: APP-11.5.4.1-001, APP-11.5.6.1.7-001, APP-11.5.6.1.10-027
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn metadata_sessions() {
+        assert_eq!(METADATA_PROTOCOL, "urn:csa:matter:av-metadata");
+        let mut cfg = ProviderConfig::new(4);
+        cfg.metadata = true;
+        let mut p = Provider::new(cfg);
+        let ic = p.instance_config();
+        assert_eq!(ic.feature_map, provider_feature::METADATA);
+        assert_eq!(ic.feature_conformance.get("METADATA"), Some(&"O"));
+        let mut peers = peers(camera_av(), None);
+        let mut out = Out::default();
+        let a = call(1, NODE_A, 0);
+        let mut f = solicit(usage::LIVE_VIEW, Some(&[1]), None);
+        f.push(ctx(6, Value::Bool(true)));
+        run(&mut p, &mut peers, cmd::SOLICIT_OFFER, f, &a, &mut out);
+        let mut f = vec![
+            ctx(0, Value::Null),
+            ctx(1, Value::Utf8("v=0".into())),
+            ctx(2, u(usage::LIVE_VIEW.into())),
+            ctx(3, u(2)),
+            ctx(8, Value::Bool(true)),
+            ctx(10, ids(&[1])),
+        ];
+        run(
+            &mut p,
+            &mut peers,
+            cmd::PROVIDE_OFFER,
+            f.clone(),
+            &a,
+            &mut out,
+        );
+        let mut g = solicit(usage::LIVE_VIEW, Some(&[1]), None);
+        g.push(ctx(6, u(1)));
+        assert_eq!(
+            code(&run(
+                &mut p,
+                &mut peers,
+                cmd::SOLICIT_OFFER,
+                g,
+                &a,
+                &mut out
+            )),
+            Status::INVALID_COMMAND
+        );
+        let acts = provider_actions(&mut out);
+        assert!(acts.iter().all(|x| match x {
+            ProviderAction::Solicited { session, .. } | ProviderAction::Offered { session, .. } =>
+                session.metadata,
+            _ => true,
+        }));
+        let s = sessions(&p.read(attr::CURRENT_SESSIONS, 0).unwrap());
+        assert_eq!(s.len(), 2);
+        assert!(s.iter().all(|e| crate::fields::boolean(e, 6) == Some(true)));
+        // Without the feature: off, whatever is asked.
+        let mut q = Provider::new(ProviderConfig::new(4));
+        assert_eq!(q.instance_config().feature_map, 0);
+        f[1] = ctx(1, Value::Utf8("v=0".into()));
+        run(&mut q, &mut peers, cmd::PROVIDE_OFFER, f, &a, &mut out);
+        let s = sessions(&q.read(attr::CURRENT_SESSIONS, 0).unwrap());
+        assert_eq!(crate::fields::boolean(&s[0], 6), Some(false));
     }
 }

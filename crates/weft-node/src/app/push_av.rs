@@ -43,6 +43,9 @@ pub const REVISION: u16 = 2;
 pub mod feature {
     /// PerZoneSensitivity (PERZONESENS).
     pub const PER_ZONE_SENSITIVITY: u32 = 1 << 0;
+    /// Metadata (METADATA), provisional.
+    #[cfg(feature = "provisional")]
+    pub const METADATA: u32 = 1 << 1;
 }
 
 /// Attribute IDs (App 11.7.9).
@@ -95,6 +98,12 @@ pub const CONTAINER_CMAF: u8 = 0;
 pub const INGEST_CMAF: u8 = 0;
 /// CMAFInterfaceEnum Interface1 (App 11.7.7.7).
 pub const CMAF_INTERFACE_1: u8 = 0;
+/// CMAFInterfaceEnum Interface2DASH (App 11.7.7.7), provisional.
+#[cfg(feature = "provisional")]
+pub const CMAF_INTERFACE_2_DASH: u8 = 1;
+/// CMAFInterfaceEnum Interface2HLS (App 11.7.7.7), provisional.
+#[cfg(feature = "provisional")]
+pub const CMAF_INTERFACE_2_HLS: u8 = 2;
 /// The longest a CMAF session lasts, in milliseconds (App 11.7.1.6).
 pub const SESSION_MS: u64 = 5 * 60 * 1000;
 /// The motion sensitivity used when none is given and the endpoint has
@@ -186,6 +195,11 @@ pub struct CmafOptions {
     pub segment_duration: u16,
     /// ChunkDuration, in milliseconds; 0 for no chunks.
     pub chunk_duration: u16,
+    /// MetadataEnabled (provisional): AVMetadataStruct metadata tracks and
+    /// boxes may go into the segments; without it they SHALL NOT
+    /// (App 11.7.7.10.6).
+    #[cfg(feature = "provisional")]
+    pub metadata_enabled: bool,
 }
 
 impl CmafOptions {
@@ -199,6 +213,8 @@ impl CmafOptions {
             interface,
             segment_duration: Self::RECOMMENDED_SEGMENT_MS,
             chunk_duration: 0,
+            #[cfg(feature = "provisional")]
+            metadata_enabled: false,
         }
     }
 
@@ -213,6 +229,8 @@ impl CmafOptions {
             interface,
             segment_duration,
             chunk_duration: segment_duration / parts,
+            #[cfg(feature = "provisional")]
+            metadata_enabled: false,
         })
     }
 
@@ -371,6 +389,11 @@ pub enum Action {
         reason: Option<ActivationReason>,
         /// MaxPreRollLen, in milliseconds (0 for none).
         max_pre_roll_len: u16,
+        /// UserDefined metadata of a manual trigger (provisional Metadata
+        /// feature), for the UserDefined field of the recording's
+        /// AVMetadataStruct (App 11.2.6.14.4).
+        #[cfg(feature = "provisional")]
+        user_defined: Option<Vec<u8>>,
     },
     /// Stop uploading the recording: finish it (its last segment, the
     /// closing uploads of the container), or, when `cancel`, drop what is
@@ -415,6 +438,11 @@ pub struct Config {
     pub supported_formats: Vec<SupportedFormat>,
     /// The TLS endpoints the node can see.
     pub tls_endpoints: TlsEndpoints,
+    /// Metadata (provisional): CMAF uploads may carry AVMetadataStruct
+    /// metadata, per transport, and a manual trigger may give user
+    /// defined metadata for the recording (App 11.7.6.2).
+    #[cfg(feature = "provisional")]
+    pub metadata: bool,
 }
 
 impl Config {
@@ -428,6 +456,8 @@ impl Config {
                 ingest_method: INGEST_CMAF,
             }],
             tls_endpoints,
+            #[cfg(feature = "provisional")]
+            metadata: false,
         }
     }
 }
@@ -507,6 +537,486 @@ pub mod cmaf {
             n
         }
     }
+
+    /// What metadata tracks in CMAF segments use (App 11.7.7.10.6),
+    /// provisional: the codec type, the content type and the URI.
+    #[cfg(feature = "provisional")]
+    pub mod metadata {
+        /// The codec type of a metadata track.
+        pub const CODEC: &str = "urim";
+        /// The content type of a metadata track.
+        pub const CONTENT_TYPE: &str = "meta";
+        /// The URI naming AVMetadataStruct TLV content.
+        pub const URI: &str = crate::app::camera_av_stream::AV_METADATA_URN;
+    }
+
+    /// The Interface-2 uploads (App 11.7.1.8), provisional: the DASH
+    /// manifest or the HLS playlists of a session, and the order they go
+    /// up in among the segments.
+    ///
+    /// A [`Session`] says, step by step, which file goes up next and what
+    /// it holds; the application does the HTTP. The segment paths are
+    /// those of Interface-1 ([`super::segment_path`], [`super::init_path`]).
+    #[cfg(feature = "provisional")]
+    pub mod interface2 {
+        use std::fmt::Write as _;
+
+        use super::{FIRST_SEGMENT, init_path, segment_path, session_name};
+        use crate::app::push_av::{CMAF_INTERFACE_2_DASH, CMAF_INTERFACE_2_HLS};
+
+        /// The HTTP header carrying a HLS segment's duration.
+        pub const EXTINF_HEADER: &str = "X-EXTINF-duration";
+
+        /// Which of the two Interface-2 flavours a session uses.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Mode {
+            /// Interface2DASH.
+            Dash,
+            /// Interface2HLS.
+            Hls,
+        }
+
+        impl Mode {
+            /// The mode of a CMAFInterfaceEnum value; `None` for Interface-1.
+            pub fn from_interface(interface: u8) -> Option<Self> {
+                match interface {
+                    CMAF_INTERFACE_2_DASH => Some(Self::Dash),
+                    CMAF_INTERFACE_2_HLS => Some(Self::Hls),
+                    _ => None,
+                }
+            }
+        }
+
+        /// What a track carries.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Content {
+            /// Video, of this size in pixels.
+            Video {
+                /// Width.
+                width: u16,
+                /// Height.
+                height: u16,
+            },
+            /// Audio, at this sample rate.
+            Audio {
+                /// Samples per second.
+                sample_rate: u32,
+            },
+            /// Timed AVMetadataStruct metadata (DASH only: HLS has no
+            /// rendition type for it, so metadata goes there in boxes).
+            Metadata,
+        }
+
+        /// A track of the session.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Track {
+            /// The track_name: the stream's name.
+            pub name: String,
+            /// What it carries.
+            pub content: Content,
+            /// The RFC 6381 codecs string (ignored for metadata, which
+            /// uses its own codec type).
+            pub codecs: String,
+            /// The peak bit rate, bits per second.
+            pub bandwidth: u32,
+        }
+
+        /// A file to upload, relative to the publishing point.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Upload {
+            /// Its extended path.
+            pub path: String,
+            /// The manifest or playlist text; `None` for media the
+            /// application has (an init segment or a segment).
+            pub body: Option<String>,
+            /// Extra HTTP headers.
+            pub headers: Vec<(&'static str, String)>,
+        }
+
+        impl Upload {
+            fn file(path: String, body: String) -> Self {
+                Self {
+                    path,
+                    body: Some(body),
+                    headers: Vec::new(),
+                }
+            }
+
+            fn media(path: String) -> Self {
+                Self {
+                    path,
+                    body: None,
+                    headers: Vec::new(),
+                }
+            }
+        }
+
+        /// What went wrong in the order of a session's uploads.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum OrderError {
+            /// The first manifest or playlist has not finished uploading.
+            NotStarted,
+            /// No such track in the session.
+            NoTrack,
+            /// The track has not started, or has finished.
+            TrackNotRunning,
+            /// A HLS session cannot list a metadata track.
+            MetadataInHls,
+            /// A session needs a track.
+            NoTracks,
+            /// Timed metadata takes a single track.
+            MetadataTracks,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TrackState {
+            Waiting,
+            Running(Vec<u32>),
+            Done(Vec<u32>),
+        }
+
+        /// The uploads of one Interface-2 session, in their order.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct Session {
+            mode: Mode,
+            number: u64,
+            tracks: Vec<Track>,
+            state: Vec<TrackState>,
+            segment_ms: u16,
+            availability_start: String,
+            started: bool,
+        }
+
+        impl Session {
+            /// A session numbered `number` of these tracks, with
+            /// segments of `segment_ms` milliseconds; a DASH manifest
+            /// names `availability_start` (xs:dateTime, UTC) as its
+            /// availabilityStartTime.
+            pub fn new(
+                mode: Mode,
+                number: u64,
+                tracks: Vec<Track>,
+                segment_ms: u16,
+                availability_start: &str,
+            ) -> Result<Self, OrderError> {
+                if tracks.is_empty() {
+                    return Err(OrderError::NoTracks);
+                }
+                if mode == Mode::Hls && tracks.iter().any(|t| t.content == Content::Metadata) {
+                    return Err(OrderError::MetadataInHls);
+                }
+                if tracks
+                    .iter()
+                    .filter(|t| t.content == Content::Metadata)
+                    .count()
+                    > 1
+                {
+                    return Err(OrderError::MetadataTracks);
+                }
+                Ok(Self {
+                    mode,
+                    number,
+                    state: vec![TrackState::Waiting; tracks.len()],
+                    tracks,
+                    segment_ms,
+                    availability_start: availability_start.to_owned(),
+                    started: false,
+                })
+            }
+
+            /// The first upload of the session: the dynamic DASH
+            /// manifest, or the HLS multivariant playlist. No track goes
+            /// up before it has finished ([`Session::started`]).
+            pub fn first(&self) -> Upload {
+                match self.mode {
+                    Mode::Dash => Upload::file(self.manifest_path(), self.dash(None)),
+                    Mode::Hls => Upload::file(self.manifest_path(), self.multivariant()),
+                }
+            }
+
+            /// The first upload finished: the tracks may go.
+            pub fn started(&mut self) {
+                self.started = true;
+            }
+
+            /// The session's manifest (DASH) or multivariant playlist
+            /// (HLS) path.
+            pub fn manifest_path(&self) -> String {
+                let file = match self.mode {
+                    Mode::Dash => "index.mpd",
+                    Mode::Hls => "index.m3u8",
+                };
+                format!("{}/{file}", session_name(self.number))
+            }
+
+            /// A track starts: for HLS its initial media playlist, then
+            /// its init segment; for DASH its init segment.
+            pub fn start_track(&mut self, track: &str) -> Result<Vec<Upload>, OrderError> {
+                if !self.started {
+                    return Err(OrderError::NotStarted);
+                }
+                let i = self.index(track)?;
+                if self.state[i] != TrackState::Waiting {
+                    return Err(OrderError::TrackNotRunning);
+                }
+                self.state[i] = TrackState::Running(Vec::new());
+                let mut v = Vec::new();
+                if self.mode == Mode::Hls {
+                    v.push(Upload::file(
+                        self.media_playlist_path(track),
+                        self.media_playlist(i, &[]),
+                    ));
+                }
+                v.push(Upload::media(init_path(self.number, track)));
+                Ok(v)
+            }
+
+            /// The track's next segment, of `duration_ms` milliseconds;
+            /// a HLS segment carries its duration in a header.
+            pub fn segment(&mut self, track: &str, duration_ms: u32) -> Result<Upload, OrderError> {
+                let i = self.index(track)?;
+                let TrackState::Running(d) = &mut self.state[i] else {
+                    return Err(OrderError::TrackNotRunning);
+                };
+                let n = FIRST_SEGMENT.wrapping_add(d.len() as u16);
+                d.push(duration_ms);
+                let mut u = Upload::media(segment_path(self.number, track, n));
+                if self.mode == Mode::Hls {
+                    u.headers.push((EXTINF_HEADER, extinf(duration_ms)));
+                }
+                Ok(u)
+            }
+
+            /// The track's last segment finished uploading: for HLS its
+            /// final media playlist; for DASH, once every track is done,
+            /// the final static manifest.
+            pub fn finish_track(&mut self, track: &str) -> Result<Option<Upload>, OrderError> {
+                let i = self.index(track)?;
+                let TrackState::Running(d) = &mut self.state[i] else {
+                    return Err(OrderError::TrackNotRunning);
+                };
+                let d = std::mem::take(d);
+                self.state[i] = TrackState::Done(d.clone());
+                Ok(match self.mode {
+                    Mode::Hls => Some(Upload::file(
+                        self.media_playlist_path(track),
+                        self.media_playlist(i, &d),
+                    )),
+                    Mode::Dash => self.finished().then(|| {
+                        let all: Vec<Vec<u32>> = self
+                            .state
+                            .iter()
+                            .map(|s| match s {
+                                TrackState::Done(d) => d.clone(),
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        Upload::file(self.manifest_path(), self.dash(Some(&all)))
+                    }),
+                })
+            }
+
+            /// Whether every track is done.
+            pub fn finished(&self) -> bool {
+                self.state.iter().all(|s| matches!(s, TrackState::Done(_)))
+            }
+
+            fn index(&self, track: &str) -> Result<usize, OrderError> {
+                self.tracks
+                    .iter()
+                    .position(|t| t.name == track)
+                    .ok_or(OrderError::NoTrack)
+            }
+
+            fn media_playlist_path(&self, track: &str) -> String {
+                format!("{}/{track}/index.m3u8", session_name(self.number))
+            }
+
+            /// The DASH manifest: dynamic with a plain SegmentTemplate
+            /// while the session runs; static with a SegmentTimeline of
+            /// every segment's duration once `done` holds them.
+            fn dash(&self, done: Option<&[Vec<u32>]>) -> String {
+                let mut m = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+                let _ = write!(
+                    m,
+                    "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" \
+                     profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" \
+                     type=\"{}\" availabilityStartTime=\"{}\" minBufferTime=\"PT{}S\"",
+                    if done.is_some() { "static" } else { "dynamic" },
+                    self.availability_start,
+                    secs(u32::from(self.segment_ms)),
+                );
+                if let Some(d) = done {
+                    let longest = d.iter().map(|t| t.iter().sum::<u32>()).max().unwrap_or(0);
+                    let _ = write!(m, " mediaPresentationDuration=\"PT{}S\"", secs(longest));
+                }
+                m.push_str(">\n  <Period id=\"0\" start=\"PT0S\">\n");
+                for (i, t) in self.tracks.iter().enumerate() {
+                    let (kind, codecs) = match t.content {
+                        Content::Video { .. } => ("video", t.codecs.as_str()),
+                        Content::Audio { .. } => ("audio", t.codecs.as_str()),
+                        Content::Metadata => {
+                            (super::metadata::CONTENT_TYPE, super::metadata::CODEC)
+                        }
+                    };
+                    let _ = writeln!(
+                        m,
+                        "    <AdaptationSet id=\"{i}\" contentType=\"{kind}\" mimeType=\"{}\">",
+                        if t.content == Content::Metadata {
+                            "application/mp4"
+                        } else if kind == "video" {
+                            "video/mp4"
+                        } else {
+                            "audio/mp4"
+                        }
+                    );
+                    let _ = write!(
+                        m,
+                        "      <Representation id=\"{}\" codecs=\"{codecs}\" bandwidth=\"{}\"",
+                        t.name, t.bandwidth
+                    );
+                    match t.content {
+                        Content::Video { width, height } => {
+                            let _ = write!(m, " width=\"{width}\" height=\"{height}\"");
+                        }
+                        Content::Audio { sample_rate } => {
+                            let _ = write!(m, " audioSamplingRate=\"{sample_rate}\"");
+                        }
+                        Content::Metadata => {}
+                    }
+                    m.push_str(">\n");
+                    if t.content == Content::Metadata {
+                        let _ = writeln!(
+                            m,
+                            "        <Role schemeIdUri=\"{}\" value=\"metadata\"/>",
+                            super::metadata::URI
+                        );
+                    }
+                    let _ = write!(
+                        m,
+                        "        <SegmentTemplate timescale=\"1000\" startNumber=\"{FIRST_SEGMENT}\" \
+                         initialization=\"$RepresentationID$/$RepresentationID$.init\" \
+                         media=\"$RepresentationID$/segment_$Number$.m4s\""
+                    );
+                    match done {
+                        None => {
+                            let _ = writeln!(m, " duration=\"{}\"/>", self.segment_ms);
+                        }
+                        Some(d) => {
+                            m.push_str(">\n          <SegmentTimeline>\n");
+                            let mut at = 0u64;
+                            for dur in &d[i] {
+                                let _ = writeln!(m, "            <S t=\"{at}\" d=\"{dur}\"/>");
+                                at += u64::from(*dur);
+                            }
+                            m.push_str(
+                                "          </SegmentTimeline>\n        </SegmentTemplate>\n",
+                            );
+                        }
+                    }
+                    m.push_str("      </Representation>\n    </AdaptationSet>\n");
+                }
+                m.push_str("  </Period>\n</MPD>\n");
+                m
+            }
+
+            /// The HLS multivariant playlist: an EXT-X-MEDIA line for each
+            /// audio track, an EXT-X-STREAM-INF entry for each video
+            /// track (an audio-only session lists its audio as the
+            /// variants).
+            fn multivariant(&self) -> String {
+                let mut m =
+                    String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+                let video = self
+                    .tracks
+                    .iter()
+                    .any(|t| matches!(t.content, Content::Video { .. }));
+                let audio: Vec<&Track> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| matches!(t.content, Content::Audio { .. }))
+                    .collect();
+                if video {
+                    for (k, a) in audio.iter().enumerate() {
+                        let _ = writeln!(
+                            m,
+                            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"{0}\",DEFAULT={1},\
+                             AUTOSELECT=YES,URI=\"{0}/index.m3u8\"",
+                            a.name,
+                            if k == 0 { "YES" } else { "NO" }
+                        );
+                    }
+                }
+                let audio_codecs = audio.first().map(|a| a.codecs.clone());
+                for t in &self.tracks {
+                    match t.content {
+                        Content::Video { width, height } => {
+                            let mut codecs = t.codecs.clone();
+                            if let Some(a) = &audio_codecs {
+                                codecs = format!("{codecs},{a}");
+                            }
+                            let _ = write!(
+                                m,
+                                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codecs}\",\
+                                 RESOLUTION={width}x{height}",
+                                t.bandwidth + audio.first().map_or(0, |a| a.bandwidth)
+                            );
+                            if audio_codecs.is_some() {
+                                m.push_str(",AUDIO=\"audio\"");
+                            }
+                            let _ = writeln!(m, "\n{}/index.m3u8", t.name);
+                        }
+                        Content::Audio { .. } if !video => {
+                            let _ = writeln!(
+                                m,
+                                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"\n{}/index.m3u8",
+                                t.bandwidth, t.codecs, t.name
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                m
+            }
+
+            /// A track's media playlist: with no segments, the initial
+            /// one (an EVENT playlist and nothing more); with them, the
+            /// final one listing each and ending the list.
+            fn media_playlist(&self, i: usize, segments: &[u32]) -> String {
+                let t = &self.tracks[i];
+                let target = segments
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(u32::from(self.segment_ms))
+                    .div_ceil(1000);
+                let mut m = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n\
+                     #EXT-X-MEDIA-SEQUENCE:{FIRST_SEGMENT}\n#EXT-X-PLAYLIST-TYPE:EVENT\n\
+                     #EXT-X-MAP:URI=\"{}.init\"\n",
+                    t.name
+                );
+                if segments.is_empty() {
+                    return m;
+                }
+                for (k, d) in segments.iter().enumerate() {
+                    let n = FIRST_SEGMENT.wrapping_add(k as u16);
+                    let _ = writeln!(m, "#EXTINF:{},\nsegment_{n}.m4s", extinf(*d));
+                }
+                m.push_str("#EXT-X-ENDLIST\n");
+                m
+            }
+        }
+
+        /// A duration in milliseconds as decimal seconds, five places.
+        pub fn extinf(duration_ms: u32) -> String {
+            format!("{}.{:03}00", duration_ms / 1000, duration_ms % 1000)
+        }
+
+        fn secs(ms: u32) -> String {
+            format!("{}.{:03}", ms / 1000, ms % 1000)
+        }
+    }
 }
 
 // ----- definitions ------------------------------------------------------------
@@ -545,7 +1055,14 @@ static REASON_VALUES: [EnumValue; 4] = [
     ev(3, "DoorbellPressed", "M"),
 ];
 static ACTIVATION_REASON: DataType = enum8(&REASON_VALUES);
+#[cfg(not(feature = "provisional"))]
 static INTERFACE_VALUES: [EnumValue; 1] = [ev(0, "Interface1", "M")];
+#[cfg(feature = "provisional")]
+static INTERFACE_VALUES: [EnumValue; 3] = [
+    ev(0, "Interface1", "M"),
+    ev(1, "Interface2DASH", "P, M"),
+    ev(2, "Interface2HLS", "P, M"),
+];
 static CMAF_INTERFACE: DataType = enum8(&INTERFACE_VALUES);
 
 static FORMAT_FIELDS: [Field; 2] = [
@@ -605,7 +1122,7 @@ static CMAF_FIELDS: [Field; 4] = [
     f(0, "CMAFInterface", &CMAF_INTERFACE, "M"),
     f(1, "SegmentDuration", &SEGMENT_DURATION, "M"),
     f(2, "ChunkDuration", &t::UINT16, "M"),
-    f(7, "MetadataEnabled", &t::BOOL, "METADATA"),
+    f(7, "MetadataEnabled", &t::BOOL, "[METADATA]"),
 ];
 static CMAF_STRUCT: StructDef = StructDef {
     name: "CMAFContainerOptionsStruct",
@@ -754,7 +1271,7 @@ static TRIGGER_FIELDS_CMD: [Field; 4] = [
     f(0, "ConnectionID", &CONNECTION_ID, "M"),
     f(1, "ActivationReason", &ACTIVATION_REASON, "M"),
     f(2, "TimeControl", &TIME_CONTROL, "O"),
-    f(3, "UserDefined", &USER_DEFINED, "METADATA"),
+    f(3, "UserDefined", &USER_DEFINED, "[METADATA]"),
 ];
 static FIND_FIELDS: [Field; 1] = [f(0, "ConnectionID", &CONNECTION_ID_X, "M")];
 static FIND_RESPONSE_FIELDS: [Field; 1] = [f(0, "TransportConfigurations", &CONFIGURATIONS, "M")];
@@ -978,14 +1495,17 @@ impl TransportOptions {
         }
         let mut container = vec![ctx(0, u(self.container.container_type))];
         if let Some(c) = &self.container.cmaf {
-            container.push(ctx(
-                1,
-                Value::Structure(vec![
-                    ctx(0, u(c.interface)),
-                    ctx(1, u(c.segment_duration)),
-                    ctx(2, u(c.chunk_duration)),
-                ]),
-            ));
+            #[allow(unused_mut)]
+            let mut m = vec![
+                ctx(0, u(c.interface)),
+                ctx(1, u(c.segment_duration)),
+                ctx(2, u(c.chunk_duration)),
+            ];
+            #[cfg(feature = "provisional")]
+            if c.metadata_enabled {
+                m.push(ctx(7, Value::Bool(true)));
+            }
+            container.push(ctx(1, Value::Structure(m)));
         }
         let mut m = vec![
             ctx(0, u(self.stream_usage)),
@@ -1043,6 +1563,12 @@ impl TransportOptions {
                 interface: get_u(o, 0)?,
                 segment_duration: get_u(o, 1)?,
                 chunk_duration: get_u(o, 2)?,
+                #[cfg(feature = "provisional")]
+                metadata_enabled: match crate::fields::get(o, 7) {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return None,
+                },
             }),
             None => None,
         };
@@ -1123,6 +1649,9 @@ struct Window {
     motion: bool,
     /// Whether the BlindDuration follows.
     blind: bool,
+    /// UserDefined metadata a manual trigger gave (provisional Metadata
+    /// feature); kept across the recording's CMAF sessions.
+    user_defined: Option<Vec<u8>>,
 }
 
 impl Window {
@@ -1301,7 +1830,11 @@ impl PushAv {
         let cmaf = match (o.container.container_type, &o.container.cmaf) {
             (CONTAINER_CMAF, None) => return Err(Status::INVALID_COMMAND.into()),
             (CONTAINER_CMAF, Some(c)) => {
-                if c.chunk_duration > c.segment_duration / 2 {
+                if c.chunk_duration > c.segment_duration / 2
+                    || INTERFACE_VALUES
+                        .iter()
+                        .all(|v| v.value != u16::from(c.interface))
+                {
                     return Err(Status::CONSTRAINT_ERROR.into());
                 }
                 Some(c)
@@ -1494,6 +2027,13 @@ impl PushAv {
                 z.sensitivity = None;
             }
         }
+        // MetadataEnabled exists with the Metadata feature only.
+        #[cfg(feature = "provisional")]
+        if !self.config.metadata
+            && let Some(c) = o.container.cmaf.as_mut()
+        {
+            c.metadata_enabled = false;
+        }
         Ok(o)
     }
 
@@ -1560,12 +2100,14 @@ impl PushAv {
 
     /// Starts a recording of connection `i`: a new CMAF session but for
     /// the first, the Begin event (App 11.7.1.6, 11.7.11.1).
+    #[allow(clippy::too_many_arguments)]
     fn begin(
         &mut self,
         i: usize,
         trigger: TriggerType,
         reason: Option<ActivationReason>,
         control: Option<TimeControl>,
+        user_defined: Option<Vec<u8>>,
         now: u64,
         out: &mut Out,
     ) {
@@ -1585,6 +2127,10 @@ impl PushAv {
             previous: None,
             motion,
             blind: reason.is_none() && trigger == TriggerType::Motion,
+            #[cfg(feature = "provisional")]
+            user_defined: user_defined.clone(),
+            #[cfg(not(feature = "provisional"))]
+            user_defined,
         });
         let (id, n) = (c.id, c.session_number);
         let pre_roll = c.options.trigger.max_pre_roll_len.unwrap_or(0);
@@ -1612,6 +2158,8 @@ impl PushAv {
                 trigger,
                 reason,
                 max_pre_roll_len: pre_roll,
+                #[cfg(feature = "provisional")]
+                user_defined,
             },
         );
     }
@@ -1703,7 +2251,7 @@ impl PushAv {
                         && c.options.trigger.trigger_type == TriggerType::Continuous
                         && !c.transmitting()
                     {
-                        self.begin(i, TriggerType::Continuous, None, None, call.now, out);
+                        self.begin(i, TriggerType::Continuous, None, None, None, call.now, out);
                     }
                 }
             }
@@ -1730,6 +2278,18 @@ impl PushAv {
             Some(t) => Some(TimeControl::decode(t).ok_or(Status::INVALID_COMMAND)?),
             None => None,
         };
+        // UserDefined exists with the Metadata feature only; without it
+        // the field is not looked at.
+        #[cfg(feature = "provisional")]
+        let user_defined = match crate::fields::get(fields, 3) {
+            Some(_) if !self.config.metadata => None,
+            Some(Value::Bytes(b)) if b.len() <= 256 => Some(b.clone()),
+            Some(Value::Bytes(_)) => return Err(Status::CONSTRAINT_ERROR.into()),
+            Some(_) => return Err(Status::INVALID_COMMAND.into()),
+            None => None,
+        };
+        #[cfg(not(feature = "provisional"))]
+        let user_defined = None;
         if !self.utc_known {
             return Err(Fail::Code(code::INVALID_TIME));
         }
@@ -1762,6 +2322,7 @@ impl PushAv {
             TriggerType::Command,
             Some(reason),
             control,
+            user_defined,
             call.now,
             out,
         );
@@ -1839,7 +2400,7 @@ impl PushAv {
                         continue;
                     }
                     let control = self.connections[i].options.trigger.motion_time_control;
-                    self.begin(i, TriggerType::Motion, None, control, now, out);
+                    self.begin(i, TriggerType::Motion, None, control, None, now, out);
                 }
             }
         }
@@ -1913,7 +2474,7 @@ impl PushAv {
                 continue;
             };
             self.connections[i].run = Run::Idle;
-            self.begin(i, w.trigger, w.reason, w.control, now, out);
+            self.begin(i, w.trigger, w.reason, w.control, w.user_defined, now, out);
         }
     }
 }
@@ -1933,6 +2494,12 @@ impl Part for PushAv {
         let mut i = InstanceConfig::default();
         if self.per_zone() {
             i.feature_map |= feature::PER_ZONE_SENSITIVITY;
+        }
+        // The provisional Metadata feature ("P, O"), offered as optional.
+        #[cfg(feature = "provisional")]
+        if self.config.metadata {
+            i.feature_map |= feature::METADATA;
+            i.feature_conformance.insert("METADATA", "O");
         }
         i
     }
@@ -2059,7 +2626,7 @@ impl Part for PushAv {
                         let started = w.started;
                         let detected = w.detected;
                         let previous = w.previous;
-                        self.begin(i, w.trigger, w.reason, w.control, now, out);
+                        self.begin(i, w.trigger, w.reason, w.control, w.user_defined, now, out);
                         if let Run::Transmitting(n) = &mut self.connections[i].run {
                             n.started = started;
                             n.detected = detected;
@@ -2092,7 +2659,7 @@ impl Part for PushAv {
                 && !self.av.blocks(c.options.stream_usage)
                 && self.utc_known
             {
-                self.begin(i, TriggerType::Continuous, None, None, now, out);
+                self.begin(i, TriggerType::Continuous, None, None, None, now, out);
             }
         }
     }
@@ -2142,6 +2709,9 @@ impl Part for PushAv {
                                     if let Some(r) = w.reason {
                                         m.push(ctx(2, u(r as u8)));
                                     }
+                                    if let Some(b) = &w.user_defined {
+                                        m.push(ctx(3, Value::Bytes(b.clone())));
+                                    }
                                     Value::Structure(m)
                                 }
                                 _ => Value::Null,
@@ -2187,6 +2757,10 @@ impl Part for PushAv {
                     previous: None,
                     motion: false,
                     blind: false,
+                    user_defined: match crate::fields::get(w, 3) {
+                        Some(Value::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    },
                 }),
                 _ => Run::Idle,
             };
@@ -2296,6 +2870,8 @@ mod tests {
                     interface: CMAF_INTERFACE_1,
                     segment_duration: 4000,
                     chunk_duration: 0,
+                    #[cfg(feature = "provisional")]
+                    metadata_enabled: false,
                 }),
             },
             expiry_time: None,
@@ -3489,5 +4065,258 @@ mod tests {
             panic!("{a:?}")
         };
         assert_eq!(tr.options.container.cmaf.as_ref().unwrap().chunk(), None);
+    }
+
+    // With the Metadata feature the cluster offers Interface-2 DASH and
+    // HLS and the MetadataEnabled option; a transport keeps the option
+    // only when the feature is on, and an interface value beyond the
+    // enumeration is refused.
+    // req: APP-11.7.6.2-001, APP-11.7.7.10.6-001
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn metadata_option_and_interface_2() {
+        let mut o = opts(TriggerType::Continuous);
+        let c = o.container.cmaf.as_mut().unwrap();
+        c.interface = CMAF_INTERFACE_2_HLS;
+        c.metadata_enabled = true;
+        // Feature off: the option is dropped, the interface accepted.
+        let mut t = T::new(None);
+        assert_eq!(t.p.instance_config().feature_map & feature::METADATA, 0);
+        assert_eq!(code(&t.allocate(&o, F1)), plain(Status::SUCCESS));
+        let c = t.p.connections[0].options.container.cmaf.clone().unwrap();
+        assert!(!c.metadata_enabled);
+        assert_eq!(c.interface, CMAF_INTERFACE_2_HLS);
+        // Feature on: kept, and encoded back as field 7.
+        let mut cfg = Config::new(tls());
+        cfg.metadata = true;
+        let mut m = T::new(None);
+        m.p = PushAv::new(cfg);
+        m.p.utc_known = true;
+        m.look(0);
+        let ic = m.p.instance_config();
+        assert_ne!(ic.feature_map & feature::METADATA, 0);
+        assert_eq!(ic.feature_conformance.get("METADATA"), Some(&"O"));
+        assert_eq!(code(&m.allocate(&o, F1)), plain(Status::SUCCESS));
+        let kept = m.p.connections[0].options.clone();
+        assert!(kept.container.cmaf.as_ref().unwrap().metadata_enabled);
+        assert_eq!(TransportOptions::decode(&kept.encode()), Some(kept));
+        // An unknown interface.
+        let mut bad = o.clone();
+        bad.container.cmaf.as_mut().unwrap().interface = 3;
+        assert_eq!(code(&m.allocate(&bad, F1)), plain(Status::CONSTRAINT_ERROR));
+        assert!(DEF.check().is_empty(), "{:?}", DEF.check());
+    }
+
+    // A manual trigger's UserDefined metadata, with the Metadata
+    // feature, goes to the application with the recording and stays
+    // with it into the next CMAF session; without the feature it is not
+    // looked at.
+    // req: APP-11.7.10.1.2-021, APP-11.7.6.2-001
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn manual_trigger_user_defined() {
+        let user = |t: &mut T| -> Vec<Option<Vec<u8>>> {
+            t.actions()
+                .into_iter()
+                .filter_map(|a| match a {
+                    Action::Start { user_defined, .. } => Some(user_defined),
+                    _ => None,
+                })
+                .collect()
+        };
+        let fields = |id: u8, ud: Value| {
+            vec![
+                ctx(0, u(id)),
+                ctx(1, u(ActivationReason::UserInitiated as u8)),
+                ctx(2, control(400, 0, 400, 0).encode()),
+                ctx(3, ud),
+            ]
+        };
+        let mut cfg = Config::new(tls());
+        cfg.metadata = true;
+        let mut t = T::new(None);
+        t.p = PushAv::new(cfg);
+        t.p.utc_known = true;
+        t.look(0);
+        t.allocate(&opts(TriggerType::Command), F1);
+        t.status(None, true, F1, 0);
+        t.actions();
+        let too_long = Value::Bytes(vec![0; 257]);
+        let r = t.invoke(cmd::MANUALLY_TRIGGER_TRANSPORT, fields(0, too_long), F1, 0);
+        assert_eq!(code(&r), plain(Status::CONSTRAINT_ERROR));
+        let r = t.invoke(
+            cmd::MANUALLY_TRIGGER_TRANSPORT,
+            fields(0, Value::Bytes(b"tag".to_vec())),
+            F1,
+            0,
+        );
+        assert_eq!(code(&r), plain(Status::SUCCESS));
+        assert_eq!(user(&mut t), vec![Some(b"tag".to_vec())]);
+        // The next five-minute session carries it on.
+        t.tick(SESSION_MS);
+        assert_eq!(user(&mut t), vec![Some(b"tag".to_vec())]);
+        // It survives a restart of the recording.
+        let saved = t.p.save().unwrap();
+        let mut r2 = PushAv::new(Config::new(tls()));
+        r2.restore(&saved).unwrap();
+        let Run::Transmitting(w) = &r2.connections[0].run else {
+            panic!("not transmitting");
+        };
+        assert_eq!(w.user_defined.as_deref(), Some(&b"tag"[..]));
+        // Without the feature the field is ignored.
+        let mut n = T::new(None);
+        n.allocate(&opts(TriggerType::Command), F1);
+        n.status(None, true, F1, 0);
+        n.actions();
+        let r = n.invoke(
+            cmd::MANUALLY_TRIGGER_TRANSPORT,
+            fields(0, Value::Bytes(b"tag".to_vec())),
+            F1,
+            0,
+        );
+        assert_eq!(code(&r), plain(Status::SUCCESS));
+        assert_eq!(user(&mut n), vec![None]);
+    }
+
+    // The Interface-2 DASH order: the dynamic manifest first, tracks
+    // only after it, init segments then the segments in order, and once
+    // the last track ends the static manifest with a timeline of every
+    // segment; metadata tracks carry the urim codec and meta type.
+    // req: APP-11.7.1.1.3-015, APP-11.7.1.1.3-016, APP-11.7.1.1.3-017, APP-11.7.1.1.3-018, APP-11.7.1.1.3-019, APP-11.7.1.1.3-020, APP-11.7.1.1.3-021, APP-11.7.7.10.6-002, APP-11.7.7.10.6-003
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn interface_2_dash() {
+        use cmaf::interface2::{Content, Mode, OrderError, Session, Track};
+        let tracks = vec![
+            Track {
+                name: "video".into(),
+                content: Content::Video {
+                    width: 1280,
+                    height: 720,
+                },
+                codecs: "avc1.64001f".into(),
+                bandwidth: 2_000_000,
+            },
+            Track {
+                name: "meta".into(),
+                content: Content::Metadata,
+                codecs: String::new(),
+                bandwidth: 1000,
+            },
+        ];
+        assert_eq!(
+            Mode::from_interface(CMAF_INTERFACE_2_DASH),
+            Some(Mode::Dash)
+        );
+        assert_eq!(Mode::from_interface(CMAF_INTERFACE_1), None);
+        let mut two = tracks.clone();
+        two.push(two[1].clone());
+        assert_eq!(
+            Session::new(Mode::Dash, 3, two, 4000, "").err(),
+            Some(OrderError::MetadataTracks)
+        );
+        let mut s = Session::new(Mode::Dash, 3, tracks, 4000, "2026-01-01T00:00:00Z").unwrap();
+        let first = s.first();
+        assert_eq!(first.path, "session_3/index.mpd");
+        let body = first.body.unwrap();
+        assert!(body.contains("type=\"dynamic\""));
+        assert!(body.contains("<SegmentTemplate") && !body.contains("SegmentTimeline"));
+        assert!(body.contains("codecs=\"urim\"") && body.contains("contentType=\"meta\""));
+        assert!(body.contains(cmaf::metadata::URI));
+        assert_eq!(s.start_track("video"), Err(OrderError::NotStarted));
+        s.started();
+        let v = s.start_track("video").unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].path, "session_3/video/video.init");
+        assert_eq!(s.start_track("other"), Err(OrderError::NoTrack));
+        s.start_track("meta").unwrap();
+        assert_eq!(
+            s.segment("video", 4000).unwrap().path,
+            "session_3/video/segment_1001.m4s"
+        );
+        let u = s.segment("video", 3500).unwrap();
+        assert_eq!(u.path, "session_3/video/segment_1002.m4s");
+        assert!(u.headers.is_empty());
+        s.segment("meta", 7500).unwrap();
+        assert_eq!(s.finish_track("video"), Ok(None));
+        assert_eq!(s.segment("video", 1), Err(OrderError::TrackNotRunning));
+        let last = s.finish_track("meta").unwrap().unwrap();
+        assert_eq!(last.path, "session_3/index.mpd");
+        let body = last.body.unwrap();
+        assert!(body.contains("type=\"static\""));
+        assert!(body.contains("<S t=\"0\" d=\"4000\"/>"));
+        assert!(body.contains("<S t=\"4000\" d=\"3500\"/>"));
+        assert!(body.contains("<S t=\"0\" d=\"7500\"/>"));
+        assert!(s.finished());
+    }
+
+    // The Interface-2 HLS order: the multivariant playlist first, then
+    // per track an initial EVENT media playlist without segments, the
+    // init segment, the segments with their duration header, and a final
+    // playlist listing each segment and ending the list.
+    // req: APP-11.7.1.1.3-022, APP-11.7.1.1.3-023, APP-11.7.1.1.3-024, APP-11.7.1.1.3-025, APP-11.7.1.1.3-026, APP-11.7.1.1.3-027, APP-11.7.1.1.3-028
+    #[cfg(feature = "provisional")]
+    #[test]
+    fn interface_2_hls() {
+        use cmaf::interface2::{Content, EXTINF_HEADER, Mode, OrderError, Session, Track};
+        let video = Track {
+            name: "video1".into(),
+            content: Content::Video {
+                width: 640,
+                height: 480,
+            },
+            codecs: "avc1.64001f".into(),
+            bandwidth: 1_000_000,
+        };
+        let audio = Track {
+            name: "audio1".into(),
+            content: Content::Audio {
+                sample_rate: 48_000,
+            },
+            codecs: "mp4a.40.2".into(),
+            bandwidth: 64_000,
+        };
+        let meta = Track {
+            name: "m".into(),
+            content: Content::Metadata,
+            codecs: String::new(),
+            bandwidth: 0,
+        };
+        assert_eq!(
+            Session::new(Mode::Hls, 1, vec![meta], 4000, "").err(),
+            Some(OrderError::MetadataInHls)
+        );
+        let mut s = Session::new(Mode::Hls, 1, vec![video, audio], 4000, "").unwrap();
+        let first = s.first();
+        assert_eq!(first.path, "session_1/index.m3u8");
+        let body = first.body.unwrap();
+        let tracks = body
+            .lines()
+            .filter(|l| l.contains("EXT-X-MEDIA") || l.contains("EXT-X-STREAM-INF"))
+            .count();
+        assert_eq!(tracks, 2);
+        assert_eq!(s.start_track("video1"), Err(OrderError::NotStarted));
+        s.started();
+        let v = s.start_track("video1").unwrap();
+        assert_eq!(v[0].path, "session_1/video1/index.m3u8");
+        let initial = v[0].body.clone().unwrap();
+        assert!(initial.contains("#EXT-X-PLAYLIST-TYPE:EVENT"));
+        assert!(!initial.contains("#EXT-X-ENDLIST") && !initial.contains("#EXTINF"));
+        assert!(!initial.contains(".m4s"));
+        assert_eq!(v[1].path, "session_1/video1/video1.init");
+        let seg = s.segment("video1", 4000).unwrap();
+        assert_eq!(seg.headers, vec![(EXTINF_HEADER, "4.00000".to_string())]);
+        let seg = s.segment("video1", 1234).unwrap();
+        assert_eq!(seg.headers[0].1, "1.23400");
+        let fin = s.finish_track("video1").unwrap().unwrap();
+        assert_eq!(fin.path, "session_1/video1/index.m3u8");
+        let body = fin.body.unwrap();
+        assert!(body.contains("#EXTINF:4.00000,\nsegment_1001.m4s"));
+        assert!(body.contains("#EXTINF:1.23400,\nsegment_1002.m4s"));
+        assert_eq!(body.lines().last(), Some("#EXT-X-ENDLIST"));
+        assert!(!s.finished());
+        s.start_track("audio1").unwrap();
+        s.finish_track("audio1").unwrap();
+        assert!(s.finished());
     }
 }

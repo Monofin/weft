@@ -33,6 +33,9 @@ const METER: u32 = 0x0514;
 const UTILITY_METER: u32 = 0x0511;
 const SENSOR: u32 = 0x0510;
 /// Commodity Tariff Chronology, Commodity.
+/// Commodity Metering: an Electrical Meter needs it with the provisional
+/// cargo feature (DEV 14.8.4).
+const METERING: u32 = 0x0B07;
 const CHRONOLOGY: u8 = 0x0B;
 const COMMODITY: u8 = 0x0D;
 
@@ -48,6 +51,15 @@ fn def(id: u32) -> &'static ClusterDef {
         commands: &[],
         events: &[],
     }))
+}
+
+/// An Electrical Meter's clusters beside its tariff's.
+fn meter_clusters() -> Vec<u32> {
+    let mut v = vec![cp::ID, epm::ID, eem::ID];
+    if cfg!(feature = "provisional") {
+        v.push(METERING);
+    }
+    v
 }
 
 fn plain(id: u32) -> Cluster {
@@ -220,7 +232,7 @@ fn electrical_meters() {
     let mut model = with_root(true);
     let tags = [(CHRONOLOGY, 0), (COMMODITY, 0)];
     let meter = || {
-        let mut m = endpoint(&[METER, TARIFF], &[cp::ID, epm::ID, eem::ID], &tags);
+        let mut m = endpoint(&[METER, TARIFF], &meter_clusters(), &tags);
         m.conditions.insert("ActiveTariff".into());
         m
     };
@@ -228,12 +240,13 @@ fn electrical_meters() {
     assert!(check_in(&model, 1, &meter()).is_empty());
     let mut bare = endpoint(&[METER], &[cp::ID], &tags);
     bare.conditions.insert("ActiveTariff".into());
-    assert_eq!(
-        check_in(&model, 1, &bare),
-        vec![missing(METER, epm::ID), missing(METER, eem::ID)]
-    );
+    let mut lacking = vec![missing(METER, epm::ID), missing(METER, eem::ID)];
+    if cfg!(feature = "provisional") {
+        lacking.insert(0, missing(METER, METERING));
+    }
+    assert_eq!(check_in(&model, 1, &bare), lacking);
     // A superset of the tariff: the tariff's tags apply.
-    let mut untagged = endpoint(&[METER], &[cp::ID, epm::ID, eem::ID], &[(CHRONOLOGY, 0)]);
+    let mut untagged = endpoint(&[METER], &meter_clusters(), &[(CHRONOLOGY, 0)]);
     untagged.conditions.insert("ActiveTariff".into());
     assert_eq!(
         check_in(&model, 1, &untagged),
@@ -316,6 +329,8 @@ fn exposed_meters() {
             100,
         ))
         .with_electrical_energy(eem::Config::imported(1 << 40, 100));
+    #[cfg(feature = "provisional")]
+    let d = d.with_commodity_metering();
     let (_, clusters) = w.node.device(d).unwrap();
     let mut e = Endpoint {
         device_types: vec![(METER, 1), (TARIFF, 1)],

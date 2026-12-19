@@ -105,6 +105,17 @@ pub struct DeviceTypeDef {
     pub elements: &'static [ElementReq],
 }
 
+/// A conformance with the provisional mark (P): as written without the
+/// `provisional` cargo feature, so the element is never required; with
+/// it, `served`, the conformance the element has once implemented.
+pub(crate) const fn provisional(marked: &'static str, served: &'static str) -> &'static str {
+    if cfg!(feature = "provisional") {
+        served
+    } else {
+        marked
+    }
+}
+
 const fn s(id: u32, conformance: &'static str) -> ClusterReq {
     ClusterReq {
         id,
@@ -662,7 +673,7 @@ pub static ELECTRICAL_METER: DeviceTypeDef = simple(
         TARIFF_CLUSTERS[0],
         TARIFF_CLUSTERS[1],
         TARIFF_CLUSTERS[2],
-        s(0x0B07, "P, M"),
+        s(0x0B07, provisional("P, M", "M")),
         s(0x0090, "M"),
         s(0x0091, "M"),
     ],
@@ -1245,7 +1256,7 @@ pub static TEMPERATURE_CONTROLLED_CABINET: DeviceTypeDef = simple(
         s(0x0052, "[Cooler]"),
         s(0x0049, "[Heater]"),
         s(0x0048, "[Heater]"),
-        s(0x0064, "P, O"),
+        s(0x0064, provisional("P, O", "O")),
     ],
     &[
         attribute(0x0052, "StartUpMode", "X"),
@@ -1413,7 +1424,8 @@ pub static ROOM_AIR_CONDITIONER: DeviceTypeDef = simple(
 );
 
 /// Basic Video Player (DEV 10.2), with the PhysicalInputs condition.
-/// Content Control is provisional and so never required.
+/// Content Control is provisional: never required, and listed only with
+/// the `provisional` feature.
 pub static BASIC_VIDEO_PLAYER: DeviceTypeDef = simple(
     0x0028,
     "Basic Video Player",
@@ -1430,6 +1442,7 @@ pub static BASIC_VIDEO_PLAYER: DeviceTypeDef = simple(
         s(0x0508, "O"),
         s(0x0509, "M"),
         s(0x050B, "O"),
+        #[cfg(feature = "provisional")]
         s(0x050F, "P, [Rev >= v2]"),
     ],
     &[],
@@ -1456,6 +1469,7 @@ pub static CASTING_VIDEO_PLAYER: DeviceTypeDef = simple(
         s(0x050B, "O"),
         s(0x050C, "ContentAppPlatform"),
         s(0x050E, "O"),
+        #[cfg(feature = "provisional")]
         s(0x050F, "P, [Rev >= v2]"),
     ],
     &[feature(0x050C, "ApplicationPlatform", "M")],
@@ -1513,6 +1527,7 @@ pub static CASTING_VIDEO_CLIENT: DeviceTypeDef = simple(
         c(0x050C, "O"),
         c(0x050D, "M"),
         c(0x050E, "O"),
+        #[cfg(feature = "provisional")]
         c(0x050F, "P, O"),
         s(0x0510, "O"),
     ],
@@ -1539,6 +1554,7 @@ pub static VIDEO_REMOTE_CONTROL: DeviceTypeDef = simple(
         c(0x050B, "O"),
         c(0x050C, "O"),
         c(0x050E, "O"),
+        #[cfg(feature = "provisional")]
         c(0x050F, "P, O"),
     ],
     &[],

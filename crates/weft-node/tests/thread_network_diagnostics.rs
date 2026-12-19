@@ -158,8 +158,10 @@ fn diagnostics_start_empty() {
     for id in 0x00..=0x3E {
         assert!(list_.contains(&id), "{id:#x}");
     }
-    // ExtAddress and Rloc16 are provisional.
-    assert!(!list_.contains(&0x3F) && !list_.contains(&0x40));
+    // ExtAddress and Rloc16 are provisional: there only with the feature.
+    let provisional = cfg!(feature = "provisional");
+    assert_eq!(list_.contains(&0x3F), provisional);
+    assert_eq!(list_.contains(&0x40), provisional);
     assert_eq!(ids(t.rd(ACCEPTED_COMMANDS)), vec![0]);
     for a in [
         attr::CHANNEL,

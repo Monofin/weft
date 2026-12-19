@@ -1,5 +1,5 @@
 //! Microwave Oven Control (App 8.13) with its Operational State cluster,
-//! end to end. The Microwave Oven Mode cluster is not on these endpoints.
+//! end to end; the last tests add the Microwave Oven Mode cluster.
 
 mod support;
 
@@ -408,4 +408,77 @@ fn a_following_device() {
     assert_eq!(t.mw(attr::COOK_TIME), u(45));
     assert!(!t.report(mw::ID, attr::COOK_TIME, u(601)));
     assert!(!t.report(mw::ID, attr::POWER_SETTING, u(15)));
+}
+
+/// An oven with its Microwave Oven Mode cluster: Normal (1) and Defrost
+/// (2).
+fn oven_with_modes(c: Config) -> Device {
+    use weft_node::app::mode_base::{self as mb, ModeOption, microwave_oven::tag};
+    let modes = mb::Config::new(vec![
+        ModeOption::new("Normal", 1, &[tag::NORMAL]),
+        ModeOption::new("Defrost", 2, &[tag::DEFROST]),
+    ]);
+    oven(c).with_mode(&mb::MICROWAVE_OVEN, modes)
+}
+
+const MODE: u32 = 0x005E;
+const CURRENT_MODE: u32 = 0x0001;
+
+// Microwave Oven Mode has no ChangeToMode, so SetCookingParameters puts
+// CookMode into its CurrentMode itself; without CookMode, the Normal
+// mode. A mode not in SupportedModes is a CONSTRAINT_ERROR.
+// req: APP-8.13.6.2.1-001, APP-8.13.6.2.1-002, APP-8.13.6.2.1-003, APP-8.13.6.2.6-004, APP-8.13.6.2.6-005
+#[test]
+fn cook_mode_sets_the_microwave_oven_mode() {
+    let mut t = setup(oven_with_modes(Config::new(3600)));
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(1));
+    assert_eq!(t.set(vec![field(0, u(2))]), Status::SUCCESS);
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(2));
+    let effects: Vec<Effect> =
+        t.w.node
+            .take_effects()
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect();
+    assert!(effects.contains(&Effect::Mode {
+        cluster: MODE,
+        mode: 2
+    }));
+    assert_eq!(t.set(vec![field(0, u(7))]), Status::CONSTRAINT_ERROR);
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(2));
+    assert_eq!(t.set(vec![field(1, u(60))]), Status::SUCCESS);
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(1));
+    assert_eq!(t.mw(attr::COOK_TIME), u(60));
+}
+
+// On a device that follows its thing the mode, like the other settings,
+// goes to the thing and changes once the thing reports it.
+// req: APP-8.13.6.2.1-001
+#[test]
+fn cook_mode_on_a_following_device() {
+    let mut t = setup(oven_with_modes(Config::new(3600)).following_reports());
+    let (a, c, n) = (t.a, t.c, t.n);
+    let _ = t.w.start_invoke_at(
+        a,
+        c,
+        n,
+        mw::ID,
+        cmd::SET_COOKING_PARAMETERS,
+        Value::Structure(vec![field(0, u(2))]),
+        None,
+    );
+    let cmds = t.w.node.take_commands();
+    assert_eq!(cmds.len(), 1);
+    let command = cmds[0].1.clone();
+    assert!(command.effects.contains(&Effect::Mode {
+        cluster: MODE,
+        mode: 2
+    }));
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(1));
+    assert!(t.report(MODE, CURRENT_MODE, u(2)));
+    let now = t.w.now;
+    t.w.node
+        .complete_command(command.ticket, Ok(()), now)
+        .unwrap();
+    assert_eq!(t.rd(MODE, CURRENT_MODE), u(2));
 }

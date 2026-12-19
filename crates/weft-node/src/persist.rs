@@ -169,6 +169,13 @@ impl NodeCore {
             c(9, Value::Utf8(self.unique_id.clone())),
         ];
         m.push(c(11, self.groups.to_value()));
+        if let Some(v) = self.group_control_counter {
+            m.push(c(50, Value::Unsigned(v.into())));
+        }
+        #[cfg(feature = "provisional")]
+        if let Some(r) = &self.network_recovery {
+            m.push(c(51, Value::Bytes(r.identifier.to_vec())));
+        }
         let d = &self.diagnostics;
         m.push(c(
             12,
@@ -297,6 +304,16 @@ impl NodeCore {
         let unique_id = m.string(9)?;
         if let Some(g) = m.get(11) {
             self.groups.restore(g)?;
+        }
+        if m.get(50).is_some() {
+            self.group_control_counter = Some(m.small(50)?);
+        }
+        // The RecoveryIdentifier stays as it was until a factory reset.
+        #[cfg(feature = "provisional")]
+        if let (Some(r), Some(Value::Bytes(b))) = (&mut self.network_recovery, m.get(51))
+            && let Ok(id) = <[u8; 8]>::try_from(b.as_slice())
+        {
+            r.identifier = id;
         }
         if let Some(v) = m.get(12) {
             let d = Fields::of(v)?;

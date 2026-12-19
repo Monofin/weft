@@ -426,7 +426,7 @@ static FEATURES: [FeatureDef; 10] = [
         bit: 9,
         code: "TEVT",
         name: "Events",
-        conformance: "P, O",
+        conformance: crate::device_types::provisional("P, O", "O"),
     },
     FeatureDef {
         bit: 10,
@@ -1137,8 +1137,116 @@ static COMMANDS: [CommandDef; 8] = [
     atomic::response_def("PRES | MSCH"),
 ];
 
-/// The cluster definition (App 4.3). TEVT is provisional and its events
-/// are not defined.
+#[cfg(feature = "provisional")]
+static SYSTEM_MODE_FIELDS: [Field; 2] = [
+    f(0, "PreviousSystemMode", &SYSTEM_MODE_DESC, "O"),
+    f(1, "CurrentSystemMode", &SYSTEM_MODE_DESC, "M"),
+];
+#[cfg(feature = "provisional")]
+static LOCAL_TEMPERATURE_FIELDS: [Field; 1] =
+    [f(0, "CurrentLocalTemperature", &TEMPERATURE_X, "M")];
+#[cfg(feature = "provisional")]
+static OCCUPANCY_FIELDS: [Field; 2] = [
+    f(0, "PreviousOccupancy", &OCCUPANCY_MAP, "O"),
+    f(1, "CurrentOccupancy", &OCCUPANCY_MAP, "M"),
+];
+#[cfg(feature = "provisional")]
+static SETPOINT_FIELDS: [Field; 4] = [
+    f(0, "SystemMode", &SYSTEM_MODE_DESC, "M"),
+    f(1, "Occupancy", &OCCUPANCY_MAP, "OCC"),
+    f(2, "PreviousSetpoint", &t::TEMPERATURE, "O"),
+    f(3, "CurrentSetpoint", &t::TEMPERATURE, "M"),
+];
+#[cfg(feature = "provisional")]
+static RUNNING_MODE_FIELDS: [Field; 2] = [
+    f(0, "PreviousRunningMode", &RUNNING_MODE, "O"),
+    f(1, "CurrentRunningMode", &RUNNING_MODE, "M"),
+];
+#[cfg(feature = "provisional")]
+static RUNNING_STATE_FIELDS: [Field; 2] = [
+    f(0, "PreviousRunningState", &RELAY_MAP, "O"),
+    f(1, "CurrentRunningState", &RELAY_MAP, "M"),
+];
+#[cfg(feature = "provisional")]
+static PRESET_CHANGE_FIELDS: [Field; 2] = [
+    f(0, "PreviousPresetHandle", &HANDLE_X, "O"),
+    f(1, "CurrentPresetHandle", &HANDLE_X, "M"),
+];
+#[cfg(feature = "provisional")]
+static SCHEDULE_CHANGE_FIELDS: [Field; 2] = [
+    f(0, "PreviousScheduleHandle", &HANDLE_X, "O"),
+    f(1, "CurrentScheduleHandle", &HANDLE_X, "M"),
+];
+#[cfg(feature = "provisional")]
+static EVENTS: [weft_im::model::cluster::EventDef; 8] = {
+    use super::thermostat_events::event as e;
+    use crate::clusters::basic_information::event_def;
+    use weft_im::ib::Priority::Info;
+    [
+        event_def(
+            e::SYSTEM_MODE_CHANGE,
+            "SystemModeChange",
+            Info,
+            &SYSTEM_MODE_FIELDS,
+            "TEVT",
+        ),
+        event_def(
+            e::LOCAL_TEMPERATURE_CHANGE,
+            "LocalTemperatureChange",
+            Info,
+            &LOCAL_TEMPERATURE_FIELDS,
+            "TEVT & !LTNE",
+        ),
+        event_def(
+            e::OCCUPANCY_CHANGE,
+            "OccupancyChange",
+            Info,
+            &OCCUPANCY_FIELDS,
+            "TEVT & OCC",
+        ),
+        event_def(
+            e::SETPOINT_CHANGE,
+            "SetpointChange",
+            Info,
+            &SETPOINT_FIELDS,
+            "TEVT",
+        ),
+        event_def(
+            e::RUNNING_STATE_CHANGE,
+            "RunningStateChange",
+            Info,
+            &RUNNING_STATE_FIELDS,
+            "TEVT",
+        ),
+        event_def(
+            e::RUNNING_MODE_CHANGE,
+            "RunningModeChange",
+            Info,
+            &RUNNING_MODE_FIELDS,
+            "TEVT & AUTO",
+        ),
+        event_def(
+            e::ACTIVE_SCHEDULE_CHANGE,
+            "ActiveScheduleChange",
+            Info,
+            &SCHEDULE_CHANGE_FIELDS,
+            "TEVT & MSCH",
+        ),
+        event_def(
+            e::ACTIVE_PRESET_CHANGE,
+            "ActivePresetChange",
+            Info,
+            &PRESET_CHANGE_FIELDS,
+            "TEVT & PRES",
+        ),
+    ]
+};
+#[cfg(not(feature = "provisional"))]
+static EVENTS: [weft_im::model::cluster::EventDef; 0] = [];
+
+/// The cluster definition (App 4.3). The Events feature (TEVT) and its
+/// events are provisional: offered with the `provisional` cargo feature
+/// only.
 pub static DEF: ClusterDef = ClusterDef {
     id: ID,
     name: "Thermostat",
@@ -1148,7 +1256,7 @@ pub static DEF: ClusterDef = ClusterDef {
     features: &FEATURES,
     attributes: &ATTRIBUTES,
     commands: &COMMANDS,
-    events: &[],
+    events: &EVENTS,
 };
 
 /// The optional attributes a thermostat may have. PICoolingDemand, PIHeatingDemand and
@@ -1318,6 +1426,9 @@ pub(crate) struct State {
 pub(crate) struct Thermostat {
     states: atomic::States,
     s: State,
+    /// What the Events feature's events were last generated from.
+    #[cfg(feature = "provisional")]
+    events: super::thermostat_events::Events,
 }
 
 /// What a change was made by, for SetpointChangeSource.
@@ -3035,10 +3146,79 @@ impl State {
 
 impl Thermostat {
     pub(crate) fn new(config: Config) -> Self {
+        // With Events and Auto, ThermostatRunningMode is mandatory.
+        #[cfg(feature = "provisional")]
+        let config = {
+            let mut config = config;
+            let both = feature::TEVT | feature::AUTO;
+            if config.features & both == both {
+                config.attributes.insert(attr::THERMOSTAT_RUNNING_MODE);
+            }
+            config
+        };
         Self {
             states: atomic::States::default(),
             s: State::new(config),
+            #[cfg(feature = "provisional")]
+            events: Default::default(),
         }
+    }
+
+    /// A Thermostat Suggestion the thermostat makes of its own accord,
+    /// from what an Ambient Context Sensing server tells it (DEV 9.1.6):
+    /// taken as AddThermostatSuggestion takes a client's, so that it is
+    /// weighed with the other suggestions. Answers the UniqueID, or the
+    /// status the command would.
+    #[cfg(feature = "provisional")]
+    pub(crate) fn suggest(
+        &mut self,
+        preset: &[u8],
+        effective: Option<u32>,
+        minutes: u16,
+        now: u64,
+        out: &mut Out,
+    ) -> Result<u8, Status> {
+        if !self.s.has(feature::TSUGGEST) {
+            return Err(Status::UNSUPPORTED_COMMAND);
+        }
+        // The field's constraint, which the engine checks for a client.
+        if !(30..=1440).contains(&minutes) {
+            return Err(Status::CONSTRAINT_ERROR);
+        }
+        let mut f = vec![ctx(0, Value::Bytes(preset.to_vec()))];
+        f.extend(effective.map(|t| ctx(1, Value::Unsigned(t.into()))));
+        f.push(ctx(2, Value::Unsigned(minutes.into())));
+        let call = Call {
+            now,
+            fabric: None,
+            group: false,
+            writer: None,
+            granted: Default::default(),
+            fail_safe: None,
+            completing: false,
+        };
+        match self.invoke(
+            cmd::ADD_THERMOSTAT_SUGGESTION,
+            &Value::Structure(f),
+            &call,
+            out,
+        ) {
+            Invoked::Response(_, v) => crate::fields::uint(&v, 0)
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or(Status::FAILURE),
+            Invoked::Status(s) => Err(s.status),
+            Invoked::Deferred => Err(Status::FAILURE),
+        }
+    }
+
+    /// Generates the Events feature's events for what changed since the
+    /// last look.
+    #[cfg(feature = "provisional")]
+    pub(crate) fn observe_events(&mut self, now: u64, out: &mut Out) {
+        let features = self.s.config.features;
+        let mut events = std::mem::take(&mut self.events);
+        events.observe(features, |a| self.read(a, None).ok(), now, out);
+        self.events = events;
     }
 
     pub(crate) fn instance_config(&self) -> InstanceConfig {
@@ -3063,7 +3243,7 @@ impl Thermostat {
         let c = &self.s.config;
         let has = |f| c.features & f != 0;
         let mut ok = has(feature::HEAT) || has(feature::COOL);
-        ok &= !has(feature::SB) && !has(feature::TEVT);
+        ok &= !has(feature::SB) && (cfg!(feature = "provisional") || !has(feature::TEVT));
         ok &= !has(feature::AUTO) || (has(feature::HEAT) && has(feature::COOL));
         ok &= !has(feature::TSUGGEST) || has(feature::PRES);
         ok &= c.abs_heat.0 <= c.abs_heat.1 && c.abs_cool.0 <= c.abs_cool.1;
@@ -3265,6 +3445,8 @@ impl Thermostat {
             self.s.hold_until,
             self.s.suggestion_due,
             self.s.schedule_due,
+            #[cfg(feature = "provisional")]
+            self.events.next_due(),
         ]
         .into_iter()
         .flatten()
@@ -3303,6 +3485,11 @@ impl Thermostat {
     }
 
     pub(crate) fn restore(&mut self, saved: &Value) {
+        // What was restored is what stands: no change to tell of.
+        #[cfg(feature = "provisional")]
+        {
+            self.events = Default::default();
+        }
         self.s.restore(saved);
     }
 

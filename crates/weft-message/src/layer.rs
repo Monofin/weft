@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 use weft_crypto::{Drbg, SymmetricKey};
 
 use crate::counter::{CounterRule, OutgoingCounter, ReceptionState};
-use crate::group::{GroupKey, PeerCounter, PeerLimits, PeerTable};
+use crate::group::{
+    GroupKey, MAX_MESSAGES_AWAITING_SYNC, MSG_COUNTER_SYNC_REQ_JITTER, MSG_COUNTER_SYNC_TIMEOUT,
+    PeerCounter, PeerLimits, PeerTable,
+};
 use crate::header::{
     Destination, FixedHeader, FrameError, MessageHeader, PayloadHeader, SessionType,
 };
@@ -344,6 +347,10 @@ pub enum DropReason {
     IllegalReliabilityFlags,
     /// A duplicate (CORE-4.6.5-001, CORE-4.12.2.2-006).
     Duplicate,
+    /// A group data message under a cache-and-sync key from a peer whose
+    /// counter is unknown, discarded because its synchronization (4.18.5)
+    /// timed out or because too many already wait on it.
+    Unsynchronized,
     /// An unsolicited message the exchange layer does not take
     /// (4.10.5.2), including unregistered protocols (CORE-4.10.3.1-001).
     Unsolicited,
@@ -507,6 +514,35 @@ impl core::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// The context of a message counter synchronization this node started
+/// (4.18.6): fabric, peer, role (always initiator here), the key and its
+/// Group Session ID, the peer's address, and the messages waiting on it.
+#[derive(Debug)]
+struct CounterSync {
+    fabric: u8,
+    peer: u64,
+    /// This node's Node ID on the fabric.
+    local: u64,
+    key: GroupKey,
+    to: SocketAddr,
+    exchange_id: u16,
+    challenge: [u8; 8],
+    /// When the request goes out, until it has.
+    send_at: Option<Instant>,
+    /// When the synchronization gives up, once the request is out.
+    expires: Option<Instant>,
+    /// The messages waiting, with their counters, in arrival order.
+    waiting: Vec<(u32, GroupReceived)>,
+}
+
+impl CounterSync {
+    fn deadline(&self) -> Instant {
+        self.send_at
+            .or(self.expires)
+            .expect("a synchronization is waiting to send or for its answer")
+    }
+}
+
 /// The message layer of one node.
 pub struct MessageLayer {
     drbg: Drbg,
@@ -522,6 +558,16 @@ pub struct MessageLayer {
     events: VecDeque<Event>,
     group_keys: Vec<GroupKey>,
     group_peers: PeerTable,
+    /// The node's Node ID on each fabric, for the group control messages
+    /// it sends to one peer (MCSP).
+    group_node_ids: HashMap<u8, u64>,
+    /// The Global Group Encrypted Control Message Counter (4.6.1.3).
+    group_control: OutgoingCounter,
+    /// The Global Group Encrypted Data Message Counter of a node that
+    /// sends group messages: with it, MsgCounterSyncReqs are answered.
+    group_data_counter: Option<u32>,
+    /// Message counter synchronizations in progress (4.18.5, 4.18.6).
+    counter_syncs: Vec<CounterSync>,
     /// Added to every retransmission timeout: an intermittently connected
     /// sender's fast polling interval (CORE-4.12.2.1-005).
     ack_wait_extra: Duration,
@@ -538,6 +584,7 @@ impl MessageLayer {
     /// (CORE-4.10.2-002).
     pub fn new(mut drbg: Drbg) -> Self {
         let unencrypted_counter = OutgoingCounter::new(&mut drbg);
+        let group_control = OutgoingCounter::new(&mut drbg);
         let mut b = [0u8; 2];
         drbg.generate(&mut b, &[]);
         Self {
@@ -554,6 +601,10 @@ impl MessageLayer {
             events: VecDeque::new(),
             group_keys: Vec::new(),
             group_peers: PeerTable::new(PeerLimits::default()),
+            group_node_ids: HashMap::new(),
+            group_control,
+            group_data_counter: None,
+            counter_syncs: Vec::new(),
             connections: HashMap::new(),
             stream: VecDeque::new(),
             max_tcp_message: DEFAULT_MAX_TCP_MESSAGE_SIZE,
@@ -834,9 +885,46 @@ impl MessageLayer {
         self.group_keys = keys;
     }
 
-    /// Forgets the group peers of a fabric that has gone.
+    /// Forgets the group peers of a fabric that has gone, and its
+    /// synchronizations.
     pub fn remove_group_fabric(&mut self, fabric_index: u8) {
         self.group_peers.remove_fabric(fabric_index);
+        self.counter_syncs.retain(|s| s.fabric != fabric_index);
+        self.group_node_ids.remove(&fabric_index);
+    }
+
+    /// The node's Node ID on each fabric: the source of the group control
+    /// messages it sends to a single peer (MCSP, 4.18.5).
+    pub fn set_group_node_ids(&mut self, ids: impl IntoIterator<Item = (u8, u64)>) {
+        self.group_node_ids = ids.into_iter().collect();
+    }
+
+    /// The Global Group Encrypted Control Message Counter: the last value
+    /// used. The owner persists it so that it never goes back (4.6.1.3).
+    pub fn group_control_counter(&self) -> u32 {
+        self.group_control.current()
+    }
+
+    /// Continues the Global Group Encrypted Control Message Counter from a
+    /// stored value.
+    pub fn set_group_control_counter(&mut self, value: u32) {
+        self.group_control = OutgoingCounter::starting_at(value);
+    }
+
+    /// The current Global Group Encrypted Data Message Counter of a node
+    /// that sends group messages, or `None` for one that does not. With a
+    /// value, MsgCounterSyncReqs addressed to the node are answered with
+    /// it (4.18.5).
+    pub fn set_group_data_counter(&mut self, value: Option<u32>) {
+        self.group_data_counter = value;
+    }
+
+    /// Whether a counter synchronization with `peer` on `fabric` is in
+    /// progress.
+    pub fn counter_sync_pending(&self, fabric: u8, peer: u64) -> bool {
+        self.counter_syncs
+            .iter()
+            .any(|s| s.fabric == fabric && s.peer == peer)
     }
 
     /// Sends a group message (4.16.2) to `group_id` under `key`, from
@@ -884,6 +972,10 @@ impl MessageLayer {
         };
         let data = seal(&h, &plain, &key.key, source_node_id);
         self.transmits.push_back(Transmit { to, data });
+        // A responder answers MCSP with the counter last used.
+        if self.group_data_counter.is_some() {
+            self.group_data_counter = Some(counter);
+        }
         Ok(())
     }
 
@@ -1367,11 +1459,13 @@ impl MessageLayer {
                 let rt = e.retransmission.as_ref().map(|r| r.deadline);
                 ack.into_iter().chain(rt)
             })
+            .chain(self.counter_syncs.iter().map(CounterSync::deadline))
             .min()
     }
 
     /// Runs the timers that are due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.counter_sync_timers(now);
         let mut handles: Vec<_> = self.exchanges.keys().copied().collect();
         handles.sort();
         for h in handles {
@@ -1489,7 +1583,7 @@ impl MessageLayer {
                 // Group messages are multicast datagrams only.
                 return self.dropped(DropReason::WrongTransport, from);
             }
-            return self.receive_group(data, fixed, from, to);
+            return self.receive_group(data, fixed, from, to, now);
         } else {
             match self.receive_secure(data, fixed, via) {
                 Ok(v) => v,
@@ -1744,13 +1838,17 @@ impl MessageLayer {
     /// group key with the message's Group Session ID is tried, and the
     /// first that authenticates it and maps its Destination Group ID wins
     /// (CORE-4.17.3.6-003 to -005, CORE-4.9.4-006). Counters follow the
-    /// trust-first policy (4.18.1.1).
+    /// key's policy: trust-first (4.18.1.1), or cache-and-sync (4.18.1.2),
+    /// which holds a data message from a peer whose counter is unknown
+    /// until message counter synchronization gives it. A group control
+    /// message addressed to this node is MCSP.
     fn receive_group(
         &mut self,
         data: &[u8],
         fixed: FixedHeader,
         from: SocketAddr,
         to: Option<IpAddr>,
+        now: Instant,
     ) {
         let drop = |l: &mut Self, r: DropReason, g: GroupDropReason, group: Option<(u8, u16)>| {
             l.dropped(r, from);
@@ -1774,16 +1872,22 @@ impl MessageLayer {
                 None,
             );
         }
-        let opened = candidates
-            .find_map(|k| {
-                let o = open(data, &k.key, NonceSource::Header).ok()?;
-                match o.header.destination {
-                    Destination::Group(g) if k.groups.contains(&g) => Some((k, g, o)),
-                    _ => None,
+        let node_ids = &self.group_node_ids;
+        let opened = candidates.find_map(|k| {
+            let o = open(data, &k.key, NonceSource::Header).ok()?;
+            match o.header.destination {
+                Destination::Group(g) if k.groups.contains(&g) => Some((k.clone(), Some(g), o)),
+                // MCSP: a group control message to this node, under a key
+                // of the fabric it has that Node ID on.
+                Destination::Node(n)
+                    if o.header.control && node_ids.get(&k.fabric_index) == Some(&n) =>
+                {
+                    Some((k.clone(), None, o))
                 }
-            })
-            .map(|(k, g, o)| (k.fabric_index, k.key_set_id, g, o));
-        let Some((fabric_index, key_set_id, group_id, opened)) = opened else {
+                _ => None,
+            }
+        });
+        let Some((key, group_id, opened)) = opened else {
             return drop(
                 self,
                 DropReason::SecurityFailed,
@@ -1791,11 +1895,57 @@ impl MessageLayer {
                 None,
             );
         };
-        let group = Some((fabric_index, group_id));
+        let fabric_index = key.fabric_index;
         let header = opened.header;
         let source = header
             .source
             .expect("open checks the source of a group message");
+        let Some(group_id) = group_id else {
+            return self.receive_counter_sync(&key, source, header, &opened.payload, from);
+        };
+        let group = Some((fabric_index, group_id));
+        let (ph, at) = match PayloadHeader::decode(&opened.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                return drop(
+                    self,
+                    DropReason::Invalid(e),
+                    GroupDropReason::GeneralError,
+                    group,
+                );
+            }
+        };
+        // 4.12.5.2 step 1: no R or A on a group data message.
+        if !header.control && (ph.reliable || ph.ack.is_some()) {
+            return drop(
+                self,
+                DropReason::IllegalReliabilityFlags,
+                GroupDropReason::GeneralError,
+                group,
+            );
+        }
+        let received = GroupReceived {
+            fabric_index,
+            group_id,
+            source_node_id: source,
+            key_set_id: key.key_set_id,
+            group_session_id: header.session_id,
+            from,
+            to,
+            control: header.control,
+            exchange_id: ph.exchange_id,
+            protocol: ph.protocol,
+            opcode: ph.opcode,
+            payload: opened.payload[at..].to_vec(),
+        };
+        // 4.18.4 step 3c: a data message under a cache-and-sync key from a
+        // peer whose data counter is not known waits for MCSP.
+        if !header.control
+            && key.cache_and_sync
+            && !self.group_peers.knows(fabric_index, source, false)
+        {
+            return self.await_counter_sync(&key, source, header.counter, received, now);
+        }
         match self
             .group_peers
             .check(fabric_index, source, header.control, header.counter)
@@ -1818,40 +1968,256 @@ impl MessageLayer {
                 );
             }
         }
-        let (ph, at) = match PayloadHeader::decode(&opened.payload) {
-            Ok(v) => v,
-            Err(e) => {
-                return drop(
-                    self,
-                    DropReason::Invalid(e),
-                    GroupDropReason::GeneralError,
-                    group,
-                );
-            }
-        };
-        // 4.12.5.2 step 1: no R or A on a group data message.
-        if !header.control && (ph.reliable || ph.ack.is_some()) {
-            return drop(
-                self,
-                DropReason::IllegalReliabilityFlags,
-                GroupDropReason::GeneralError,
+        self.events.push_back(Event::GroupMessage(received));
+    }
+
+    /// 4.18.4 step 3c: holds the message and starts a synchronization
+    /// with its sender under its key, unless one is in progress, in which
+    /// case the message waits on it too, room permitting.
+    fn await_counter_sync(
+        &mut self,
+        key: &GroupKey,
+        peer: u64,
+        counter: u32,
+        received: GroupReceived,
+        now: Instant,
+    ) {
+        let fabric = key.fabric_index;
+        let from = received.from;
+        let group = Some((fabric, received.group_id));
+        let to = received.to;
+        let discard = |l: &mut Self, r: DropReason, g: GroupDropReason| {
+            l.dropped(r, from);
+            l.events.push_back(Event::GroupDropped(GroupDropped {
+                reason: g,
                 group,
+                from,
+                to,
+            }));
+        };
+        // At most one synchronization per peer and key (CORE-4.18.4-004).
+        if let Some(sync) = self
+            .counter_syncs
+            .iter_mut()
+            .find(|s| s.fabric == fabric && s.peer == peer && s.key.key == key.key)
+        {
+            if sync.waiting.len() < MAX_MESSAGES_AWAITING_SYNC {
+                sync.waiting.push((counter, received));
+                return;
+            }
+            return discard(
+                self,
+                DropReason::Unsynchronized,
+                GroupDropReason::GeneralError,
             );
         }
-        self.events.push_back(Event::GroupMessage(GroupReceived {
-            fabric_index,
-            group_id,
-            source_node_id: source,
-            key_set_id,
-            group_session_id: header.session_id,
-            from,
-            to,
-            control: header.control,
-            exchange_id: ph.exchange_id,
-            protocol: ph.protocol,
-            opcode: ph.opcode,
-            payload: opened.payload[at..].to_vec(),
+        // The peer will need a record: without room it cannot be tracked
+        // (CORE-4.16.1-003).
+        let Some(&local) = self.group_node_ids.get(&fabric) else {
+            return discard(
+                self,
+                DropReason::Unsynchronized,
+                GroupDropReason::GeneralError,
+            );
+        };
+        if !self.group_peers.has_room(fabric, false) {
+            return discard(
+                self,
+                DropReason::UntrackedPeer,
+                GroupDropReason::GeneralError,
+            );
+        }
+        let mut challenge = [0u8; 8];
+        self.drbg.generate(&mut challenge, &[]);
+        let exchange_id = self.next_exchange_id;
+        self.next_exchange_id = self.next_exchange_id.wrapping_add(1);
+        // A multicast message started it: a random wait first
+        // (CORE-4.18.5-001).
+        let jitter = MSG_COUNTER_SYNC_REQ_JITTER.mul_f64(self.random_unit());
+        self.counter_syncs.push(CounterSync {
+            fabric,
+            peer,
+            local,
+            key: key.clone(),
+            to: from,
+            exchange_id,
+            challenge,
+            send_at: Some(now + jitter),
+            expires: None,
+            waiting: vec![(counter, received)],
+        });
+        if jitter.is_zero() {
+            self.counter_sync_timers(now);
+        }
+    }
+
+    /// The MCSP timers: requests whose wait is over go out and arm their
+    /// timeout (4.18.5 steps 4 and 5); synchronizations whose timeout has
+    /// passed close and discard what waits on them (CORE-4.18.5-015,
+    /// -016).
+    fn counter_sync_timers(&mut self, now: Instant) {
+        let mut i = 0;
+        while i < self.counter_syncs.len() {
+            if self.counter_syncs[i].expires.is_some_and(|e| e <= now) {
+                let sync = self.counter_syncs.remove(i);
+                for (_, m) in sync.waiting {
+                    self.drop_held(
+                        &m,
+                        DropReason::Unsynchronized,
+                        GroupDropReason::GeneralError,
+                    );
+                }
+                continue;
+            }
+            if self.counter_syncs[i].send_at.is_some_and(|t| t <= now) {
+                let counter = self.group_control.advance().value;
+                let sync = &mut self.counter_syncs[i];
+                sync.send_at = None;
+                sync.expires = Some(now + MSG_COUNTER_SYNC_TIMEOUT);
+                let ph = PayloadHeader {
+                    initiator: true,
+                    reliable: true,
+                    ack: None,
+                    opcode: opcode::MSG_COUNTER_SYNC_REQ,
+                    exchange_id: sync.exchange_id,
+                    protocol: ProtocolId::SECURE_CHANNEL,
+                };
+                let mut plain = Vec::with_capacity(16);
+                ph.encode(&mut plain);
+                plain.extend_from_slice(&sync.challenge);
+                let h = MessageHeader {
+                    session_id: sync.key.session_id,
+                    session_type: SessionType::Group,
+                    privacy: true,
+                    control: true,
+                    counter,
+                    source: Some(sync.local),
+                    destination: Destination::Node(sync.peer),
+                };
+                let data = seal(&h, &plain, &sync.key.key, sync.local);
+                let to = sync.to;
+                self.transmits.push_back(Transmit { to, data });
+            }
+            i += 1;
+        }
+    }
+
+    /// Discards a group message that was held for a synchronization,
+    /// reporting it as every other undelivered group message is, so that
+    /// Groupcast testing sees it too.
+    fn drop_held(&mut self, m: &GroupReceived, r: DropReason, g: GroupDropReason) {
+        self.dropped(r, m.from);
+        self.events.push_back(Event::GroupDropped(GroupDropped {
+            reason: g,
+            group: Some((m.fabric_index, m.group_id)),
+            from: m.from,
+            to: m.to,
         }));
+    }
+
+    /// A group control message addressed to this node under `key`: a
+    /// MsgCounterSyncReq to answer when the node sends group messages, or
+    /// the MsgCounterSyncRsp of a synchronization in progress. Anything
+    /// else, or a response that does not match, is ignored
+    /// (CORE-4.18.5-037 to -042).
+    fn receive_counter_sync(
+        &mut self,
+        key: &GroupKey,
+        source: u64,
+        header: MessageHeader,
+        payload: &[u8],
+        from: SocketAddr,
+    ) {
+        let fabric = key.fabric_index;
+        // Control messages are trusted first (CORE-4.18.1.1-001).
+        if self.group_peers.check(fabric, source, true, header.counter) != PeerCounter::New {
+            return self.dropped(DropReason::Duplicate, from);
+        }
+        let Ok((ph, at)) = PayloadHeader::decode(payload) else {
+            return;
+        };
+        if ph.protocol != ProtocolId::SECURE_CHANNEL {
+            return;
+        }
+        let body = &payload[at..];
+        match ph.opcode {
+            opcode::MSG_COUNTER_SYNC_REQ => {
+                let (Some(current), Ok(challenge)) =
+                    (self.group_data_counter, <[u8; 8]>::try_from(body))
+                else {
+                    return;
+                };
+                let local = match header.destination {
+                    Destination::Node(n) => n,
+                    _ => return,
+                };
+                let rsp = PayloadHeader {
+                    initiator: false,
+                    reliable: true,
+                    ack: Some(header.counter),
+                    opcode: opcode::MSG_COUNTER_SYNC_RSP,
+                    exchange_id: ph.exchange_id,
+                    protocol: ProtocolId::SECURE_CHANNEL,
+                };
+                let mut plain = Vec::with_capacity(32);
+                rsp.encode(&mut plain);
+                plain.extend_from_slice(&current.to_le_bytes());
+                plain.extend_from_slice(&challenge);
+                let h = MessageHeader {
+                    session_id: key.session_id,
+                    session_type: SessionType::Group,
+                    privacy: true,
+                    control: true,
+                    counter: self.group_control.advance().value,
+                    source: Some(local),
+                    destination: Destination::Node(source),
+                };
+                let data = seal(&h, &plain, &key.key, local);
+                self.transmits.push_back(Transmit { to: from, data });
+            }
+            opcode::MSG_COUNTER_SYNC_RSP => {
+                let Ok(body) = <[u8; 12]>::try_from(body) else {
+                    return;
+                };
+                let synced = u32::from_le_bytes(body[..4].try_into().expect("4 bytes"));
+                let response = &body[4..];
+                let Some(i) = self.counter_syncs.iter().position(|s| {
+                    s.fabric == fabric
+                        && s.expires.is_some()
+                        && s.peer == source
+                        && header.destination == Destination::Node(s.local)
+                        && s.exchange_id == ph.exchange_id
+                        && s.challenge == response
+                        && s.key.key == key.key
+                }) else {
+                    return;
+                };
+                let sync = self.counter_syncs.remove(i);
+                if !self.group_peers.synchronize(fabric, source, synced) {
+                    for (_, m) in sync.waiting {
+                        self.drop_held(
+                            &m,
+                            DropReason::UntrackedPeer,
+                            GroupDropReason::GeneralError,
+                        );
+                    }
+                    return;
+                }
+                // The held messages, in the order they came
+                // (CORE-4.18.5-043), through the usual counter checks.
+                for (counter, m) in sync.waiting {
+                    match self.group_peers.check(fabric, source, false, counter) {
+                        PeerCounter::New => self.events.push_back(Event::GroupMessage(m)),
+                        _ => self.drop_held(
+                            &m,
+                            DropReason::Duplicate,
+                            GroupDropReason::MessageReplay,
+                        ),
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Security (4.8.3, 4.9.4) and counter processing for a secure unicast

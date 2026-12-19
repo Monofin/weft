@@ -29,6 +29,8 @@ pub mod account_login;
 pub mod accuracy;
 pub mod air_quality;
 pub mod alarm;
+#[cfg(feature = "provisional")]
+pub mod ambient_context_sensing;
 pub mod appliance;
 pub mod application_basic;
 pub mod application_launcher;
@@ -50,6 +52,8 @@ pub mod commodity_price;
 pub mod commodity_tariff;
 pub mod concentration;
 pub mod content_app_observer;
+#[cfg(feature = "provisional")]
+pub mod content_control;
 pub mod content_launcher;
 pub mod device_energy;
 pub mod door_lock;
@@ -60,6 +64,8 @@ pub mod energy_evse;
 pub mod energy_preference;
 pub mod energy_types;
 pub mod fan_control;
+#[cfg(feature = "provisional")]
+pub mod identified_object;
 pub mod identify;
 pub mod keypad_input;
 pub mod laundry_dryer_controls;
@@ -90,8 +96,12 @@ pub mod smoke_co_alarm;
 pub mod soil;
 pub mod switch;
 pub mod target_navigator;
+#[cfg(feature = "provisional")]
+pub mod temperature_alarm;
 pub mod temperature_control;
 pub mod thermostat;
+#[cfg(feature = "provisional")]
+pub mod thermostat_events;
 pub mod thread_border_router;
 pub mod thread_dataset;
 pub mod thread_network_diagnostics;
@@ -152,6 +162,13 @@ pub enum Effect {
         /// The time to take, in milliseconds; 0 for as fast as able.
         transition_ms: u32,
     },
+    /// Run at `frequency` (Level Control's provisional Frequency feature,
+    /// App 1.6.7.5).
+    #[cfg(feature = "provisional")]
+    Frequency {
+        /// The frequency, within MinFrequency and MaxFrequency.
+        frequency: u16,
+    },
     /// Change the color (App 3.2).
     Color(color::ColorEffect),
     /// Heat or cool to these setpoints in this SystemMode (App 4.3).
@@ -211,6 +228,10 @@ pub enum Effect {
         /// What to do.
         action: alarm::Action,
     },
+    /// Set the thresholds of a Temperature Alarm cluster, all of them as
+    /// they are to stand (App 2.17.7.1; provisional).
+    #[cfg(feature = "provisional")]
+    TemperatureAlarm(temperature_alarm::Target),
     /// Set the cooking parameters of a microwave oven, or add time
     /// (Microwave Oven Control, App 8.13).
     MicrowaveOven(microwave_oven_control::Action),
@@ -260,6 +281,10 @@ pub enum Effect {
     ServiceArea(service_area::Action),
     /// Apply a change of the zones or their triggers (App 2.14.7).
     ZoneManagement(zone_management::Change),
+    /// Apply a parental control setting, or block what is playing
+    /// (Content Control, App 6.13, provisional).
+    #[cfg(feature = "provisional")]
+    ContentControl(content_control::Action),
     /// A client changed a setting the thing may keep itself.
     Written {
         /// Cluster.
@@ -752,6 +777,12 @@ pub(crate) trait Part: Send + PartClone {
     /// Streams (by ID) a transport took into use (`add`) or let go of
     /// (Camera AV Stream Management only, for its ReferenceCount).
     fn stream_references(&mut self, _video: &[u16], _audio: &[u16], _add: bool, _out: &mut Out) {}
+    /// The answer to a command of another cluster of the endpoint that
+    /// this one forbids now (Content Control refusing to play content in
+    /// a blocked time window, say); `None` lets it run.
+    fn refuses(&self, _cluster: u32, _command: u32, _fields: &Value, _now: u64) -> Option<Invoked> {
+        None
+    }
     /// Whether the cluster follows the other clusters of its endpoint
     /// with [`Part::among`].
     fn acts_among(&self) -> bool {
@@ -1156,6 +1187,21 @@ impl Device {
         .min()
     }
 
+    /// A Thermostat Suggestion of the thermostat's own (DEV 9.1.6).
+    #[cfg(feature = "provisional")]
+    pub(crate) fn thermostat_suggest(
+        &mut self,
+        preset: &[u8],
+        effective: Option<u32>,
+        minutes: u16,
+        now: u64,
+    ) -> Result<u8, Status> {
+        match &mut self.thermostat {
+            Some(t) => t.suggest(preset, effective, minutes, now, &mut self.out),
+            None => Err(Status::UNSUPPORTED_CLUSTER),
+        }
+    }
+
     /// Runs what is due at `now`.
     pub(crate) fn tick(&mut self, now: u64) {
         if let Some(i) = &mut self.identify {
@@ -1392,6 +1438,10 @@ impl Device {
             now,
             &mut self.out,
         );
+        #[cfg(feature = "provisional")]
+        if let Some(t) = &mut self.thermostat {
+            t.observe_events(now, &mut self.out);
+        }
         self.pass_watched();
         std::mem::take(&mut self.out)
     }
@@ -1673,6 +1723,14 @@ impl Device {
             && x.has_command(command)
         {
             return x.invoke(command);
+        }
+        if let Some(r) = self
+            .parts
+            .iter()
+            .filter(|(id, _)| **id != cluster)
+            .find_map(|(_, p)| p.refuses(cluster, command, fields, call.now))
+        {
+            return r;
         }
         match cluster {
             identify::ID => self.identify_invoke(command, fields, call),
@@ -2074,7 +2132,11 @@ impl Device {
             level::ID => {
                 let follows = self.follows_reports;
                 let l = self.level.as_mut().ok_or(Status::UNSUPPORTED_CLUSTER)?;
-                if attribute != level::attr::CURRENT_LEVEL && follows {
+                let reading = matches!(
+                    attribute,
+                    level::attr::CURRENT_LEVEL | level::attr::CURRENT_FREQUENCY
+                );
+                if !reading && follows {
                     return l.report_setting(attribute, value, now, &mut self.out);
                 }
                 l.report(attribute, value, now, &mut self.out)?;

@@ -60,6 +60,10 @@ pub struct GroupKey {
     pub session_id: u16,
     /// The Group IDs mapped to the key set.
     pub groups: Vec<u16>,
+    /// Whether the key set's security policy is cache-and-sync (4.18.1.2):
+    /// a data message from a peer whose counter is not known yet is held
+    /// until MCSP gives the counter. Otherwise trust-first (4.18.1.1).
+    pub cache_and_sync: bool,
 }
 
 impl GroupKey {
@@ -79,9 +83,23 @@ impl GroupKey {
             session_id: group_session_id(&key),
             key,
             groups,
+            cache_and_sync: false,
         }
     }
 }
+
+/// MSG_COUNTER_SYNC_REQ_JITTER (4.11.2): the longest random wait before a
+/// MsgCounterSyncReq that a multicast message started.
+pub const MSG_COUNTER_SYNC_REQ_JITTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// MSG_COUNTER_SYNC_TIMEOUT (4.11.2): how long a MsgCounterSyncRsp is
+/// waited for after the MsgCounterSyncReq went out.
+pub const MSG_COUNTER_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// How many messages from one peer under one key wait for its
+/// synchronization, the one that started it included; later ones are
+/// dropped (4.18.4 lets a node queue them if resources allow).
+pub const MAX_MESSAGES_AWAITING_SYNC: usize = 8;
 
 /// How many peers the Group Peer State table tracks per fabric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +195,36 @@ impl PeerTable {
             ReceptionState::new(CounterRule::Group, counter),
         );
         PeerCounter::New
+    }
+
+    /// Whether the data or control counter of `peer` on `fabric` is known
+    /// (synchronized).
+    pub fn knows(&self, fabric: u8, peer: u64, control: bool) -> bool {
+        let table = if control { &self.control } else { &self.data };
+        table.contains_key(&(fabric, peer))
+    }
+
+    /// Whether a new data or control peer of `fabric` would fit.
+    pub fn has_room(&self, fabric: u8, control: bool) -> bool {
+        let (table, limit) = if control {
+            (&self.control, self.limits.control_per_fabric)
+        } else {
+            (&self.data, self.limits.data_per_fabric)
+        };
+        table.keys().filter(|(f, _)| *f == fabric).count() < limit
+    }
+
+    /// Sets the data counter of `peer` on `fabric` to the Synchronized
+    /// Counter of a MsgCounterSyncRsp, its reception bitmap cleared, and
+    /// marks it synchronized (4.18.5). `false` when there is no room for
+    /// a new peer.
+    pub fn synchronize(&mut self, fabric: u8, peer: u64, counter: u32) -> bool {
+        if !self.data.contains_key(&(fabric, peer)) && !self.has_room(fabric, false) {
+            return false;
+        }
+        self.data
+            .insert((fabric, peer), ReceptionState::synchronized(counter));
+        true
     }
 
     /// The table with other limits, keeping every record.

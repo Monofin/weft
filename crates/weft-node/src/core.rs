@@ -372,6 +372,14 @@ pub struct NodeCore {
     pub link_up: bool,
     /// Group key sets and memberships (4.17, 11.2, 11.27).
     pub groups: crate::groups::GroupStore,
+    /// The Global Group Encrypted Control Message Counter last used, which
+    /// the node keeps so that it never goes back (4.6.1.3): with the
+    /// `provisional` feature, MCSP requests use it.
+    pub group_control_counter: Option<u32>,
+    /// The provisional NetworkRecovery feature of General Commissioning
+    /// (5.9): `None` for a node without it.
+    #[cfg(feature = "provisional")]
+    pub network_recovery: Option<crate::clusters::general_commissioning::NetworkRecovery>,
     /// Scenes to remove with groups removed by the Groups cluster:
     /// (fabric, endpoint, group or every group but 0) (App 1.3.7.1.3).
     pub(crate) scene_removals: Vec<(u8, u16, Option<u16>)>,
@@ -467,6 +475,9 @@ impl NodeCore {
             utc_now: None,
             link_up: true,
             groups: crate::groups::GroupStore::default(),
+            group_control_counter: None,
+            #[cfg(feature = "provisional")]
+            network_recovery: None,
             scene_removals: Vec::new(),
             diagnostics: crate::diagnostics::Diagnostics::new(now),
             localization_config: Default::default(),
@@ -1848,6 +1859,42 @@ impl NodeCore {
         Ok(())
     }
 
+    // ----- network recovery (provisional) ---------------------------------
+
+    /// Gives the node the NetworkRecovery feature, with a new random
+    /// RecoveryIdentifier from the DRBG (11.10.6.11); a node that has it
+    /// keeps its identifier.
+    #[cfg(feature = "provisional")]
+    pub fn enable_network_recovery(&mut self) {
+        if self.network_recovery.is_none() {
+            let mut identifier = [0u8; 8];
+            self.drbg.generate(&mut identifier, &[]);
+            self.network_recovery = Some(crate::clusters::general_commissioning::NetworkRecovery {
+                identifier,
+                reason: None,
+            });
+        }
+    }
+
+    /// Sets NetworkRecoveryReason (11.10.6.12): the reason the node is
+    /// in the Network Recovery flow, `None` once it is not. The transport
+    /// that runs the flow calls this. Does nothing without the feature.
+    #[cfg(feature = "provisional")]
+    pub fn set_network_recovery_reason(
+        &mut self,
+        reason: Option<crate::clusters::general_commissioning::NetworkRecoveryReason>,
+    ) {
+        if let Some(r) = &mut self.network_recovery
+            && r.reason != reason
+        {
+            r.reason = reason;
+            self.changed(
+                crate::clusters::general_commissioning::ID,
+                crate::clusters::general_commissioning::attr::NETWORK_RECOVERY_REASON,
+            );
+        }
+    }
+
     // ----- factory reset -------------------------------------------------
 
     /// Factory Data Reset: every fabric is left, with its Leave event
@@ -1883,6 +1930,22 @@ impl NodeCore {
             id = random_unique_id(&mut self.drbg);
         }
         self.unique_id = id;
+        #[cfg(feature = "provisional")]
+        if let Some(old) = self.network_recovery {
+            self.network_recovery = None;
+            self.enable_network_recovery();
+            // A new identifier, never the one before.
+            while self.network_recovery.map(|r| r.identifier) == Some(old.identifier) {
+                self.network_recovery = None;
+                self.enable_network_recovery();
+            }
+            for a in [
+                crate::clusters::general_commissioning::attr::RECOVERY_IDENTIFIER,
+                crate::clusters::general_commissioning::attr::NETWORK_RECOVERY_REASON,
+            ] {
+                self.changed(crate::clusters::general_commissioning::ID, a);
+            }
+        }
         let now = self.now;
         self.diagnostics.factory_reset(now);
         self.localization = crate::diagnostics::Localization::defaults(&self.localization_config);

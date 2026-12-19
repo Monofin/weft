@@ -497,7 +497,8 @@ fn configurations_out_of_bounds() {
     assert!(bad(c), "the deadband between the absolute limits");
     let mut c = th::Config::heat_cool();
     c.features |= thf::TEVT;
-    assert!(bad(c), "provisional");
+    // Events is provisional: only with the cargo feature.
+    assert_eq!(bad(c), !cfg!(feature = "provisional"));
     let mut c = with_presets(th::Config::heat_cool());
     c.presets.as_mut().unwrap().types.clear();
     assert!(bad(c));

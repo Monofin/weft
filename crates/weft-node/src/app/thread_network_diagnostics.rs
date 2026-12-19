@@ -11,7 +11,9 @@
 //! hold (channel, names, prefixes, timestamps, security policy, channel
 //! mask, which components there are) come from those datasets, so that
 //! the two clusters describe the same interface. Counters are not kept
-//! across a restart. ExtAddress and Rloc16 are provisional and left out.
+//! across a restart. ExtAddress and Rloc16 are provisional: with the
+//! `provisional` feature every instance has them (null until the radio
+//! reports them), without it they do not exist.
 
 use std::collections::BTreeMap;
 
@@ -77,6 +79,12 @@ pub mod attr {
     pub const CHANNEL_PAGE0_MASK: u32 = 0x003C;
     pub const OPERATIONAL_DATASET_COMPONENTS: u32 = 0x003D;
     pub const ACTIVE_NETWORK_FAULTS_LIST: u32 = 0x003E;
+    /// Provisional: present only with the `provisional` feature.
+    #[cfg(feature = "provisional")]
+    pub const EXT_ADDRESS: u32 = 0x003F;
+    /// Provisional: present only with the `provisional` feature.
+    #[cfg(feature = "provisional")]
+    pub const RLOC16: u32 = 0x0040;
 }
 
 /// Command IDs (Core 11.14.7).
@@ -288,7 +296,7 @@ const fn ro(
     AttributeDef::ro(id, name, ty, conf)
 }
 
-static ATTRIBUTES: [AttributeDef; 63] = [
+static ATTRIBUTES: &[AttributeDef] = &[
     ro(attr::CHANNEL, "Channel", &U16_N, "M"),
     ro(attr::ROUTING_ROLE, "RoutingRole", &ROLE_T, "M"),
     ro(attr::NETWORK_NAME, "NetworkName", &NAME_N, "M"),
@@ -385,6 +393,10 @@ static ATTRIBUTES: [AttributeDef; 63] = [
         &FAULTS_T,
         "M",
     ),
+    #[cfg(feature = "provisional")]
+    ro(attr::EXT_ADDRESS, "ExtAddress", &U64_N, "P, M"),
+    #[cfg(feature = "provisional")]
+    ro(attr::RLOC16, "Rloc16", &U16_N, "P, M"),
 ];
 
 static COMMANDS: [CommandDef; 1] = [CommandDef::request(
@@ -427,7 +439,7 @@ pub static DEF: ClusterDef = ClusterDef {
     // Diagnostics (K), Core 11.14.2.
     quality: quality::DIAGNOSTICS,
     features: &FEATURES,
-    attributes: &ATTRIBUTES,
+    attributes: ATTRIBUTES,
     commands: &COMMANDS,
     events: &EVENTS,
 };

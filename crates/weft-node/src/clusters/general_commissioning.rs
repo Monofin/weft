@@ -71,6 +71,7 @@ static LOCATION_VALUES: [EnumValue; 3] = [
     ev(1, "Outdoor", "M"),
     ev(2, "IndoorOutdoor", "M"),
 ];
+#[cfg(feature = "provisional")]
 static RECOVERY_REASON_VALUES: [EnumValue; 3] = [
     ev(0, "Unspecified", "P, M"),
     ev(1, "Auth", "P, M"),
@@ -78,6 +79,7 @@ static RECOVERY_REASON_VALUES: [EnumValue; 3] = [
 ];
 static ERROR: DataType = enum8(&ERROR_VALUES);
 static LOCATION: DataType = enum8(&LOCATION_VALUES);
+#[cfg(feature = "provisional")]
 static RECOVERY_REASON_N: DataType = enum8(&RECOVERY_REASON_VALUES).nullable();
 
 static U16: DataType = t::UINT16;
@@ -87,6 +89,7 @@ static U64: DataType = t::UINT64;
 static BOOL: DataType = t::BOOL;
 static DEBUG_TEXT: DataType = string(128);
 static DEBUG_TEXT_ALL: DataType = t::STRING;
+#[cfg(feature = "provisional")]
 static OCT8: DataType = super::octstr(Constraint::Exact(8));
 static COUNTRY: DataType = DataType {
     kind: Kind::String(None),
@@ -126,11 +129,12 @@ static INFO: DataType = DataType {
 
 const VIEW: Option<Privilege> = Some(Privilege::View);
 const ADMIN: Option<Privilege> = Some(Privilege::Administer);
+#[cfg(feature = "provisional")]
 const MANAGE: Option<Privilege> = Some(Privilege::Manage);
 const F: u16 = quality::FIXED;
 const N: u16 = quality::NON_VOLATILE;
 
-static ATTRIBUTES: [AttributeDef; 13] = [
+static ATTRIBUTES: &[AttributeDef] = &[
     AttributeDef::rw(attr::BREADCRUMB, "Breadcrumb", &U64, "M").access(VIEW, ADMIN),
     AttributeDef::ro(
         attr::BASIC_COMMISSIONING_INFO,
@@ -184,6 +188,7 @@ static ATTRIBUTES: [AttributeDef; 13] = [
     AttributeDef::ro(attr::TC_UPDATE_DEADLINE, "TCUpdateDeadline", &U32_N, "TC")
         .access(ADMIN, None)
         .q(N),
+    #[cfg(feature = "provisional")]
     AttributeDef::ro(
         attr::RECOVERY_IDENTIFIER,
         "RecoveryIdentifier",
@@ -192,6 +197,7 @@ static ATTRIBUTES: [AttributeDef; 13] = [
     )
     .access(MANAGE, None)
     .q(N),
+    #[cfg(feature = "provisional")]
     AttributeDef::ro(
         attr::NETWORK_RECOVERY_REASON,
         "NetworkRecoveryReason",
@@ -314,7 +320,7 @@ pub static DEF: ClusterDef = ClusterDef {
     classification: Classification::Utility,
     quality: 0,
     features: &FEATURES,
-    attributes: &ATTRIBUTES,
+    attributes: ATTRIBUTES,
     commands: &COMMANDS,
     events: &[],
 };
@@ -326,6 +332,61 @@ pub fn feature_map(core: &Shared) -> u32 {
     } else {
         0
     }
+}
+
+/// NetworkRecoveryReasonEnum (11.10.5.3), provisional: why a node is in
+/// the Network Recovery flow.
+#[cfg(feature = "provisional")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NetworkRecoveryReason {
+    /// Unspecified or unknown.
+    Unspecified = 0,
+    /// The operational network refused the credentials.
+    Auth = 1,
+    /// The operational network cannot be found.
+    Visibility = 2,
+}
+
+/// The Network Recovery state of a node with the provisional NR feature
+/// (5.9, 11.10.6.11, 11.10.6.12).
+#[cfg(feature = "provisional")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkRecovery {
+    /// RecoveryIdentifier: random, kept until a factory reset.
+    pub identifier: [u8; 8],
+    /// NetworkRecoveryReason: `None` unless the node is in the flow.
+    pub reason: Option<NetworkRecoveryReason>,
+}
+
+/// The General Commissioning cluster of a node offering the provisional
+/// NetworkRecovery feature: NR is offered as optional, and its two
+/// attributes are served. `None` for a node without it.
+#[cfg(feature = "provisional")]
+pub fn recovery_instance(
+    core: &Shared,
+    data_version: u32,
+) -> Option<Result<(u32, weft_im::engine::model::Cluster), weft_im::model::cluster::ConfigError>> {
+    lock(core).network_recovery?;
+    let ic = weft_im::model::cluster::InstanceConfig {
+        feature_map: feature_map(core) | feature::NETWORK_RECOVERY,
+        feature_conformance: [("NR", "O")].into_iter().collect(),
+        attributes: [attr::RECOVERY_IDENTIFIER, attr::NETWORK_RECOVERY_REASON]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    Some(
+        weft_im::model::cluster::ClusterInstance::new(&DEF, &ic, data_version).map(|instance| {
+            (
+                ID,
+                weft_im::engine::model::Cluster {
+                    instance,
+                    server: Some(Box::new(GeneralCommissioning::new(core.clone()))),
+                },
+            )
+        }),
+    )
 }
 
 /// The General Commissioning server.
@@ -377,6 +438,19 @@ impl ClusterServer for GeneralCommissioning {
             attr::TC_UPDATE_DEADLINE => terms()?
                 .update_deadline
                 .map_or(Value::Null, |d| u(d.into())),
+            #[cfg(feature = "provisional")]
+            attr::RECOVERY_IDENTIFIER => Value::Bytes(
+                c.network_recovery
+                    .ok_or(Status::UNSUPPORTED_ATTRIBUTE)?
+                    .identifier
+                    .to_vec(),
+            ),
+            #[cfg(feature = "provisional")]
+            attr::NETWORK_RECOVERY_REASON => c
+                .network_recovery
+                .ok_or(Status::UNSUPPORTED_ATTRIBUTE)?
+                .reason
+                .map_or(Value::Null, |r| u(r as u64)),
             _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
         })
     }

@@ -93,11 +93,21 @@ pub fn root_clusters(
         // Groupcast Listener (DEV 2.1.4), as 11.2.4.2 does; the
         // cluster's own conformance is "P, O", though 2.13 does not
         // list it as provisional.
-        let ic = InstanceConfig {
+        #[allow(unused_mut)]
+        let mut ic = InstanceConfig {
             feature_map: group_key_management::feature::GROUPCAST,
             feature_conformance: [("GCAST", "M")].into_iter().collect(),
             ..Default::default()
         };
+        // The provisional CacheAndSync feature and GroupcastAdoption
+        // attribute, with the cargo feature.
+        #[cfg(feature = "provisional")]
+        {
+            ic.feature_map |= group_key_management::feature::CACHE_AND_SYNC;
+            ic.feature_conformance.insert("CS", "O");
+            ic.attributes
+                .insert(group_key_management::attr::GROUPCAST_ADOPTION);
+        }
         (
             group_key_management::ID,
             Cluster {
@@ -156,6 +166,12 @@ pub fn root_clusters(
         }
         None => None,
     };
+    // General Commissioning with the provisional NetworkRecovery
+    // feature, when the node has it.
+    #[cfg(feature = "provisional")]
+    let gc_recovery = general_commissioning::recovery_instance(core, random()).transpose()?;
+    #[cfg(not(feature = "provisional"))]
+    let gc_recovery: Option<(u32, Cluster)> = None;
     let mut make = |def: &'static ClusterDef,
                     feature_map: u32,
                     attributes: Vec<u32>,
@@ -344,15 +360,18 @@ pub fn root_clusters(
                 cfg.max_paths_per_invoke,
             )),
         )?,
-        make(
-            &general_commissioning::DEF,
-            general_commissioning::feature_map(core),
-            vec![],
-            &[],
-            Box::new(general_commissioning::GeneralCommissioning::new(
-                core.clone(),
-            )),
-        )?,
+        match gc_recovery {
+            Some(gc) => gc,
+            None => make(
+                &general_commissioning::DEF,
+                general_commissioning::feature_map(core),
+                vec![],
+                &[],
+                Box::new(general_commissioning::GeneralCommissioning::new(
+                    core.clone(),
+                )),
+            )?,
+        },
         make(
             &network_commissioning::DEF,
             network_commissioning::feature::ETHERNET,

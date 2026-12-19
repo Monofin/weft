@@ -25,6 +25,8 @@ pub mod casting;
 pub mod commissioner;
 pub mod commissioning;
 pub mod composition;
+#[cfg(feature = "provisional")]
+pub mod content_control;
 pub mod dcl;
 pub mod discovery;
 pub mod fabric_admin;

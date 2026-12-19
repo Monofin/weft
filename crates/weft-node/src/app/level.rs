@@ -1,5 +1,6 @@
-//! The Level Control cluster (App 1.6), without the provisional Frequency
-//! feature.
+//! The Level Control cluster (App 1.6). Its Frequency feature is
+//! provisional: it is offered only with the `provisional` cargo feature,
+//! through [`Device::with_level_frequency`].
 
 use weft_im::Status;
 use weft_im::engine::model::Invoked;
@@ -26,6 +27,8 @@ pub mod feature {
     pub const OO: u32 = 1 << 0;
     /// Lighting.
     pub const LT: u32 = 1 << 1;
+    /// Frequency: provisional, with the `provisional` feature only.
+    pub const FQ: u32 = 1 << 2;
 }
 
 /// Attribute IDs (App 1.6.6).
@@ -36,6 +39,8 @@ pub mod attr {
     pub const MIN_LEVEL: u32 = 0x0002;
     pub const MAX_LEVEL: u32 = 0x0003;
     pub const CURRENT_FREQUENCY: u32 = 0x0004;
+    pub const MIN_FREQUENCY: u32 = 0x0005;
+    pub const MAX_FREQUENCY: u32 = 0x0006;
     pub const OPTIONS: u32 = 0x000F;
     pub const ON_OFF_TRANSITION_TIME: u32 = 0x0010;
     pub const ON_LEVEL: u32 = 0x0011;
@@ -56,6 +61,7 @@ pub mod cmd {
     pub const MOVE_WITH_ON_OFF: u32 = 0x05;
     pub const STEP_WITH_ON_OFF: u32 = 0x06;
     pub const STOP_WITH_ON_OFF: u32 = 0x07;
+    pub const MOVE_TO_CLOSEST_FREQUENCY: u32 = 0x08;
 }
 
 /// OptionsBitmap (App 1.6.5.1).
@@ -66,20 +72,31 @@ pub mod options {
     pub const COUPLE_COLOR_TEMP_TO_LEVEL: u8 = 1 << 1;
 }
 
-static FEATURES: [FeatureDef; 2] = [
+#[cfg(not(feature = "provisional"))]
+static FEATURES: [FeatureDef; 2] = [OO_DEF, LT_DEF];
+#[cfg(feature = "provisional")]
+static FEATURES: [FeatureDef; 3] = [
+    OO_DEF,
+    LT_DEF,
     FeatureDef {
-        bit: 0,
-        code: "OO",
-        name: "OnOff",
-        conformance: "O",
-    },
-    FeatureDef {
-        bit: 1,
-        code: "LT",
-        name: "Lighting",
+        bit: 2,
+        code: "FQ",
+        name: "Frequency",
         conformance: "O",
     },
 ];
+const OO_DEF: FeatureDef = FeatureDef {
+    bit: 0,
+    code: "OO",
+    name: "OnOff",
+    conformance: "O",
+};
+const LT_DEF: FeatureDef = FeatureDef {
+    bit: 1,
+    code: "LT",
+    name: "Lighting",
+    conformance: "O",
+};
 
 static OPTION_BITS: [Bit; 2] = [
     Bit {
@@ -134,11 +151,33 @@ const Q: u16 = quality::QUIETER_REPORTING;
 const S: u16 = quality::SCENE;
 const F: u16 = quality::FIXED;
 
-static ATTRIBUTES: [AttributeDef; 11] = [
+#[cfg(feature = "provisional")]
+static CURRENT_FREQUENCY: DataType = ty(Kind::UInt(2), false, Constraint::Desc);
+#[cfg(feature = "provisional")]
+static MAX_FREQUENCY: DataType = ty(Kind::UInt(2), false, Constraint::Desc);
+
+#[cfg(not(feature = "provisional"))]
+const FREQUENCY_ATTRIBUTES: usize = 0;
+#[cfg(feature = "provisional")]
+const FREQUENCY_ATTRIBUTES: usize = 3;
+
+static ATTRIBUTES: [AttributeDef; 11 + FREQUENCY_ATTRIBUTES] = [
     AttributeDef::ro(attr::CURRENT_LEVEL, "CurrentLevel", &LEVEL_X, "M").q(N | Q | S),
     AttributeDef::ro(attr::REMAINING_TIME, "RemainingTime", &t::UINT16, "LT").q(Q),
     AttributeDef::ro(attr::MIN_LEVEL, "MinLevel", &MIN_LEVEL, "Rev >= v7, O").q(F),
     AttributeDef::ro(attr::MAX_LEVEL, "MaxLevel", &MAX_LEVEL, "Rev >= v7, O").q(F),
+    #[cfg(feature = "provisional")]
+    AttributeDef::ro(
+        attr::CURRENT_FREQUENCY,
+        "CurrentFrequency",
+        &CURRENT_FREQUENCY,
+        "FQ",
+    )
+    .q(Q | S),
+    #[cfg(feature = "provisional")]
+    AttributeDef::ro(attr::MIN_FREQUENCY, "MinFrequency", &t::UINT16, "FQ"),
+    #[cfg(feature = "provisional")]
+    AttributeDef::ro(attr::MAX_FREQUENCY, "MaxFrequency", &MAX_FREQUENCY, "FQ"),
     AttributeDef::rw(attr::OPTIONS, "Options", &OPTIONS, "M"),
     AttributeDef::rw(
         attr::ON_OFF_TRANSITION_TIME,
@@ -184,7 +223,15 @@ static STOP_FIELDS: [Field; 2] = [
     f(1, "OptionsOverride", &OPTIONS, "M"),
 ];
 
-static COMMANDS: [CommandDef; 8] = [
+#[cfg(feature = "provisional")]
+static FREQUENCY_FIELDS: [Field; 1] = [f(0, "Frequency", &t::UINT16, "M")];
+
+#[cfg(not(feature = "provisional"))]
+const FREQUENCY_COMMANDS: usize = 0;
+#[cfg(feature = "provisional")]
+const FREQUENCY_COMMANDS: usize = 1;
+
+static COMMANDS: [CommandDef; 8 + FREQUENCY_COMMANDS] = [
     CommandDef::request(
         cmd::MOVE_TO_LEVEL,
         "MoveToLevel",
@@ -222,6 +269,14 @@ static COMMANDS: [CommandDef; 8] = [
         Response::Status,
         &STOP_FIELDS,
         "M",
+    ),
+    #[cfg(feature = "provisional")]
+    CommandDef::request(
+        cmd::MOVE_TO_CLOSEST_FREQUENCY,
+        "MoveToClosestFrequency",
+        Response::Status,
+        &FREQUENCY_FIELDS,
+        "FQ",
     ),
 ];
 
@@ -266,6 +321,52 @@ impl Config {
             level: Some(254),
             transitions: true,
         }
+    }
+}
+
+/// The Frequency feature's settings (provisional): the frequencies the
+/// thing can run at.
+#[cfg(feature = "provisional")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frequency {
+    /// MinFrequency, or 0 when undefined.
+    pub min: u16,
+    /// MaxFrequency, or 0 when undefined; at least `min` when both are
+    /// defined.
+    pub max: u16,
+    /// CurrentFrequency before anything is known or saved: 0 when
+    /// unknown, else from `min` to `max`.
+    pub current: u16,
+    /// How far outside `min` to `max` a requested frequency may be and
+    /// still be approximated by the nearest limit; further out,
+    /// MoveToClosestFrequency answers CONSTRAINT_ERROR.
+    pub reach: u16,
+}
+
+#[cfg(feature = "provisional")]
+impl Frequency {
+    fn bounds(&self) -> (u16, u16) {
+        let lo = if self.min == 0 { 1 } else { self.min };
+        let hi = if self.max == 0 { u16::MAX } else { self.max };
+        (lo, hi)
+    }
+
+    /// The frequency the thing can generate nearest to `f`, if it can
+    /// approximate it at all.
+    fn closest(&self, f: u16) -> Option<u16> {
+        let (lo, hi) = self.bounds();
+        (f != 0 && f >= lo.saturating_sub(self.reach) && f <= hi.saturating_add(self.reach))
+            .then(|| f.clamp(lo, hi))
+    }
+
+    /// A value CurrentFrequency can take: unknown, or within the limits.
+    fn allows(&self, f: u16) -> bool {
+        let (lo, hi) = self.bounds();
+        f == 0 || (lo..=hi).contains(&f)
+    }
+
+    fn valid(&self) -> bool {
+        (self.min == 0 || self.max == 0 || self.min <= self.max) && self.allows(self.current)
     }
 }
 
@@ -317,6 +418,13 @@ pub struct Level {
     remaining_reported: bool,
     /// When the thing's own transition ends, as it reported RemainingTime.
     reported_end: Option<u64>,
+    /// The Frequency feature, and CurrentFrequency.
+    #[cfg(feature = "provisional")]
+    pub(crate) frequency: Option<(Frequency, u16)>,
+    /// When CurrentFrequency was last marked reportable, and when a held
+    /// change is next due.
+    #[cfg(feature = "provisional")]
+    frequency_marks: (Option<u64>, Option<u64>),
 }
 
 impl Level {
@@ -337,6 +445,10 @@ impl Level {
             held_mark: None,
             remaining_reported: false,
             reported_end: None,
+            #[cfg(feature = "provisional")]
+            frequency: None,
+            #[cfg(feature = "provisional")]
+            frequency_marks: (None, None),
         }
     }
 
@@ -350,6 +462,10 @@ impl Level {
         if c.level.is_some_and(|l| l < c.min || l > c.max) {
             return Err(());
         }
+        #[cfg(feature = "provisional")]
+        if self.frequency.is_some_and(|(f, _)| !f.valid()) {
+            return Err(());
+        }
         Ok(())
     }
 
@@ -358,6 +474,10 @@ impl Level {
             feature_map: self.config.features,
             ..Default::default()
         };
+        #[cfg(feature = "provisional")]
+        if self.frequency.is_some() {
+            c.feature_map |= feature::FQ;
+        }
         // MinLevel and MaxLevel are Fixed: a device type can hold them to
         // its constraints (Device Library 4.1.6).
         c.fixed_values.extend([
@@ -463,6 +583,15 @@ impl Level {
     }
 
     pub(crate) fn read(&self, attribute: u32, now: u64) -> Result<Value, Status> {
+        #[cfg(feature = "provisional")]
+        if let Some((f, current)) = self.frequency {
+            match attribute {
+                attr::CURRENT_FREQUENCY => return Ok(Value::Unsigned(current.into())),
+                attr::MIN_FREQUENCY => return Ok(Value::Unsigned(f.min.into())),
+                attr::MAX_FREQUENCY => return Ok(Value::Unsigned(f.max.into())),
+                _ => {}
+            }
+        }
         Ok(match attribute {
             attr::CURRENT_LEVEL => super::opt_u(self.level_at(now)),
             attr::REMAINING_TIME => Value::Unsigned(self.remaining_at(now).into()),
@@ -524,6 +653,36 @@ impl Level {
         }
     }
 
+    /// Sets CurrentFrequency. A change the node makes at once is the
+    /// start and the end of its movement, so is reportable at once; the
+    /// thing's readings are reportable at most once a second (App
+    /// 1.6.6.6).
+    #[cfg(feature = "provisional")]
+    pub(crate) fn set_frequency(&mut self, to: u16, force: bool, now: u64, out: &mut Out) {
+        let Some((_, current)) = &mut self.frequency else {
+            return;
+        };
+        if *current == to {
+            return;
+        }
+        *current = to;
+        out.persist = true;
+        let (last, held) = &mut self.frequency_marks;
+        if force || last.is_none_or(|l| now >= l + 1000) {
+            out.changed.push((ID, attr::CURRENT_FREQUENCY));
+            *last = Some(now);
+            *held = None;
+        } else if held.is_none() {
+            *held = last.map(|l| l + 1000);
+        }
+    }
+
+    /// The frequency nearest to `f` the thing can run at.
+    #[cfg(feature = "provisional")]
+    pub(crate) fn closest_frequency(&self, f: u16) -> Option<u16> {
+        self.frequency.and_then(|(c, _)| c.closest(f))
+    }
+
     /// Sets CurrentLevel outside a transition.
     fn set_current(&mut self, level: Option<u8>, now: u64, out: &mut Out) {
         if self.current == level && self.ramp.is_none() {
@@ -581,14 +740,22 @@ impl Level {
             let next_mark = self.last_mark.map_or(r.start + 1000, |l| l + 1000);
             r.end.min(next_mark.max(r.start + 1))
         });
-        [ramp, self.held_mark].into_iter().flatten().min()
+        #[cfg(feature = "provisional")]
+        let frequency = self.frequency_marks.1;
+        #[cfg(not(feature = "provisional"))]
+        let frequency = None;
+        [ramp, self.held_mark, frequency]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(crate) fn save(&self) -> Value {
         let current = self
             .ramp
             .map_or(self.current, |r| Some(r.restore.unwrap_or(r.to)));
-        Value::Structure(vec![
+        #[allow(unused_mut)]
+        let mut v = vec![
             ctx(0, super::opt_u(current)),
             ctx(1, Value::Unsigned(self.options.into())),
             ctx(2, Value::Unsigned(self.on_off_transition_time.into())),
@@ -597,7 +764,12 @@ impl Level {
             ctx(5, super::opt_u(self.off_transition_time)),
             ctx(6, super::opt_u(self.default_move_rate)),
             ctx(7, super::opt_u(self.start_up)),
-        ])
+        ];
+        #[cfg(feature = "provisional")]
+        if let Some((_, f)) = self.frequency {
+            v.push(ctx(8, Value::Unsigned(f.into())));
+        }
+        Value::Structure(v)
     }
 
     pub(crate) fn restore(&mut self, v: &Value) -> Result<(), Status> {
@@ -628,6 +800,13 @@ impl Level {
         if let Some(n) = get(7) {
             self.start_up = n.map(|l| l as u8);
         }
+        #[cfg(feature = "provisional")]
+        if let (Some((c, current)), Some(Some(f))) = (&mut self.frequency, get(8))
+            && let Ok(f) = u16::try_from(f)
+            && c.allows(f)
+        {
+            *current = f;
+        }
         Ok(())
     }
 
@@ -650,6 +829,16 @@ impl Level {
         now: u64,
         out: &mut Out,
     ) -> Result<(), Status> {
+        #[cfg(feature = "provisional")]
+        if attribute == attr::CURRENT_FREQUENCY {
+            let (c, _) = self.frequency.ok_or(Status::UNSUPPORTED_ATTRIBUTE)?;
+            let f = super::uint(v)
+                .and_then(|f| u16::try_from(f).ok())
+                .filter(|f| c.allows(*f))
+                .ok_or(Status::CONSTRAINT_ERROR)?;
+            self.set_frequency(f, false, now, out);
+            return Ok(());
+        }
         if attribute != attr::CURRENT_LEVEL {
             return Err(Status::UNSUPPORTED_ATTRIBUTE);
         }
@@ -683,6 +872,35 @@ pub(crate) fn temporary(options: u8, fv: &Value, mask_tag: u8) -> u8 {
 }
 
 impl Device {
+    /// With the Level Control cluster's Frequency feature (provisional):
+    /// after [`Device::with_level`], whose cluster it adds to.
+    #[cfg(feature = "provisional")]
+    pub fn with_level_frequency(mut self, frequency: Frequency) -> Self {
+        if let Some(l) = &mut self.level {
+            l.frequency = Some((frequency, frequency.current));
+        }
+        self
+    }
+
+    /// MoveToClosestFrequency (App 1.6.7.5), or a scene's
+    /// CurrentFrequency.
+    #[cfg(feature = "provisional")]
+    pub(crate) fn frequency_move(&mut self, requested: u16, now: u64) -> Result<(), Status> {
+        let Some(l) = &mut self.level else {
+            return Err(Status::UNSUPPORTED_COMMAND);
+        };
+        if l.frequency.is_none() {
+            return Err(Status::UNSUPPORTED_COMMAND);
+        }
+        let to = l
+            .closest_frequency(requested)
+            .ok_or(Status::CONSTRAINT_ERROR)?;
+        l.set_frequency(to, true, now, &mut self.out);
+        self.out.effects.push(Effect::Frequency { frequency: to });
+        self.scene_state_changed();
+        Ok(())
+    }
+
     /// Whether the level jumps at once whatever transition time applies:
     /// a pump's setpoint does (DEV 5.5.6.1, 5.5.6.2).
     pub(crate) fn level_instant(&self) -> bool {
@@ -818,6 +1036,10 @@ impl Device {
     pub(crate) fn level_tick(&mut self, now: u64) {
         self.level_settle(now);
         let Some(l) = &mut self.level else { return };
+        #[cfg(feature = "provisional")]
+        if l.frequency_marks.1.is_some_and(|h| h <= now) {
+            out_frequency(l, now, &mut self.out);
+        }
         if l.ramp.is_some() {
             if l.last_mark.is_none_or(|m| now >= m + 1000) {
                 l.mark(now, false, &mut self.out);
@@ -832,6 +1054,19 @@ impl Device {
         let Some(l) = &self.level else {
             return status(Status::UNSUPPORTED_COMMAND);
         };
+        #[cfg(feature = "provisional")]
+        if command == cmd::MOVE_TO_CLOSEST_FREQUENCY {
+            let Some(f) = fields::uint(fv, 0).and_then(|f| u16::try_from(f).ok()) else {
+                return status(Status::INVALID_COMMAND);
+            };
+            return status(match self.frequency_move(f, now) {
+                Ok(()) => Status::SUCCESS,
+                Err(s) => s,
+            });
+        }
+        if command > cmd::STOP_WITH_ON_OFF {
+            return status(Status::UNSUPPORTED_COMMAND);
+        }
         let with = matches!(
             command,
             cmd::MOVE_TO_LEVEL_WITH_ON_OFF
@@ -904,4 +1139,12 @@ impl Device {
         self.level_command_options = None;
         status(Status::SUCCESS)
     }
+}
+
+/// Marks a held change of CurrentFrequency reportable, now its second is
+/// up.
+#[cfg(feature = "provisional")]
+fn out_frequency(l: &mut Level, now: u64, out: &mut Out) {
+    out.changed.push((ID, attr::CURRENT_FREQUENCY));
+    l.frequency_marks = (Some(now), None);
 }

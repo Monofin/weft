@@ -2,7 +2,8 @@
 //! management is the Groupcast cluster's (11.2.4.2), and this cluster
 //! manages the key sets and shows the GroupKeyMap and GroupTable views of
 //! the memberships. The provisional GroupcastAdoption attribute and
-//! CacheAndSync feature are not supported (2.13.4, the development notes).
+//! CacheAndSync feature are there only with the `provisional` cargo
+//! feature.
 
 use weft_im::engine::model::{ClusterServer, Invoked, Request, WriteOp};
 use weft_im::model::cluster::{
@@ -38,6 +39,9 @@ pub mod attr {
     pub const GROUP_TABLE: u32 = 0x0001;
     pub const MAX_GROUPS_PER_FABRIC: u32 = 0x0002;
     pub const MAX_GROUP_KEYS_PER_FABRIC: u32 = 0x0003;
+    /// Provisional: present only with the `provisional` feature.
+    #[cfg(feature = "provisional")]
+    pub const GROUPCAST_ADOPTION: u32 = 0x0004;
 }
 
 /// Command IDs (11.2.7).
@@ -135,7 +139,21 @@ static INFO_ENTRY: DataType = st(Kind::Struct(&INFO_STRUCT), false, Constraint::
 static INFO_LIST: DataType = st(Kind::List(&INFO_ENTRY), false, Constraint::Desc);
 static IDS: DataType = st(Kind::List(&U16), false, Constraint::All);
 
-static ATTRIBUTES: [AttributeDef; 4] = [
+#[cfg(feature = "provisional")]
+static ADOPTION_FIELDS: [Field; 1] = [f(0, "GroupcastAdopted", &t::BOOL, "M")];
+/// GroupcastAdoptionStruct (11.2.5.6), provisional.
+#[cfg(feature = "provisional")]
+pub static ADOPTION_STRUCT: StructDef = StructDef {
+    name: "GroupcastAdoptionStruct",
+    fields: &ADOPTION_FIELDS,
+    fabric_scoped: true,
+};
+#[cfg(feature = "provisional")]
+static ADOPTION_ENTRY: DataType = st(Kind::Struct(&ADOPTION_STRUCT), false, Constraint::All);
+#[cfg(feature = "provisional")]
+static ADOPTION_LIST: DataType = st(Kind::List(&ADOPTION_ENTRY), false, Constraint::Desc);
+
+static ATTRIBUTES: &[AttributeDef] = &[
     // RW VM F, C N.
     AttributeDef::rw(attr::GROUP_KEY_MAP, "GroupKeyMap", &MAP_LIST, "M")
         .access(Some(Privilege::View), Some(Privilege::Manage))
@@ -151,6 +169,17 @@ static ATTRIBUTES: [AttributeDef; 4] = [
         "M",
     )
     .q(quality::FIXED),
+    // RW A F, N.
+    #[cfg(feature = "provisional")]
+    AttributeDef::rw(
+        attr::GROUPCAST_ADOPTION,
+        "GroupcastAdoption",
+        &ADOPTION_LIST,
+        "P, GCAST",
+    )
+    .access(Some(Privilege::Administer), Some(Privilege::Administer))
+    .fabric(false)
+    .q(quality::NON_VOLATILE),
 ];
 
 static WRITE_FIELDS: [Field; 1] = [f(0, "GroupKeySet", &SET, "M")];
@@ -219,7 +248,7 @@ pub static DEF: ClusterDef = ClusterDef {
     classification: Classification::Utility,
     quality: 0,
     features: &FEATURES,
-    attributes: &ATTRIBUTES,
+    attributes: ATTRIBUTES,
     commands: &COMMANDS,
     events: &[],
 };
@@ -236,8 +265,12 @@ fn list(items: impl IntoIterator<Item = Value>) -> Value {
     Value::Array(items.into_iter().map(Element::anonymous).collect())
 }
 
-/// The GroupKeyMap entries of one fabric.
+/// The GroupKeyMap entries of one fabric: none once it has adopted
+/// Groupcast (11.2.6.1).
 fn map_entries(c: &crate::core::NodeCore, fabric: u8) -> Vec<Value> {
+    if c.groups.groupcast_adopted(fabric) {
+        return Vec::new();
+    }
     c.groups
         .key_map(fabric)
         .into_iter()
@@ -257,6 +290,10 @@ fn table_entries(c: &crate::core::NodeCore, fabric: u8) -> Vec<Value> {
     let Some(fg) = c.groups.fabric(fabric) else {
         return Vec::new();
     };
+    // Empty once the fabric has adopted Groupcast (11.2.6.2).
+    if fg.groupcast_adopted == Some(true) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for m in fg.members.iter().filter(|m| !m.endpoints.is_empty()) {
         let eps: Vec<u16> = m.endpoints.iter().copied().collect();
@@ -300,10 +337,10 @@ fn key_set_write(fv: &Value) -> Result<KeySetWrite, Status> {
 }
 
 /// A GroupKeySetStruct with its epoch keys null (11.2.7.2).
-fn set_value(id: u16, starts: &[u64]) -> Value {
+fn set_value(id: u16, policy: u8, starts: &[u64]) -> Value {
     let mut m = vec![
         ctx(0, Value::Unsigned(id.into())),
-        ctx(1, Value::Unsigned(0)),
+        ctx(1, Value::Unsigned(policy.into())),
     ];
     for slot in 0..3u8 {
         m.push(ctx(2 + 2 * slot, Value::Null));
@@ -329,6 +366,52 @@ impl GroupKeyManagement {
     }
 }
 
+#[cfg(feature = "provisional")]
+impl GroupKeyManagement {
+    /// A write of the accessing fabric's GroupcastAdoption entries: at most
+    /// one (CORE-11.2.6.5-002). A change of adoption changes what the
+    /// fabric sees in GroupKeyMap and GroupTable.
+    fn write_adoption(&mut self, req: &mut Request<'_>, op: WriteOp) -> Result<(), StatusIB> {
+        let fabric = req
+            .accessing()
+            .fabric()
+            .ok_or(StatusIB::new(Status::UNSUPPORTED_ACCESS))?;
+        let entry = |v: &Value| match fields::get(v, 0) {
+            Some(Value::Bool(b)) => Ok(*b),
+            _ => Err(StatusIB::new(Status::INVALID_DATA_TYPE)),
+        };
+        let c = &mut *lock(&self.core);
+        let before = c.groups.groupcast_adoption(fabric);
+        let after = match op {
+            WriteOp::Replace(Value::Array(items)) => match &items[..] {
+                [] => None,
+                [one] => Some(entry(&one.value)?),
+                _ => return Err(StatusIB::new(Status::CONSTRAINT_ERROR)),
+            },
+            WriteOp::Append(v) => {
+                let a = entry(&v)?;
+                if before.is_some() {
+                    return Err(StatusIB::new(Status::CONSTRAINT_ERROR));
+                }
+                Some(a)
+            }
+            WriteOp::Replace(_) => return Err(StatusIB::new(Status::INVALID_DATA_TYPE)),
+        };
+        if before == after {
+            return Ok(());
+        }
+        c.groups.set_groupcast_adoption(fabric, after);
+        c.changed(ID, attr::GROUPCAST_ADOPTION);
+        if before.unwrap_or(false) != after.unwrap_or(false) {
+            c.changed(ID, attr::GROUP_KEY_MAP);
+            c.changed(ID, attr::GROUP_TABLE);
+        }
+        c.push_persist();
+        flush(c, req);
+        Ok(())
+    }
+}
+
 impl ClusterServer for GroupKeyManagement {
     fn read(&self, _req: &Request<'_>, attribute: u32) -> Result<Value, Status> {
         let c = lock(&self.core);
@@ -341,6 +424,13 @@ impl ClusterServer for GroupKeyManagement {
             attr::MAX_GROUP_KEYS_PER_FABRIC => {
                 Value::Unsigned(c.groups.limits.key_sets_per_fabric.into())
             }
+            // One entry per fabric that wrote one (11.2.6.5).
+            #[cfg(feature = "provisional")]
+            attr::GROUPCAST_ADOPTION => list(fabrics.iter().filter_map(|f| {
+                c.groups
+                    .groupcast_adoption(*f)
+                    .map(|a| Value::Structure(vec![ctx(0, Value::Bool(a)), fabric_index(*f)]))
+            })),
             _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
         })
     }
@@ -351,6 +441,10 @@ impl ClusterServer for GroupKeyManagement {
         attribute: u32,
         op: WriteOp,
     ) -> Result<(), StatusIB> {
+        #[cfg(feature = "provisional")]
+        if attribute == attr::GROUPCAST_ADOPTION {
+            return self.write_adoption(req, op);
+        }
         if attribute != attr::GROUP_KEY_MAP {
             return Err(StatusIB::new(Status::UNSUPPORTED_WRITE));
         }
@@ -358,6 +452,11 @@ impl ClusterServer for GroupKeyManagement {
             .accessing()
             .fabric()
             .ok_or(StatusIB::new(Status::UNSUPPORTED_ACCESS))?;
+        // A fabric that has adopted Groupcast maps its keys through the
+        // Groupcast cluster only (11.2.6.1).
+        if lock(&self.core).groups.groupcast_adopted(fabric) {
+            return Err(StatusIB::new(Status::INVALID_IN_STATE));
+        }
         let entry = |v: &Value| -> Result<(u16, u16), StatusIB> {
             let g = fields::uint(v, 1).and_then(|x| u16::try_from(x).ok());
             let s = fields::uint(v, 2).and_then(|x| u16::try_from(x).ok());
@@ -436,17 +535,19 @@ impl ClusterServer for GroupKeyManagement {
             }
             cmd::KEY_SET_READ => {
                 let id = id();
-                let starts: Option<Vec<u64>> = if id == IPK_KEY_SET {
-                    Some(fb.ipks.iter().map(|(t, _)| *t).collect())
+                // The IPK's set is TrustFirst: it secures no group
+                // messages.
+                let starts: Option<(u8, Vec<u64>)> = if id == IPK_KEY_SET {
+                    Some((0, fb.ipks.iter().map(|(t, _)| *t).collect()))
                 } else {
                     c.groups
                         .key_set(fabric, id)
-                        .map(|s| s.epochs.iter().map(|e| e.start).collect())
+                        .map(|s| (s.policy as u8, s.epochs.iter().map(|e| e.start).collect()))
                 };
                 match starts {
-                    Some(t) => Invoked::Response(
+                    Some((p, t)) => Invoked::Response(
                         cmd::KEY_SET_READ_RESPONSE,
-                        Value::Structure(vec![ctx(0, set_value(id, &t))]),
+                        Value::Structure(vec![ctx(0, set_value(id, p, &t))]),
                     ),
                     None => Invoked::Status(StatusIB::new(Status::NOT_FOUND)),
                 }
