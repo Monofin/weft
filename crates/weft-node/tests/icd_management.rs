@@ -947,7 +947,7 @@ fn check_in_backoff() {
 // req: CORE-4.22.1.2-001, CORE-4.22.1.2-002, CORE-4.22.2.2-004, CORE-4.22.3.3-001, CORE-4.22.3.3-002, CORE-4.22.3.3-003, CORE-4.22.3.3-004, CORE-4.22.3.4-002, CORE-4.22.3.4-003, CORE-4.22.4.2-001, CORE-4.22.4.2-002, CORE-4.22.4.2-003, CORE-4.22.4.2-004, CORE-4.22.4.2-005, CORE-4.22.4.2-006, CORE-4.22.4.2-007, CORE-4.22.4.2-008, CORE-4.22.4.2-009, CORE-4.22.4.2-010, CORE-4.22.4.2-011, CORE-4.22.4.2-012, CORE-4.22.4.2-013, CORE-4.22.4.2-014, CORE-4.22.4.2-015, CORE-4.22.4.2-016, CORE-4.22.4.2-018, CORE-4.22.4.2-019, CORE-4.22.4.2-020
 #[test]
 fn check_in_client_side() {
-    let m = check_in::seal(&KEY, 7, &[]);
+    let m = check_in::seal(&KEY, 7, &[]).unwrap();
     assert_eq!(m.len(), 13 + 4 + 16);
     let o = check_in::open(&KEY, &m).unwrap();
     assert_eq!(o.counter, 7);
@@ -959,18 +959,18 @@ fn check_in_client_side() {
         (KEY, ClientCounter::new(u32::MAX - 1)),
     ];
     // Across the rollover: start 2^32 - 2, counter 1 is offset 3.
-    let m = check_in::seal(&KEY, 1, b"ab");
+    let m = check_in::seal(&KEY, 1, b"ab").unwrap();
     let acc = check_in::receive(&mut keys, &m).unwrap();
     assert_eq!(acc.index, 1);
     assert_eq!(acc.opened.application_data, b"ab");
     assert_eq!(keys[1].1.offset, 3);
     // Not past the last offset: discarded.
-    let m0 = check_in::seal(&KEY, 0, b"ab");
+    let m0 = check_in::seal(&KEY, 0, b"ab").unwrap();
     assert!(check_in::receive(&mut keys, &m0).is_none());
     assert!(check_in::receive(&mut keys, &m).is_none());
     // A nonce that does not belong to the counter: discarded, though the
     // AEAD itself verifies.
-    let mut forged = check_in::seal(&KEY, 9, &[]);
+    let mut forged = check_in::seal(&KEY, 9, &[]).unwrap();
     let wrong = check_in::nonce(&KEY, 10);
     let ct = weft_crypto::aead_encrypt(
         &weft_crypto::SymmetricKey(KEY),
@@ -983,13 +983,13 @@ fn check_in_client_side() {
     forged.extend_from_slice(&ct);
     assert!(check_in::receive(&mut keys, &forged).is_none());
     // No key works: discarded.
-    let m = check_in::seal(&[0x44; 16], 5, &[]);
+    let m = check_in::seal(&[0x44; 16], 5, &[]).unwrap();
     assert!(check_in::receive(&mut keys, &m).is_none());
     // Half the counter space used: refresh.
     let mut keys = [(KEY, ClientCounter::new(10))];
-    let m = check_in::seal(&KEY, 10 + (1 << 31) - 1, &[]);
+    let m = check_in::seal(&KEY, 10 + (1 << 31) - 1, &[]).unwrap();
     assert!(!check_in::receive(&mut keys, &m).unwrap().refresh);
-    let m = check_in::seal(&KEY, 10 + (1 << 31), &[]);
+    let m = check_in::seal(&KEY, 10 + (1 << 31), &[]).unwrap();
     assert!(check_in::receive(&mut keys, &m).unwrap().refresh);
 }
 

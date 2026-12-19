@@ -50,6 +50,7 @@ use crate::clusters::bridged_device::{self, BridgedDevice};
 use crate::clusters::commissioner_control as cctrl;
 use crate::clusters::ecosystem_information as eco;
 use crate::clusters::general_diagnostics as gd;
+use crate::clusters::joint_fabric_datastore as jfds;
 use crate::clusters::power_source::{self, PowerSource};
 use crate::clusters::power_topology::{self, PowerTopology};
 use crate::clusters::{self, RootConfig, Shared, basic_information as bi, root_clusters};
@@ -62,6 +63,7 @@ use crate::persist::{Corrupt, Fields, c};
 
 mod bdx_glue;
 mod ota_glue;
+mod udc_glue;
 pub use bdx_glue::BDX_MAX_BLOCK;
 pub use ota_glue::{OTA_BLOCK, OTA_DOWNLOAD_IDLE};
 
@@ -168,7 +170,19 @@ impl Store for FileStore {
 /// A record in memory, shared with whoever holds a clone: for tests, and
 /// for restarting a node in the same process.
 #[derive(Clone, Default)]
-pub struct MemoryStore(pub Arc<Mutex<Option<Vec<u8>>>>);
+pub struct MemoryStore(
+    pub Arc<Mutex<Option<Vec<u8>>>>,
+    /// How many of the next saves fail, as a broken medium's would.
+    Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl MemoryStore {
+    /// Makes the next `n` saves fail, leaving the record as it was: for
+    /// testing how the node meets a store that cannot be written.
+    pub fn refuse_saves(&self, n: u32) {
+        self.1.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl Store for MemoryStore {
     fn load(&mut self) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -181,6 +195,17 @@ impl Store for MemoryStore {
     }
 
     fn save(&mut self, record: &[u8]) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let mut n = self.1.load(Ordering::SeqCst);
+        while n > 0 {
+            match self
+                .1
+                .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Err(io::Error::other("the store refused the save")),
+                Err(m) => n = m,
+            }
+        }
         *self
             .0
             .lock()
@@ -393,6 +418,11 @@ pub struct Config {
     /// driver of the node then listens: [`crate::io::run_with`] does when
     /// given a listener.
     pub tcp: Option<usize>,
+    /// The node as a Joint Fabric Administrator (Core 12.2), which then
+    /// takes [`Node::joint_fabric_administrator`] for the endpoint of the
+    /// Joint Fabric Administrator device type and publishes the JF key.
+    /// `None`: the node takes no part in a Joint Fabric.
+    pub joint_fabric: Option<crate::joint_fabric::Config>,
 }
 
 /// Request paths the node accepts in one subscription by default.
@@ -425,6 +455,7 @@ impl Config {
                 ota_requestor: None,
                 ota_provider: None,
                 tls: None,
+                joint_fabric_datastore: None,
             },
             engine: EngineConfig {
                 subscriptions_per_fabric: SUBSCRIPTIONS_PER_FABRIC,
@@ -445,8 +476,41 @@ impl Config {
             terms: None,
             icd: None,
             tcp: None,
+            joint_fabric: None,
         }
     }
+}
+
+/// The PBKDF iterations of a Joint Commissioning window the node opens
+/// itself.
+pub const JOINT_WINDOW_ITERATIONS: u32 = 10_000;
+
+/// A Joint Commissioning window the node opened itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JointWindow {
+    /// The new passcode.
+    pub passcode: u32,
+    /// The window's discriminator.
+    pub discriminator: u16,
+    /// The 11-digit Manual Pairing Code to present (5.6.3.1).
+    pub manual_code: String,
+    /// The QR code string to present as well where a display allows
+    /// (5.6.3.1 item 2): the node's Vendor ID and Product ID, standard
+    /// flow, on-network discovery only.
+    pub qr_code: String,
+}
+
+/// Why a Joint Fabric request of the application failed.
+#[derive(Debug)]
+pub enum JointFabricError {
+    /// The node is not configured as a Joint Fabric Administrator.
+    NotConfigured,
+    /// No such fabric in the node's table.
+    NoSuchFabric,
+    /// Refused as the command would be.
+    Refused(crate::core::Refused),
+    /// The store failed.
+    Io(io::Error),
 }
 
 /// Why a node could not start.
@@ -839,6 +903,8 @@ pub struct Node<St: Store> {
     /// ICD: whether something holds the node in Active Mode, as of the
     /// last round.
     icd_held: bool,
+    /// The Commissionee's side of User Directed Commissioning (5.3).
+    udc: crate::udc::Commissionee,
     /// ICD: the last address each client node spoke from, by fabric and
     /// Node ID, for Check-In messages.
     icd_addresses: BTreeMap<(u8, u64), SocketAddr>,
@@ -935,6 +1001,15 @@ impl<St: Store> Node<St> {
             core.icd = Some(crate::icd::Icd::new(ic.clone(), initial, now));
         }
         core.tls = cfg.root.tls.map(clusters::tls::Tls::new);
+        core.jf_datastore = cfg
+            .root
+            .joint_fabric_datastore
+            .clone()
+            .map(|c| clusters::joint_fabric_datastore::Datastore::new(c, now));
+        core.joint_fabric = cfg
+            .joint_fabric
+            .clone()
+            .map(crate::joint_fabric::JointFabric::new);
         let state = match store.load().map_err(StartError::Io)? {
             Some(r) => decode_state(&r).map_err(StartError::Corrupt)?,
             None => State::default(),
@@ -1163,6 +1238,7 @@ impl<St: Store> Node<St> {
             bdx: Default::default(),
             ota: Default::default(),
             icd_held: false,
+            udc: crate::udc::Commissionee::default(),
             icd_addresses: BTreeMap::new(),
             icd_pending: Vec::new(),
             icd_published,
@@ -1256,6 +1332,9 @@ impl<St: Store> Node<St> {
         // A message reaching an ICD is network activity (9.15.1.6).
         if let Some(icd) = self.core().icd.as_mut() {
             icd.activity(now);
+        }
+        if self.udc_receive(data, from, now) {
+            return Ok(());
         }
         self.sessions.receive_at(data, from, to, now);
         self.pump(now)
@@ -1351,6 +1430,7 @@ impl<St: Store> Node<St> {
             self.bdx_due(),
             self.ota_due(),
             icd,
+            self.udc.retries.poll_timeout(),
         ]
         .into_iter()
         .flatten()
@@ -1360,6 +1440,7 @@ impl<St: Store> Node<St> {
     /// Runs what is due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) -> io::Result<()> {
         self.sessions.handle_timeout(now);
+        self.udc_retries(now);
         self.core().handle_timeout(now);
         if self.power_due.is_some_and(|d| d <= now) {
             self.report_power_due(now);
@@ -1450,7 +1531,13 @@ impl<St: Store> Node<St> {
                     self.engine.emit(ev);
                 }
             }
-            self.effects.extend(out.effects.into_iter().map(|e| (n, e)));
+            let mut effects = out.effects;
+            for e in &mut effects {
+                if let app::Effect::Camera(app::camera::Action::Chime(p)) = e {
+                    p.speaker = self.chime_speaker(n, ms);
+                }
+            }
+            self.effects.extend(effects.into_iter().map(|e| (n, e)));
             for c in out.commands {
                 if c.ticket != 0 {
                     self.awaiting
@@ -1463,6 +1550,30 @@ impl<St: Store> Node<St> {
             }
         }
         self.app_due = due.map(|d| now + std::time::Duration::from_millis(d.saturating_sub(ms)));
+    }
+
+    /// The Speaker composed below chime endpoint `chime`, as it stands
+    /// (DEV 16.7.3): the first child endpoint listing the Speaker device
+    /// type that has an On/Off cluster.
+    fn chime_speaker(&mut self, chime: u16, ms: u64) -> Option<app::chime::Speaker> {
+        let speaker = crate::device_types::SPEAKER.id;
+        let d = self
+            .engine
+            .model
+            .endpoints
+            .iter_mut()
+            .filter(|(_, e)| e.parent == chime && e.device_types.iter().any(|&(t, _)| t == speaker))
+            .find_map(|(_, e)| device_of(e))?;
+        let d = app::lock(&d);
+        let on = match d.peek(app::on_off::ID, 0x0000, ms)? {
+            Value::Bool(b) => b,
+            _ => return None,
+        };
+        let level = match d.peek(app::level::ID, 0x0000, ms) {
+            Some(Value::Unsigned(l)) => u8::try_from(l).ok(),
+            _ => None,
+        };
+        Some(app::chime::Speaker { on, level })
     }
 
     /// Makes the timed changes of actions that are due (9.14.6).
@@ -1659,6 +1770,12 @@ impl<St: Store> Node<St> {
             violations.extend(crate::device_types::check_primary(p, &endpoint));
         }
         violations.extend(self.name_clash(&mut endpoint));
+        if let Some(d) = device_of(&mut endpoint) {
+            let d = app::lock(&d);
+            violations.extend(crate::device_types::check_values(&endpoint, &|c, a| {
+                d.peek(c, a, 0)
+            }));
+        }
         if !violations.is_empty() {
             return Err(ExposeError::DeviceType(violations));
         }
@@ -1689,9 +1806,15 @@ impl<St: Store> Node<St> {
                 d.powered_up(ms);
             }
         }
+        let joint = endpoint
+            .clusters
+            .contains_key(&clusters::joint_fabric_administrator::ID);
         self.engine
             .add_endpoint(number, endpoint, !returning)
             .map_err(ExposeError::Composition)?;
+        if joint && let Some(j) = &mut self.core().joint_fabric {
+            j.endpoint = Some(number);
+        }
         self.allocation = trial;
         self.returning.remove(key);
         self.allocation.entities.insert(
@@ -1853,12 +1976,21 @@ impl<St: Store> Node<St> {
         data: Value,
         now: Instant,
     ) -> NewEvent {
+        // An EVSE's events are its diagnostic log, best read against the
+        // user's own account of when things went wrong: they carry UTC
+        // when the node knows it (App 9.3.5.1).
+        let timestamp = match self.clock {
+            Some(c) if cluster == app::energy_evse::ID => {
+                Timestamp::Posix(c.posix_ms_at(self.ms(now)))
+            }
+            _ => self.engine.timestamp(now),
+        };
         NewEvent {
             priority,
             endpoint,
             cluster,
             event,
-            timestamp: self.engine.timestamp(now),
+            timestamp,
             fabric: None,
             data,
         }
@@ -1939,9 +2071,226 @@ impl<St: Store> Node<St> {
             Some(true) => {
                 self.engine
                     .changed(n, bridged_device::ID, bridged_device::attr::NODE_LABEL);
+                // The same name in every Ecosystem Information entry for the
+                // device (Core 12.6.5).
+                if !label.is_empty() {
+                    let now_us = self.clock.map(|c| c.utc_ms_at(self.ms(now)) * 1000);
+                    let mut all = Vec::new();
+                    for (&e, ep) in self.engine.model.endpoints.iter_mut() {
+                        if let Some(eco) = ecosystem_of(ep) {
+                            all.extend(
+                                eco.rename(n, label, now_us)
+                                    .into_iter()
+                                    .map(|a| (e, eco::ID, a)),
+                            );
+                        }
+                    }
+                    if !all.is_empty() {
+                        self.engine.changed_all(&all);
+                        self.dirty = true;
+                    }
+                }
                 self.pump(now).map_err(ExposeError::Io)
             }
         }
+    }
+
+    /// The Joint Fabric Administrator cluster (11.25) for the endpoint of
+    /// the Joint Fabric Administrator device type (DEV 2.9), which also
+    /// needs the Joint Fabric Datastore cluster. The node must be
+    /// configured with [`Config::joint_fabric`].
+    pub fn joint_fabric_administrator(
+        &self,
+    ) -> Result<Cluster, weft_im::model::cluster::ConfigError> {
+        clusters::joint_fabric_administrator::cluster(self.core.clone())
+    }
+
+    fn with_joint_fabric<T>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut NodeCore) -> Result<T, JointFabricError>,
+    ) -> Result<T, JointFabricError> {
+        let out = {
+            let mut c = self.core();
+            c.set_now(now);
+            if c.joint_fabric.is_none() {
+                return Err(JointFabricError::NotConfigured);
+            }
+            f(&mut c)?
+        };
+        self.pump(now).map_err(JointFabricError::Io)?;
+        Ok(out)
+    }
+
+    /// The key that signs the ICA CSR: that of the ICA of the node's own
+    /// ecosystem, whose ICAC is in the fabric AdministratorFabricIndex
+    /// names (12.2.5.4).
+    pub fn set_joint_fabric_signer(
+        &mut self,
+        signer: Box<dyn crate::joint_fabric::IcaSigner>,
+    ) -> Result<(), JointFabricError> {
+        let mut c = self.core();
+        let j = c
+            .joint_fabric
+            .as_mut()
+            .ok_or(JointFabricError::NotConfigured)?;
+        j.set_signer(Some(signer));
+        Ok(())
+    }
+
+    /// Sets AdministratorFabricIndex (11.25.5.1): the fabric of the node's
+    /// table it administers as a Joint Fabric Administrator, or none.
+    pub fn set_administrator_fabric_index(
+        &mut self,
+        fabric: Option<u8>,
+        now: Instant,
+    ) -> Result<(), JointFabricError> {
+        self.with_joint_fabric(now, |c| {
+            if fabric.is_some_and(|f| c.fabrics.get(f).is_none()) {
+                return Err(JointFabricError::NoSuchFabric);
+            }
+            let j = c.joint_fabric.as_mut().expect("checked");
+            if j.set_admin_fabric(fabric) {
+                c.joint_fabric_attribute_changed();
+            }
+            Ok(())
+        })
+    }
+
+    /// The node's role in the Joint Fabric, as the application decides it
+    /// with the user: an anchor that created the Joint Fabric, or the
+    /// anchor a transfer made of it (12.2.6 step 4.g). The JF key follows
+    /// (4.3.1.13).
+    pub fn set_joint_fabric_role(
+        &mut self,
+        role: crate::joint_fabric::Role,
+        now: Instant,
+    ) -> Result<(), JointFabricError> {
+        self.with_joint_fabric(now, |c| {
+            c.joint_fabric.as_mut().expect("checked").set_role(role);
+            c.joint_fabric_attribute_changed();
+            Ok(())
+        })
+    }
+
+    /// Whether the user consents to hand the anchor role to another
+    /// administrator (12.2.6): checked when a TransferAnchorRequest comes.
+    pub fn set_anchor_transfer_consent(&mut self, consent: bool) -> Result<(), JointFabricError> {
+        let mut c = self.core();
+        let j = c
+            .joint_fabric
+            .as_mut()
+            .ok_or(JointFabricError::NotConfigured)?;
+        j.set_transfer_consent(consent);
+        Ok(())
+    }
+
+    /// Whether a Joint Fabric Datastore entry is Pending or DeletePending,
+    /// which holds off an Anchor Transfer (12.2.6 step 2.c).
+    pub fn set_joint_fabric_datastore_busy(&mut self, busy: bool) -> Result<(), JointFabricError> {
+        let mut c = self.core();
+        let j = c
+            .joint_fabric
+            .as_mut()
+            .ok_or(JointFabricError::NotConfigured)?;
+        j.set_datastore_busy(busy);
+        Ok(())
+    }
+
+    /// What the Joint Fabric Administrator cluster asks of the
+    /// application.
+    pub fn take_joint_fabric_events(&mut self) -> Vec<crate::joint_fabric::JointFabricEvent> {
+        self.core()
+            .joint_fabric
+            .as_mut()
+            .map(|j| j.take_events())
+            .unwrap_or_default()
+    }
+
+    /// JFCrossSignedICAC: the ICAC the Joint Fabric's anchor cross-signed
+    /// for the node's ICA (12.2.5 step 8).
+    pub fn joint_fabric_icac(&self) -> Option<crate::joint_fabric::CrossSigned> {
+        self.core().joint_fabric.as_ref()?.cross_signed().cloned()
+    }
+
+    /// AdministratorFabricIndex.
+    pub fn administrator_fabric_index(&self) -> Option<u8> {
+        self.core().joint_fabric.as_ref()?.admin_fabric()
+    }
+
+    /// The VendorID the node's fabric table holds for the fabric
+    /// AdministratorFabricIndex names: the AdminVendorId of AddNOC when a
+    /// node is moved onto the Joint Fabric (12.2.5).
+    pub fn joint_fabric_vendor(&self) -> Option<u16> {
+        let c = self.core();
+        let f = c.joint_fabric.as_ref()?.admin_fabric()?;
+        c.fabrics.get(f).map(|x| x.vendor_id)
+    }
+
+    /// The JF value the node publishes (4.3.1.13), if any.
+    pub fn joint_fabric_txt(&self) -> Option<u8> {
+        self.core().joint_fabric.as_ref()?.txt()
+    }
+
+    /// The user enabled the Joint Commissioning Method on the node itself
+    /// (12.2.5 step 1.b, 12.2.5.2): a window for it with a new random
+    /// passcode (12.2.5 step 2), open for `timeout_s` seconds. The
+    /// application presents the code as for ECM (5.6.3.1).
+    pub fn open_joint_commissioning_window(
+        &mut self,
+        timeout_s: u16,
+        now: Instant,
+    ) -> Result<JointWindow, JointFabricError> {
+        self.with_joint_fabric(now, |c| {
+            let (passcode, discriminator, salt) = {
+                let d = c.drbg();
+                let passcode = weft_onboarding::Passcode::generate(d);
+                let discriminator = weft_onboarding::Discriminator::random(d);
+                let mut salt = vec![0u8; 32];
+                d.generate(&mut salt, &[]);
+                (passcode, discriminator, salt)
+            };
+            let pbkdf = weft_crypto::PbkdfParams {
+                iterations: JOINT_WINDOW_ITERATIONS,
+                salt,
+            };
+            let verifier = weft_crypto::spake2p::VerifierValues::derive(passcode.value(), &pbkdf)
+                .map_err(|_| JointFabricError::Refused(crate::core::Refused::Failure))?;
+            c.open_joint_commissioning_window(
+                None,
+                timeout_s,
+                &verifier.to_bytes()[..],
+                discriminator.value(),
+                pbkdf.iterations,
+                &pbkdf.salt,
+            )
+            .map_err(JointFabricError::Refused)?;
+            // 5.6.3.1 item 1: the 11-digit Manual Pairing Code, with no
+            // VendorID or ProductID.
+            let manual = weft_onboarding::ManualCode {
+                short_discriminator: discriminator.short(),
+                passcode: passcode.clone(),
+                vendor_product: None,
+            }
+            .encode();
+            let qr = weft_onboarding::Payload {
+                vendor_id: c.info.vendor_id,
+                product_id: c.info.product_id,
+                flow: weft_onboarding::CommissioningFlow::Standard,
+                capabilities: weft_onboarding::Capabilities::ON_NETWORK,
+                discriminator,
+                passcode: passcode.clone(),
+                extensions: Default::default(),
+            }
+            .to_qr_string()
+            .map_err(|_| JointFabricError::Refused(crate::core::Refused::Failure))?;
+            Ok(JointWindow {
+                passcode: passcode.value(),
+                discriminator: discriminator.value(),
+                manual_code: manual,
+                qr_code: qr,
+            })
+        })
     }
 
     /// A Commissioner Control cluster (11.26) for the endpoint of the
@@ -2001,6 +2350,42 @@ impl<St: Store> Node<St> {
         self.pump(now).map_err(ExposeError::Io)
     }
 
+    /// The Joint Fabric Datastore (11.24), for the application to act on:
+    /// to anchor a Joint Fabric ([`jfds::Datastore::form`]), set its
+    /// Status, answer the Datastore's requests, run commands as a local
+    /// administrator, or review it. What changes is reported and saved.
+    /// `None` when the node has no Datastore.
+    pub fn joint_fabric_datastore<R>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut jfds::Datastore) -> R,
+    ) -> io::Result<Option<R>> {
+        let r = {
+            let mut c = self.core();
+            let utc = c.utc_s().unwrap_or(c.last_known_good);
+            let Some(ds) = c.jf_datastore.as_mut() else {
+                return Ok(None);
+            };
+            ds.set_utc(utc);
+            let r = f(ds);
+            c.jf_datastore_flush();
+            r
+        };
+        self.pump(now)?;
+        Ok(Some(r))
+    }
+
+    /// What the Joint Fabric Datastore asks of the application: changes
+    /// to carry to nodes, reads of nodes, and full lists to tell the user
+    /// of.
+    pub fn take_joint_fabric_requests(&mut self) -> Vec<jfds::DatastoreRequest> {
+        self.core()
+            .jf_datastore
+            .as_mut()
+            .map(|d| d.take_requests())
+            .unwrap_or_default()
+    }
+
     /// What the ecosystem shows `fabric` of the devices behind an exposed
     /// Bridged Node, on its Ecosystem Information cluster (9.17): checked,
     /// with the locations no device is in dropped and the edit times the
@@ -2026,6 +2411,32 @@ impl<St: Store> Node<St> {
             .collect();
         let mut directory = directory;
         directory.fill_device_types(&endpoints);
+        // A name the node shows in a device's Bridged Device Basic
+        // Information goes with the device here too (Core 12.6.5).
+        let labels: BTreeMap<u16, String> = self
+            .engine
+            .model
+            .endpoints
+            .iter_mut()
+            .filter_map(|(&n, e)| Some((n, bridged_of(e)?.node_label()?.to_owned())))
+            .collect();
+        for d in &mut directory.devices {
+            let Some((ep, label)) = d
+                .bridged_endpoint
+                .and_then(|ep| Some((ep, labels.get(&ep)?)))
+            else {
+                continue;
+            };
+            match &d.device_name {
+                None => d.device_name = Some(label.clone()),
+                Some(name) if name != label => {
+                    return Err(ExposeError::Ecosystem(Some(
+                        eco::DirectoryError::NameDiffers(ep),
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         directory
             .check(&endpoints)
             .map_err(|e| ExposeError::Ecosystem(Some(e)))?;
@@ -2571,6 +2982,14 @@ impl<St: Store> Node<St> {
     /// no such endpoint, or its client certificate is not provisioned.
     pub fn tls_endpoint(&self, fabric: u8, id: u16) -> Option<clusters::tls::EndpointMaterial> {
         self.core().tls.as_ref()?.material(fabric, id)
+    }
+
+    /// How the application's TLS stack connects to TLS Endpoint `id` of
+    /// `fabric`, and the judge of its handshake (Core 14.2, 14.5.7.1).
+    /// `None` as for [`Self::tls_endpoint`].
+    pub fn tls_client(&self, fabric: u8, id: u16) -> Option<crate::tls_client::TlsClient> {
+        let m = self.tls_endpoint(fabric, id)?;
+        Some(crate::tls_client::TlsClient::new(fabric, id, m))
     }
 
     /// Counts a user of TLS Endpoint `id` of `fabric` in (`true`) or out
@@ -3374,10 +3793,13 @@ impl<St: Store> Node<St> {
                 let mut c = self.core();
                 (c.take_changes(), c.take_leaving())
             };
-            let changes: Vec<_> = changes
-                .into_iter()
-                .map(|(cl, at)| (clusters::ROOT, cl, at))
-                .collect();
+            let changes: Vec<_> = {
+                let c = self.core();
+                changes
+                    .into_iter()
+                    .map(|(cl, at)| (c.change_endpoint(cl), cl, at))
+                    .collect()
+            };
             self.engine.changed_all(&changes);
             for f in leaving {
                 busy = true;
@@ -3410,12 +3832,57 @@ impl<St: Store> Node<St> {
         self.power_sources_changed();
         self.icd_step(now);
         let chain_time = self.core().chain_time();
-        self.sessions.set_chain_time(chain_time);
+        // Time achieved after the Last Known Good UTC Time served: sessions
+        // whose peer is not valid now are closed (3.5.6.1); their events
+        // are handled at once.
+        if !self.sessions.update_chain_time(chain_time, now).is_empty() {
+            return self.pump(now);
+        }
         self.advertise(now);
+        self.store_icd_registrations(now);
         if self.dirty {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// Stores the registration changes RegisterClient and UnregisterClient
+    /// made, then answers them: as prepared when the store took the
+    /// record, FAILURE with the change undone when it did not (9.16.7.1
+    /// steps 4 and 5, 9.16.7.3 step 5).
+    fn store_icd_registrations(&mut self, now: Instant) {
+        let saves = std::mem::take(&mut self.core().icd_saves);
+        if saves.is_empty() {
+            return;
+        }
+        let stored = self.save().is_ok();
+        if !stored {
+            let mut c = self.core();
+            if let Some(icd) = c.icd.as_mut() {
+                for s in saves.iter().rev() {
+                    icd.put_back(s.table.clone());
+                }
+            }
+            c.icd_flush();
+            drop(c);
+            self.dirty = true;
+        }
+        let mut t = Glue {
+            sessions: &mut self.sessions,
+            now,
+            sent: &mut self.im_sent,
+            reports: &mut self.reports_pending,
+        };
+        for s in saves {
+            let answer = if stored {
+                s.answer
+            } else {
+                weft_im::engine::model::Invoked::Status(weft_im::StatusIB::new(
+                    weft_im::Status::FAILURE,
+                ))
+            };
+            self.engine.complete_invoke(&mut t, s.ticket, answer);
+        }
     }
 
     fn save(&mut self) -> io::Result<()> {
@@ -3909,15 +4376,24 @@ impl<St: Store> Node<St> {
     /// (CORE-11.19.8.1-016) and its Commissioning Mode, and its records
     /// go when it closes (CORE-11.19.8.3-008).
     fn window_advertising(&mut self, now: Instant) {
-        let w = self.core().window().map(|w| (w.kind, w.discriminator));
+        let (w, jf) = {
+            let c = self.core();
+            (
+                c.window().map(|w| (w.kind, w.discriminator)),
+                c.joint_fabric.as_ref().and_then(|j| j.txt()),
+            )
+        };
         let Some(m) = &mut self.mdns else {
             return;
         };
+        // CORE-4.3.1.13: the JF key follows the node's Joint Fabric role.
+        m.identity.joint_fabric = jf;
         match w {
             Some((kind, discriminator)) => {
                 let mode = match kind {
                     WindowKind::Initial | WindowKind::Basic => CommissioningMode::Basic,
                     WindowKind::Enhanced => CommissioningMode::Enhanced,
+                    WindowKind::Joint => CommissioningMode::JointFabric,
                 };
                 let id = CommissionableIdentity {
                     discriminator,

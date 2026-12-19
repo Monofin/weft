@@ -28,6 +28,39 @@ pub fn within_validity(c: &MatterCert, at: u32) -> bool {
     at >= c.not_before && (c.not_after == 0 || at <= c.not_after)
 }
 
+/// When every certificate of a chain is valid at once: the latest
+/// not-before and the earliest not-after, `None` when none ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Validity {
+    /// The latest not-before, epoch-s.
+    pub not_before: u32,
+    /// The earliest not-after, epoch-s; `None` when no certificate ends.
+    pub not_after: Option<u32>,
+}
+
+impl Validity {
+    /// The span of the certificates given as Matter TLV.
+    pub fn of(certs: &[&[u8]]) -> Result<Self, CertError> {
+        let mut v = Self {
+            not_before: 0,
+            not_after: None,
+        };
+        for c in certs {
+            let c = MatterCert::decode(c)?;
+            v.not_before = v.not_before.max(c.not_before);
+            if c.not_after != 0 {
+                v.not_after = Some(v.not_after.map_or(c.not_after, |n| n.min(c.not_after)));
+            }
+        }
+        Ok(v)
+    }
+
+    /// Whether `at` (epoch-s) lies within the span.
+    pub fn contains(&self, at: u32) -> bool {
+        at >= self.not_before && self.not_after.is_none_or(|n| at <= n)
+    }
+}
+
 /// Checks a Root CA certificate on its own: an RCAC (6.5.6.3, 6.5.12),
 /// self-issued, and self-signed.
 pub fn check_root(rcac: &MatterCert) -> Result<(), CertError> {
@@ -160,4 +193,40 @@ pub fn verify_noc_chain_at(
             r => r,
         },
     }
+}
+
+/// Crypto_VerifyChain over an ICAC and the trusted RCAC alone, as AddICAC
+/// of the Joint Fabric Administrator cluster asks (11.25.6.3): the ICAC is
+/// an ICAC, the root issued it, and both are valid at `time` as
+/// [`verify_noc_chain_at`] treats it. Returns the decoded ICAC.
+pub fn verify_icac_chain_at(
+    icac: &[u8],
+    rcac: &[u8],
+    time: ChainTime,
+) -> Result<MatterCert, CertError> {
+    let i = MatterCert::decode(icac)?;
+    let r = MatterCert::decode(rcac)?;
+    if i.cert_type()? != CertType::Icac {
+        return Err(CertError::WrongType);
+    }
+    check_root(&r)?;
+    if r.basic_constraints().and_then(|b| b.1) == Some(0) {
+        return Err(CertError::Chain("path length constraint"));
+    }
+    check_link(&i, &r)?;
+    if let (Some(a), Some(b)) = (i.subject.fabric_id(), r.subject.fabric_id())
+        && a != b
+    {
+        return Err(CertError::Chain("fabric ID differs within the chain"));
+    }
+    let at = match time {
+        ChainTime::Trusted(t) => t,
+        // A lower bound on now: accept when some time no earlier than it
+        // falls within both validity periods.
+        ChainTime::LastKnownGood(t) => t.max(i.not_before).max(r.not_before),
+    };
+    if !within_validity(&i, at) || !within_validity(&r, at) {
+        return Err(CertError::Validity);
+    }
+    Ok(i)
 }

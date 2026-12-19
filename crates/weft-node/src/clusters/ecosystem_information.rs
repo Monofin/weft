@@ -243,6 +243,10 @@ pub enum DirectoryError {
     DuplicateLocation(String),
     /// No such fabric.
     Fabric,
+    /// A device on this endpoint is given a DeviceName other than the
+    /// NodeLabel the endpoint's Bridged Device Basic Information cluster
+    /// shows: a name shown there must be the one shown here (Core 12.6.5).
+    NameDiffers(u16),
 }
 
 /// A device type ID: a vendor prefix other than 0xFFFF and a suffix up to
@@ -563,6 +567,28 @@ impl EcosystemInformation {
             self.by_fabric.insert(fabric, new);
         }
         changed
+    }
+
+    /// The device on `endpoint` has been given the name `name` (its
+    /// NodeLabel): every fabric's entries for it show that name from now,
+    /// edited at `now_us` (Core 12.6.5). Returns the attributes that
+    /// changed.
+    pub fn rename(&mut self, endpoint: u16, name: &str, now_us: Option<u64>) -> Vec<u32> {
+        let mut changed = false;
+        for k in self.by_fabric.values_mut() {
+            for d in &mut k.devices {
+                if d.bridged_endpoint == Some(endpoint) && d.device_name.as_deref() != Some(name) {
+                    d.device_name = Some(name.to_owned());
+                    d.device_name_last_edit = Some(stamp(None, None, now_us));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            vec![attr::DEVICE_DIRECTORY]
+        } else {
+            Vec::new()
+        }
     }
 
     /// What `fabric` is shown now, with the edit times the node keeps.

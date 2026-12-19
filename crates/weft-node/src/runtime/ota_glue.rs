@@ -26,6 +26,10 @@ pub const OTA_DOWNLOAD_IDLE: Duration = Duration::from_secs(300);
 /// requestor over UDP.
 pub const OTA_BLOCK: u16 = 1024;
 
+/// The block size the requestor asks for, and the most the provider uses,
+/// on a session over TCP (11.20.3.5).
+pub const OTA_BLOCK_TCP: u16 = 8192;
+
 /// The least time between two AnnounceOTAProvider the node sends, and the
 /// most it waits before the first of a round (11.20.7.4.1 asks for spread
 /// announcements).
@@ -615,15 +619,25 @@ impl<St: Store> Node<St> {
         }
     }
 
+    /// A CASE session with the peer; one over TCP when there is one, for
+    /// its larger blocks.
     fn case_session(&self, fabric: u8, node: u64) -> Option<SessionHandle> {
-        self.sessions
+        let layer = self.sessions.message_layer();
+        let found: Vec<SessionHandle> = self
+            .sessions
             .sessions()
-            .find(|(_, i)| {
+            .filter(|(_, i)| {
                 i.establishment == Establishment::Case
                     && i.fabric_index == fabric
                     && i.peer_node_id == node
             })
             .map(|(h, _)| h)
+            .collect();
+        found
+            .iter()
+            .find(|h| matches!(layer.session_link(**h), Some(Link::Tcp(_))))
+            .or(found.first())
+            .copied()
     }
 
     /// A session event the OTA work waits on.
@@ -818,6 +832,15 @@ impl<St: Store> Node<St> {
             }
         }
         let seen = Arc::new(Mutex::new(Received { bytes: 0, prefix }));
+        // Larger blocks over TCP, within what 11.20.3.5 allows there.
+        let block = if matches!(
+            self.sessions.message_layer().session_link(session),
+            Some(Link::Tcp(_))
+        ) {
+            OTA_BLOCK_TCP.min(self.bdx_block_cap(session))
+        } else {
+            OTA_BLOCK
+        };
         let init = bdx::Init {
             // The provider drives nothing over UDP (11.20.3.5).
             control: bdx::Control {
@@ -826,7 +849,7 @@ impl<St: Store> Node<St> {
                 receiver_drive: true,
                 asynchronous: false,
             },
-            max_block_size: OTA_BLOCK,
+            max_block_size: block,
             start_offset: (offset > 0).then_some(offset),
             length: None,
             // A resume point past 4 GiB needs the 64-bit fields.
@@ -989,26 +1012,40 @@ impl<St: Store> Node<St> {
 
     // ----- the provider's side -------------------------------------------------
 
-    /// A ReceiveInit for an image the OTA Provider offers: Receiver drive
-    /// only, and block sizes as 11.20.3.5 sets them. `None` when the
-    /// designator names no such image.
+    /// A ReceiveInit for an image the OTA Provider offers on `session`:
+    /// block sizes as 11.20.3.5 sets them, and Receiver drive unless the
+    /// session is over TCP and the requestor proposed only Sender drive.
+    /// `None` when the designator names no such image.
     pub(super) fn ota_serve(
         &mut self,
+        session: SessionHandle,
         init: &bdx::Init,
     ) -> Option<Result<(Transfer, Vec<bdx::Outgoing>), u16>> {
         let file = self.core().ota_provider.as_ref()?.file(&init.designator)?;
+        let tcp = matches!(
+            self.sessions.message_layer().session_link(session),
+            Some(Link::Tcp(_))
+        );
+        // Over TCP up to 8192 octets when the session takes them; elsewhere
+        // up to 1024.
+        let most = if tcp {
+            OTA_BLOCK_TCP.min(self.bdx_block_cap(session))
+        } else {
+            OTA_BLOCK
+        };
         Some((|| {
-            if !init.control.receiver_drive {
+            let mut init = init.clone();
+            if init.control.receiver_drive {
+                init.control.sender_drive = false;
+            } else if !tcp || !init.control.sender_drive {
                 return Err(bdx::code::TRANSFER_METHOD_NOT_SUPPORTED);
             }
-            let mut init = init.clone();
-            init.control.sender_drive = false;
             let asked = init.max_block_size;
             // Up to 128 bytes exactly as asked; above, a power of two.
             let block = if asked <= 128 {
                 asked
             } else {
-                let cap = asked.min(OTA_BLOCK);
+                let cap = asked.min(most);
                 1u16 << (15 - cap.leading_zeros())
             };
             let offset = init.start_offset.unwrap_or(0);

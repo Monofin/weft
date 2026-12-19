@@ -663,15 +663,26 @@ fn water_heater_composition() {
                 cluster: 0x0094,
                 name: "EnergyManagement"
             },
+            // App 9.2.5: no power measured anywhere in the device.
+            Violation::ClusterDependency {
+                cluster: 0x0098,
+                needs: 0x0090
+            },
         ]
     );
     assert_eq!(
         dt::check_composition(&model(vec![heater_ep(true), dem(true), sensor(false)])),
-        vec![Violation::Cluster {
-            device_type: WATER_HEATER,
-            cluster: 0x0090,
-            server: true
-        }]
+        vec![
+            Violation::Cluster {
+                device_type: WATER_HEATER,
+                cluster: 0x0090,
+                server: true
+            },
+            Violation::ClusterDependency {
+                cluster: 0x0098,
+                needs: 0x0090
+            }
+        ]
     );
     assert!(
         dt::check_composition(&model(vec![heater_ep(true), dem(true), sensor(true)])).is_empty()

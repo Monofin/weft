@@ -983,6 +983,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-controller"
+version = "0.1.0"
+dependencies = [
+ "weft-cert",
+ "weft-crypto",
+ "weft-dnssd",
+ "weft-im",
+ "weft-message",
+ "weft-node",
+ "weft-onboarding",
+ "weft-session",
+ "weft-tlv",
+]
+
+[[package]]
 name = "weft-crypto"
 version = "0.1.0"
 dependencies = [

@@ -99,6 +99,8 @@ pub enum Refused {
     Failure,
     /// UNSUPPORTED_ACCESS.
     UnsupportedAccess,
+    /// INVALID_IN_STATE.
+    InvalidInState,
     /// A cluster-specific status (11.19.6).
     Cluster(u8),
 }
@@ -123,6 +125,9 @@ pub enum WindowKind {
     Enhanced,
     /// Opened with OpenBasicCommissioningWindow (BCM).
     Basic,
+    /// Opened for the Joint Commissioning Method, with
+    /// OpenJointCommissioningWindow or by the node itself (12.2.5 step 1).
+    Joint,
 }
 
 /// An open commissioning window.
@@ -257,6 +262,8 @@ pub mod ids {
     pub const TIME_FORMAT_LOCALIZATION: u32 = 0x002C;
     /// Unit Localization.
     pub const UNIT_LOCALIZATION: u32 = 0x002D;
+    /// Joint Fabric Administrator, on its own endpoint.
+    pub const JOINT_FABRIC_ADMINISTRATOR: u32 = 0x0753;
 }
 
 /// The accessing side of a command.
@@ -315,6 +322,17 @@ pub struct Uncommitted {
     pub added: Option<u8>,
     /// The record UpdateNOC replaced.
     pub updated: Option<Fabric>,
+}
+
+/// A registration change answered once it is stored: the answer to give,
+/// and the table before the change, to put back if storing fails.
+pub struct IcdSave {
+    /// The command's ticket.
+    pub ticket: u32,
+    /// The answer when the change is stored.
+    pub answer: weft_im::engine::model::Invoked,
+    /// The table before the change.
+    pub table: Vec<crate::icd::Registration>,
 }
 
 /// The node's commissioning state.
@@ -380,9 +398,18 @@ pub struct NodeCore {
     /// The ICD state, when the node is an Intermittently Connected Device
     /// (9.15).
     pub icd: Option<crate::icd::Icd>,
+    /// RegisterClient and UnregisterClient commands whose change waits to
+    /// be stored before they are answered (9.16.7.1 step 5, 9.16.7.3
+    /// step 5).
+    pub icd_saves: Vec<IcdSave>,
     /// TLS Certificate and Client Management state, when the node has
     /// those clusters.
     pub tls: Option<crate::clusters::tls::Tls>,
+    /// The Joint Fabric Datastore (11.24), when the node has the cluster.
+    pub jf_datastore: Option<crate::clusters::joint_fabric_datastore::Datastore>,
+    /// The Joint Fabric state, when the node is a Joint Fabric
+    /// Administrator (12.2, 11.25).
+    pub joint_fabric: Option<crate::joint_fabric::JointFabric>,
     /// Groupcast listener testing (11.27.7.6): the fabric under test and
     /// when the test ends. Never saved: FabricUnderTest is 0 at start.
     group_testing: Option<(u8, Instant)>,
@@ -448,7 +475,10 @@ impl NodeCore {
             ota_announcements: Vec::new(),
             secure_subsystem: None,
             icd: None,
+            icd_saves: Vec::new(),
             tls: None,
+            jf_datastore: None,
+            joint_fabric: None,
             group_testing: None,
             groups_admin: None,
             window: None,
@@ -571,6 +601,22 @@ impl NodeCore {
         self.push_action(Action::Persist);
     }
 
+    /// Moves the Joint Fabric Datastore's attribute changes into the
+    /// core's, and asks for a save when its data changed.
+    pub fn jf_datastore_flush(&mut self) {
+        let Some(ds) = &mut self.jf_datastore else {
+            return;
+        };
+        let changes = ds.take_changes();
+        let dirty = ds.take_dirty();
+        for a in changes {
+            self.changed(crate::clusters::joint_fabric_datastore::ID, a);
+        }
+        if dirty {
+            self.push_action(Action::Persist);
+        }
+    }
+
     /// Moves the Time Synchronization cluster's attribute changes into
     /// the core's, and asks for a save when its settings changed.
     pub fn time_sync_flush(&mut self) {
@@ -605,6 +651,36 @@ impl NodeCore {
         self.time_sync.as_ref()?.last_utc_s()
     }
 
+    /// The endpoint a change the core records is on: the root, but for
+    /// the Joint Fabric Administrator cluster.
+    pub fn change_endpoint(&self, cluster: u32) -> u16 {
+        if cluster == ids::JOINT_FABRIC_ADMINISTRATOR {
+            self.joint_fabric
+                .as_ref()
+                .and_then(|j| j.endpoint)
+                .unwrap_or(crate::clusters::ROOT)
+        } else {
+            crate::clusters::ROOT
+        }
+    }
+
+    /// AdministratorFabricIndex or the role changed by the application.
+    pub(crate) fn joint_fabric_attribute_changed(&mut self) {
+        self.joint_fabric_changed(true);
+    }
+
+    /// The JF key changed: Commissionable Node Discovery follows.
+    fn joint_fabric_changed(&mut self, admin_fabric: bool) {
+        if admin_fabric {
+            self.changed(
+                ids::JOINT_FABRIC_ADMINISTRATOR,
+                crate::joint_fabric::ADMIN_FABRIC_ATTR,
+            );
+        }
+        self.push_action(Action::WindowChanged);
+        self.push_action(Action::Persist);
+    }
+
     pub(crate) fn changed(&mut self, cluster: u32, attribute: u32) {
         if !self.changes.contains(&(cluster, attribute)) {
             self.changes.push((cluster, attribute));
@@ -632,13 +708,22 @@ impl NodeCore {
         let t = self.group_testing.map(|(_, until)| until);
         // TotalOperationalHours is saved as each hour passes (11.12.6.4).
         let h = Some(self.diagnostics.next_hour(self.now));
-        fs.into_iter().chain(w).chain(t).chain(h).min()
+        let r = self.jf_datastore.as_ref().and_then(|d| d.poll_timeout());
+        fs.into_iter().chain(w).chain(t).chain(h).chain(r).min()
     }
 
     /// Expires what is due: the fail-safe and its cumulative timer
     /// (CORE-11.10.7.2-015), and the commissioning window.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.now = now;
+        if self.jf_datastore.is_some() {
+            let utc = self.utc_s().unwrap_or(self.last_known_good);
+            if let Some(ds) = &mut self.jf_datastore {
+                ds.set_utc(utc);
+                ds.handle_timeout(now);
+            }
+            self.jf_datastore_flush();
+        }
         if self
             .failsafe
             .as_ref()
@@ -685,7 +770,9 @@ impl NodeCore {
     pub fn window_status(&self) -> u8 {
         match self.window.as_ref().map(|w| w.kind) {
             None | Some(WindowKind::Initial) => 0,
-            Some(WindowKind::Enhanced) => 1,
+            // A Joint Commissioning window is one with its own verifier,
+            // as OpenCommissioningWindow opens.
+            Some(WindowKind::Enhanced | WindowKind::Joint) => 1,
             Some(WindowKind::Basic) => 2,
         }
     }
@@ -713,6 +800,21 @@ impl NodeCore {
         self.actions.push(Action::WindowChanged);
         for a in [0x0000, 0x0001, 0x0002] {
             self.changed(ids::ADMINISTRATOR_COMMISSIONING, a);
+        }
+    }
+
+    /// The open window takes a new verifier for PASE: one made from a
+    /// passcode a Commissioner showed and the user entered here
+    /// (5.3.5.1.4). `false` when no window is open.
+    pub fn use_passcode(&mut self, pase: PaseWindow) -> bool {
+        match self.window.as_mut() {
+            Some(w) => {
+                w.pase = pase;
+                self.failed_pase = 0;
+                self.window_changed();
+                true
+            }
+            None => false,
         }
     }
 
@@ -820,6 +922,12 @@ impl NodeCore {
         let Some(f) = self.failsafe.take() else {
             return;
         };
+        // What AddICAC set goes first, before step 7 removes the fabric
+        // it named.
+        if let Some(j) = &mut self.joint_fabric {
+            let changed = j.failsafe_ended(false, |_| 0);
+            self.joint_fabric_changed(changed);
+        }
         // 2, 3: PASE sessions and their administrative privileges.
         self.actions.push(Action::ClosePaseSessions);
         // 4.
@@ -965,6 +1073,11 @@ impl NodeCore {
         // Commit: the context goes without cleanup (1).
         self.failsafe = None;
         self.csr = None;
+        if let Some(j) = &mut self.joint_fabric {
+            let fabrics = &self.fabrics;
+            let changed = j.failsafe_ended(true, |i| fabrics.get(i).map_or(0, |f| f.vendor_id));
+            self.joint_fabric_changed(changed);
+        }
         // 3.5.6.1: Last Known Good UTC Time moves up at commissioning.
         let nb = self
             .fabrics
@@ -1262,6 +1375,25 @@ impl NodeCore {
             Ok(id) => id,
             Err(s) => return Ok((s, None)),
         };
+        // 12.2.5 step 5: a node commissioned with the Joint Commissioning
+        // Method becomes an administrator of the Joint Fabric, under its
+        // anchor.
+        let joint = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.kind == WindowKind::Joint);
+        if joint {
+            use crate::joint_fabric::{ADMINISTRATOR_CAT_ID, ANCHOR_CAT_ID, cat_version};
+            if cat_version(&id.cats, ADMINISTRATOR_CAT_ID).is_none() {
+                return Ok((NocStatus::InvalidNoc, None));
+            }
+            let anchor = admin_subject >> 32 == 0xFFFF_FFFD
+                && (admin_subject >> 16) & 0xFFFF == u64::from(ANCHOR_CAT_ID)
+                && admin_subject & 0xFFFF != 0;
+            if !anchor {
+                return Ok((NocStatus::InvalidAdminSubject, None));
+            }
+        }
         if self
             .fabrics
             .iter()
@@ -1443,6 +1575,10 @@ impl NodeCore {
                 f.updated = None;
             }
         }
+        if let Some(j) = &mut self.joint_fabric {
+            let changed = j.fabric_removed(index);
+            self.joint_fabric_changed(changed);
+        }
         if let Some(ts) = &mut self.time_sync {
             // CORE-11.18.6.12-011, -016, -021.
             ts.fabric_removed(index, self.fabrics.is_empty());
@@ -1457,6 +1593,10 @@ impl NodeCore {
             tls.fabric_removed(index);
         }
         self.tls_flush();
+        if let Some(ds) = &mut self.jf_datastore {
+            ds.fabric_removed(index);
+        }
+        self.jf_datastore_flush();
         self.actions.push(Action::FabricRemoved(index));
         self.actions.push(Action::CloseFabricSessions {
             fabric: index,
@@ -1540,6 +1680,13 @@ impl NodeCore {
         let key = f.key.clone();
         let sig =
             vid::sign_verification(&key, &mut self.drbg, &req).map_err(|_| Refused::Failure)?;
+        // The Joint Commissioning Method asks this of the commissioner
+        // before ICACCSRRequest, within the same fail-safe (11.25.6.1).
+        if self.failsafe.is_some()
+            && let Some(j) = &mut self.joint_fabric
+        {
+            j.vid_verified(index);
+        }
         Ok((FABRIC_BINDING_VERSION_1, sig.0))
     }
 
@@ -1571,8 +1718,55 @@ impl NodeCore {
             return Err(Refused::InvalidCommand);
         }
         self.open_admin_window(
-            ctx,
+            Some(ctx.fabric),
             WindowKind::Enhanced,
+            timeout,
+            discriminator,
+            PaseWindow { verifier, pbkdf },
+        );
+        Ok(())
+    }
+
+    /// OpenJointCommissioningWindow (11.25.6.5): OpenCommissioningWindow's
+    /// behaviour for a Joint Commissioning window, with the statuses of
+    /// ICACCSRResponseStatusCodeEnum. `ctx` is `None` when the node opens
+    /// it itself (12.2.5 step 1.b).
+    pub fn open_joint_commissioning_window(
+        &mut self,
+        ctx: Option<&Ctx>,
+        timeout: u16,
+        verifier: &[u8],
+        discriminator: u16,
+        iterations: u32,
+        salt: &[u8],
+    ) -> Result<(), Refused> {
+        use crate::joint_fabric::csr_status as st;
+        if ctx.is_some_and(|c| !c.is_case()) {
+            return Err(Refused::UnsupportedAccess);
+        }
+        let Some(j) = &self.joint_fabric else {
+            return Err(Refused::Failure);
+        };
+        if j.admin_fabric().is_none() {
+            return Err(Refused::Cluster(st::INVALID_ADMINISTRATOR_FABRIC_INDEX));
+        }
+        let pbkdf = PbkdfParams {
+            iterations,
+            salt: salt.to_vec(),
+        };
+        let parsed = VerifierValues::from_bytes(verifier);
+        let Ok(verifier) = parsed.and_then(|v| pbkdf.validate().map(|_| v)) else {
+            return Err(Refused::Cluster(st::PAKE_PARAMETER_ERROR));
+        };
+        if self.window.is_some() || self.failsafe.is_some() {
+            return Err(Refused::Cluster(st::BUSY));
+        }
+        if !WINDOW_SECONDS.contains(&timeout) || discriminator > 0x0FFF {
+            return Err(Refused::InvalidCommand);
+        }
+        self.open_admin_window(
+            ctx.map(|c| c.fabric),
+            WindowKind::Joint,
             timeout,
             discriminator,
             PaseWindow { verifier, pbkdf },
@@ -1591,7 +1785,7 @@ impl NodeCore {
 
     fn open_admin_window(
         &mut self,
-        ctx: &Ctx,
+        admin_fabric: Option<u8>,
         kind: WindowKind,
         timeout: u16,
         discriminator: u16,
@@ -1602,8 +1796,10 @@ impl NodeCore {
             deadline: self.now + Duration::from_secs(timeout.into()),
             discriminator,
             pase,
-            admin_fabric: Some(ctx.fabric),
-            admin_vendor: self.fabrics.get(ctx.fabric).map(|f| f.vendor_id),
+            admin_fabric,
+            admin_vendor: admin_fabric
+                .and_then(|i| self.fabrics.get(i))
+                .map(|f| f.vendor_id),
         });
         self.failed_pase = 0;
         self.window_changed();
@@ -1629,7 +1825,7 @@ impl NodeCore {
             pbkdf: c.pbkdf.clone(),
         };
         let d = c.discriminator.value();
-        self.open_admin_window(ctx, WindowKind::Basic, timeout, d, pase);
+        self.open_admin_window(Some(ctx.fabric), WindowKind::Basic, timeout, d, pase);
         Ok(())
     }
 
@@ -1689,6 +1885,9 @@ impl NodeCore {
         if let Some(ts) = &mut self.time_sync {
             ts.factory_reset();
         }
+        if let Some(j) = &mut self.joint_fabric {
+            j.factory_reset();
+        }
         // CORE-4.6.3-002: a new random ICD Counter.
         if self.icd.is_some() {
             let mut b = [0u8; 4];
@@ -1715,6 +1914,10 @@ impl NodeCore {
             tls.factory_reset();
         }
         self.tls_flush();
+        if let Some(ds) = &mut self.jf_datastore {
+            ds.factory_reset();
+        }
+        self.jf_datastore_flush();
         for (c, a) in [
             (ids::GENERAL_DIAGNOSTICS, 0x0001),
             (ids::LOCALIZATION_CONFIGURATION, 0x0000),

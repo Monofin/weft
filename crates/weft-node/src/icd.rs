@@ -785,6 +785,20 @@ impl Icd {
         Status::SUCCESS
     }
 
+    /// The registration table as it stands, to put back with
+    /// [`Icd::put_back`] when storing a change to it fails.
+    pub fn table(&self) -> Vec<Registration> {
+        self.registrations.clone()
+    }
+
+    /// Puts back a table from [`Icd::table`]: a change that could not be
+    /// stored is undone (9.16.7.1 step 5, 9.16.7.3 step 5).
+    pub fn put_back(&mut self, table: Vec<Registration>) {
+        let before = self.operating_mode();
+        self.registrations = table;
+        self.registered(before);
+    }
+
     /// A fabric is gone: so are its registrations (9.15.2.3). Whether any
     /// went.
     pub fn remove_fabric(&mut self, fabric: u8) -> bool {
@@ -865,6 +879,11 @@ impl Icd {
             }
             let key = *self.registrations[i].key;
             let counter = self.next_counter();
+            // A message the procedure could not make is not sent
+            // (4.22.4.1).
+            let Some(payload) = check_in::seal(&key, counter, &app) else {
+                continue;
+            };
             let r = &mut self.registrations[i];
             r.missed = r.missed.saturating_add(1);
             r.last_check_in = Some(now);
@@ -872,7 +891,7 @@ impl Icd {
                 fabric: r.fabric,
                 node: r.check_in_node,
                 counter,
-                payload: check_in::seal(&key, counter, &app),
+                payload,
             });
         }
         out
@@ -949,10 +968,19 @@ pub mod check_in {
         n
     }
 
+    /// The most plaintext AES-CCM takes with Matter's 13-octet nonce: its
+    /// length field has two octets (3.6).
+    pub const MAX_PLAINTEXT: usize = 0xFFFF;
+
     /// The encryption procedure (4.22.4.1): the nonce, then the counter
     /// and application data encrypted with no additional data, then the
     /// MIC. A use case without application data gives an empty slice.
-    pub fn seal(key: &[u8; 16], counter: u32, application_data: &[u8]) -> Vec<u8> {
+    /// `None` is the procedure's FAILURE: the plaintext is longer than
+    /// AES-CCM can take, and no message may be sent.
+    pub fn seal(key: &[u8; 16], counter: u32, application_data: &[u8]) -> Option<Vec<u8>> {
+        if 4 + application_data.len() > MAX_PLAINTEXT {
+            return None;
+        }
         let n = nonce(key, counter);
         let mut plain = Vec::with_capacity(4 + application_data.len());
         plain.extend_from_slice(&counter.to_le_bytes());
@@ -961,7 +989,7 @@ pub mod check_in {
         let mut out = Vec::with_capacity(n.len() + ct.len());
         out.extend_from_slice(&n);
         out.extend_from_slice(&ct);
-        out
+        Some(out)
     }
 
     /// A decrypted Check-In message.

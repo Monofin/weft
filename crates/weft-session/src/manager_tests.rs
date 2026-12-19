@@ -528,6 +528,7 @@ fn exhausted_ids_evict() {
                     resumed: false,
                 },
                 attestation_challenge: Zeroizing::new([0; 16]),
+                peer_validity: None,
             },
         );
     }
@@ -959,6 +960,7 @@ fn fake_session(m: &mut SessionManager, id: u16, fabric_index: u8, at: Instant) 
                 resumed: false,
             },
             attestation_challenge: Zeroizing::new([0; 16]),
+            peer_validity: None,
         },
     );
     h

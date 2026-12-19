@@ -393,6 +393,7 @@ impl ClusterServer for IcdManagement {
         };
         // A verification key of any length but 16 is not a valid one.
         let verification = |n: u8| fields::bytes(fv, n).filter(|k| k.len() == 16);
+        let mut saved: Option<(Invoked, Vec<crate::icd::Registration>)> = None;
         let out = match command {
             cmd::REGISTER_CLIENT => {
                 let Some(fabric) = fabric else {
@@ -406,11 +407,21 @@ impl ClusterServer for IcdManagement {
                     .and_then(ClientType::from_u8);
                 match (node, subject, key, client_type) {
                     (Some(node), Some(subject), Some(key), Some(ct)) => {
+                        let table = icd.table();
                         match icd.register(fabric, node, subject, key, verification(3), ct, admin) {
-                            Ok(counter) => Invoked::Response(
-                                cmd::REGISTER_CLIENT_RESPONSE,
-                                Value::Structure(vec![ctx(0, Value::Unsigned(counter.into()))]),
-                            ),
+                            Ok(counter) => {
+                                saved = Some((
+                                    Invoked::Response(
+                                        cmd::REGISTER_CLIENT_RESPONSE,
+                                        Value::Structure(vec![ctx(
+                                            0,
+                                            Value::Unsigned(counter.into()),
+                                        )]),
+                                    ),
+                                    table,
+                                ));
+                                Invoked::Deferred
+                            }
                             Err(s) => Invoked::Status(StatusIB::new(s)),
                         }
                     }
@@ -424,12 +435,14 @@ impl ClusterServer for IcdManagement {
                 let Some(node) = fields::uint(fv, 0) else {
                     return Invoked::Status(StatusIB::new(Status::INVALID_COMMAND));
                 };
-                Invoked::Status(StatusIB::new(icd.unregister(
-                    fabric,
-                    node,
-                    verification(1),
-                    admin,
-                )))
+                let table = icd.table();
+                match icd.unregister(fabric, node, verification(1), admin) {
+                    Status::SUCCESS => {
+                        saved = Some((Invoked::Status(StatusIB::new(Status::SUCCESS)), table));
+                        Invoked::Deferred
+                    }
+                    s => Invoked::Status(StatusIB::new(s)),
+                }
             }
             cmd::STAY_ACTIVE_REQUEST => {
                 let requested = fields::uint(fv, 0)
@@ -442,6 +455,20 @@ impl ClusterServer for IcdManagement {
                 )
             }
             _ => Invoked::Status(StatusIB::new(Status::UNSUPPORTED_COMMAND)),
+        };
+        // A changed table is stored before the answer goes; the node
+        // completes the command once it knows whether the store took it.
+        let out = match saved {
+            Some((answer, table)) if req.ticket != 0 => {
+                c.icd_saves.push(crate::core::IcdSave {
+                    ticket: req.ticket,
+                    answer,
+                    table,
+                });
+                out
+            }
+            Some((answer, _)) => answer,
+            None => out,
         };
         c.icd_flush();
         flush(c, req);

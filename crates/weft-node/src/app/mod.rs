@@ -321,6 +321,12 @@ impl WallClock {
         }
     }
 
+    /// UTC at System Time `now`, in milliseconds since the Unix epoch
+    /// (POSIX time, as event timestamps take it).
+    pub(crate) fn posix_ms_at(&self, now: u64) -> u64 {
+        self.utc_ms_at(now) + MATTER_EPOCH_UNIX_S * 1000
+    }
+
     pub(crate) fn utc_ms_at(&self, now: u64) -> u64 {
         if now >= self.at {
             self.utc_ms + (now - self.at)
@@ -596,6 +602,12 @@ pub(crate) trait Part: Send + PartClone {
         false
     }
 
+    /// Whether the cluster needs the node's TLS Client Management cluster
+    /// (Push AV Stream Transport, App 11.7).
+    fn needs_tls_client(&self) -> bool {
+        false
+    }
+
     /// Whether the cluster needs an On/Off cluster on the endpoint.
     fn needs_on_off(&self) -> bool {
         false
@@ -771,6 +783,9 @@ pub struct Device {
     /// ADDs, Core 8.7.3.2) builds each ADD on that value, not on the
     /// list still shown.
     unechoed: BTreeMap<(u32, u32), (u32, Value)>,
+    /// A water heater's Thermostat SystemMode and Water Heater Mode
+    /// CurrentMode as last seen ([`water_heater::couple_off`]).
+    water_heater_off: Option<(u8, u8)>,
     pub(crate) out: Out,
 }
 
@@ -1016,6 +1031,18 @@ impl Device {
         {
             return Err(DeviceError::Setting(id));
         }
+        let tls_client = crate::clusters::lock(core)
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.config.max_endpoints.is_some());
+        if !tls_client
+            && let Some(id) = self
+                .parts
+                .iter()
+                .find_map(|(id, p)| p.needs_tls_client().then_some(*id))
+        {
+            return Err(DeviceError::Setting(id));
+        }
         self.last_on = self.on_off.as_ref().map(|o| o.on);
         let ids: Vec<u32> = self.parts.keys().copied().collect();
         let fabrics = crate::clusters::lock(core).commissioning.supported_fabrics;
@@ -1030,6 +1057,13 @@ impl Device {
                 return Err(DeviceError::Setting(*id));
             }
             parts.push((*id, p.instance_config(), p.def()));
+        }
+        if let (Some(z), Some(c)) = (
+            self.parts.get(&zone_management::ID),
+            self.parts.get(&camera_av_stream::ID),
+        ) && !zone_management::fits_sensor(z.as_ref(), c.as_ref())
+        {
+            return Err(DeviceError::Setting(zone_management::ID));
         }
         self.pass_watched();
         // Manufacturers' extensions go into their clusters' definitions.
@@ -1321,6 +1355,13 @@ impl Device {
         }
         self.last_on = on;
         self.mirror_derived(now);
+        water_heater::couple_off(
+            self.thermostat.as_mut(),
+            &mut self.parts,
+            &mut self.water_heater_off,
+            now,
+            &mut self.out,
+        );
         self.pass_watched();
         std::mem::take(&mut self.out)
     }
@@ -1388,6 +1429,13 @@ impl Device {
                 p.watched_at(c, a, &v, &mut self.out);
             }
         }
+    }
+
+    /// An attribute of one of the device's clusters as it stands at
+    /// `now`, for what the node decides across endpoints: the checks of
+    /// the device types an endpoint lists, a chime's Speaker.
+    pub(crate) fn peek(&self, cluster: u32, attribute: u32, now: u64) -> Option<Value> {
+        self.read(cluster, attribute, now, None).ok()
     }
 
     /// Whether the endpoint is identifying (App 1.3.7.6).

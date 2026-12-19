@@ -157,6 +157,16 @@ impl<'a> Reader<'a> {
                 }
                 (n, 4)
             }
+            // Longer forms appear in large CRLs; certificates never need them.
+            0x83 | 0x84 => {
+                let k = usize::from(b[1] & 0x7F);
+                let bytes = b.get(2..2 + k).ok_or(DerError)?;
+                if bytes[0] == 0 {
+                    return Err(DerError);
+                }
+                let n = bytes.iter().fold(0usize, |a, x| a << 8 | usize::from(*x));
+                (n, 2 + k)
+            }
             _ => return Err(DerError),
         };
         let end = hdr.checked_add(len).ok_or(DerError)?;

@@ -2048,6 +2048,15 @@ pub enum Violation {
         /// The device type that needs an endpoint of its own.
         other: u32,
     },
+    /// A cluster whose device needs another cluster too, which is on
+    /// none of the device's endpoints (such as Device Energy Management
+    /// without Electrical Power Measurement, App 9.2.5).
+    ClusterDependency {
+        /// The cluster that has the dependency.
+        cluster: u32,
+        /// The cluster the device lacks.
+        needs: u32,
+    },
     /// A composed device type lacks the parts it needs: none of these
     /// device types on the endpoint or below it.
     Parts {
@@ -2469,6 +2478,42 @@ pub fn check(
                     server,
                 });
             }
+        }
+    }
+    out
+}
+
+/// Requirements of device types on the values of their clusters'
+/// attributes, which the endpoint's structure does not show: `read`
+/// gives an attribute's value as the endpoint's device holds it.
+///
+/// DEV 14.2.6: a Water Heater's Water Heater Mode cluster has a mode
+/// tagged Timed.
+pub fn check_values(
+    e: &Endpoint,
+    read: &dyn Fn(u32, u32) -> Option<weft_tlv::Value>,
+) -> Vec<Violation> {
+    const WATER_HEATER_MODE: u32 = 0x009E;
+    const TIMED: u64 = 0x4002;
+    let mut out = Vec::new();
+    if is_a(e, WATER_HEATER.id) && e.clusters.contains_key(&WATER_HEATER_MODE) {
+        let timed = |m: &weft_tlv::Element| match crate::fields::get(&m.value, 2) {
+            Some(weft_tlv::Value::Array(tags)) => tags.iter().any(|t| {
+                crate::fields::get(&t.value, 0).is_none()
+                    && crate::fields::uint(&t.value, 1) == Some(TIMED)
+            }),
+            _ => false,
+        };
+        let ok = match read(WATER_HEATER_MODE, 0) {
+            Some(weft_tlv::Value::Array(modes)) => modes.iter().any(timed),
+            _ => false,
+        };
+        if !ok {
+            out.push(Violation::Constraint {
+                device_type: WATER_HEATER.id,
+                cluster: WATER_HEATER_MODE,
+                name: "SupportedModes",
+            });
         }
     }
     out
@@ -3052,6 +3097,8 @@ fn check_tags(e: &Endpoint, out: &mut Vec<Violation>) {
     }
 }
 
+/// The Electrical Power Measurement cluster.
+const ELECTRICAL_POWER_MEASUREMENT: u32 = 0x0090;
 /// The Device Energy Management cluster and its features.
 const DEVICE_ENERGY_MANAGEMENT_CLUSTER: u32 = 0x0098;
 const POWER_ADJUSTMENT: u32 = 1 << 0;
@@ -3626,9 +3673,50 @@ pub fn check_composition(model: &DataModel) -> Vec<Violation> {
         }
     }
     check_energy_systems(model, &mut out);
+    check_power_measured(model, &mut out);
     out.extend(check_appliance_composition(model));
     check_superset_parts(model, &SUPERSET_PARTS, &mut out);
     out
+}
+
+/// App 9.2.5: a device with a Device Energy Management cluster also
+/// measures its electrical power. The device is the endpoint's topmost
+/// application ancestor (below the root, and below an Aggregator for a
+/// bridged device) with everything under it; an Electrical Power
+/// Measurement cluster anywhere in it will do.
+fn check_power_measured(model: &DataModel, out: &mut Vec<Violation>) {
+    let top = |mut n: u16| {
+        for _ in 0..=model.endpoints.len() {
+            let Some(e) = model.endpoints.get(&n) else {
+                break;
+            };
+            let up = model.endpoints.get(&e.parent);
+            if e.parent == 0 || n == 0 || up.is_none_or(|p| is_a(p, AGGREGATOR.id)) {
+                break;
+            }
+            n = e.parent;
+        }
+        n
+    };
+    let mut seen = BTreeSet::new();
+    for (&n, e) in &model.endpoints {
+        if n == 0 || !e.clusters.contains_key(&DEVICE_ENERGY_MANAGEMENT_CLUSTER) {
+            continue;
+        }
+        let device = top(n);
+        if !seen.insert(device) {
+            continue;
+        }
+        if !composition(model, device)
+            .iter()
+            .any(|(_, p)| p.clusters.contains_key(&ELECTRICAL_POWER_MEASUREMENT))
+        {
+            out.push(Violation::ClusterDependency {
+                cluster: DEVICE_ENERGY_MANAGEMENT_CLUSTER,
+                needs: ELECTRICAL_POWER_MEASUREMENT,
+            });
+        }
+    }
 }
 
 /// The composed device types whose Device Type Requirements list a

@@ -33,6 +33,10 @@ pub enum ClientEvent {
         attributes: Vec<AttributeReport>,
         /// Event reports, resolved.
         events: Vec<EventReport>,
+        /// More chunks of the same Report Data action follow: a client
+        /// that acts on a whole report waits for one with this unset
+        /// (CORE-9.2.11-006).
+        more: bool,
     },
     /// A Read completed.
     ReadDone(Interaction),
@@ -722,6 +726,7 @@ impl<X: Handle, S: Handle> Client<X, S> {
             subscription,
             attributes,
             events,
+            more: r.more_chunked_messages,
         });
         Ok(())
     }

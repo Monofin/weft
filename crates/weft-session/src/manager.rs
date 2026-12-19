@@ -186,6 +186,8 @@ struct CaseAttempt {
 struct SecureMeta {
     info: SessionInfo,
     attestation_challenge: Zeroizing<[u8; SYMMETRIC_KEY_LENGTH_BYTES]>,
+    /// When the CASE peer's certificates are all valid.
+    peer_validity: Option<weft_cert::Validity>,
 }
 
 /// The secure channel of one node.
@@ -200,6 +202,10 @@ pub struct SessionManager {
     events: VecDeque<SessionEvent>,
     fabrics: Vec<OperationalCredentials>,
     chain_time: ChainTime,
+    /// Whether a CASE session was set up while the time was only the Last
+    /// Known Good UTC Time, so that its peer's certificates were not
+    /// checked against real time.
+    lkg_used: bool,
     cases: HashMap<ExchangeHandle, CaseAttempt>,
     case_seq: u64,
     max_pending_case: usize,
@@ -245,6 +251,7 @@ impl SessionManager {
             events: VecDeque::new(),
             fabrics: Vec::new(),
             chain_time: ChainTime::LastKnownGood(0),
+            lkg_used: false,
             cases: HashMap::new(),
             case_seq: 0,
             max_pending_case: DEFAULT_MAX_PENDING_CASE,
@@ -283,6 +290,35 @@ impl SessionManager {
     /// Time. Until set it is a Last Known Good UTC Time of 0.
     pub fn set_chain_time(&mut self, time: ChainTime) {
         self.chain_time = time;
+    }
+
+    /// [`Self::set_chain_time`], and, when the time becomes trusted after
+    /// CASE sessions were set up under the Last Known Good UTC Time, a
+    /// check of what was taken on trust (3.5.6.1): sessions whose peer
+    /// certificates are not valid now are closed, and Session Resumption
+    /// States of such peers are forgotten. Returns the sessions closed.
+    pub fn update_chain_time(&mut self, time: ChainTime, now: Instant) -> Vec<SessionHandle> {
+        let was_lkg = matches!(self.chain_time, ChainTime::LastKnownGood(_));
+        self.chain_time = time;
+        let ChainTime::Trusted(at) = time else {
+            return Vec::new();
+        };
+        if !(was_lkg && self.lkg_used) {
+            return Vec::new();
+        }
+        self.lkg_used = false;
+        let valid = |v: &Option<weft_cert::Validity>| v.is_none_or(|v| v.contains(at));
+        self.resumption.retain(|r| valid(&r.peer_validity));
+        let stale: Vec<SessionHandle> = self
+            .secure
+            .iter()
+            .filter(|(_, m)| !valid(&m.peer_validity))
+            .map(|(h, _)| *h)
+            .collect();
+        for h in &stale {
+            self.close_session(*h, now);
+        }
+        stale
     }
 
     /// Sets how many CASE handshakes a responder carries at once. At
@@ -679,6 +715,7 @@ impl SessionManager {
                     resumed: false,
                 },
                 attestation_challenge: est.keys.attestation_challenge.clone(),
+                peer_validity: None,
             },
         );
         self.events.push_back(SessionEvent::PaseEstablished {
@@ -1240,6 +1277,9 @@ impl SessionManager {
             now,
         )?;
         self.on_link(session, link, est_tcp);
+        if matches!(self.chain_time, ChainTime::LastKnownGood(_)) {
+            self.lkg_used = true;
+        }
         self.secure.insert(
             session,
             SecureMeta {
@@ -1252,6 +1292,7 @@ impl SessionManager {
                     resumed: est.resumed,
                 },
                 attestation_challenge: est.keys.attestation_challenge,
+                peer_validity: est.resumption.peer_validity,
             },
         );
         self.remember(est.resumption);

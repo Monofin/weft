@@ -17,9 +17,12 @@ pub(crate) mod fields;
 pub mod groups;
 pub mod icd;
 pub mod io;
+pub mod joint_fabric;
 pub mod ota_image;
 pub mod persist;
 pub mod runtime;
+pub mod tls_client;
+pub mod udc;
 
 pub use crate::core::{Action, CommissioningError, Ctx, NocStatus, NodeCore, Refused, Terms};
 pub use device::{

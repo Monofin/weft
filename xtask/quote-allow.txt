@@ -25,3 +25,6 @@ crates/weft-tlv/tests/schema.rs | choice of choice of foo string bar unsigned in
 crates/weft-tlv/tests/schema.rs | choice of alt1 choice of foo string bar unsigned integer alt2 choice of foo boolean bar float64
 crates/weft-tlv/tests/schema.rs | vendor ab prot8 protocol id 0x00ab0008 ec pub key 0x00ab0008 1 octet string
 crates/weft-tlv/tests/schema.rs | priv key 1 octet string pub key 2 optional ec pub key
+crates/weft-controller/src/flows.rs | b br em h1 h2 h3 h4 h5 h6 hr i li ol p small strong u ul
+crates/weft-controller/src/location.rs | 0x00 0x01 0x02 0x03 0x04 balcony 0x05 ballroom 0x06 bathroom 0x07 bedroom 0x08 border 0x09 boxroom
+crates/weft-controller/tests/flows.rs | p mx defaultlanguage es languageentries es ordinal 0 required true title

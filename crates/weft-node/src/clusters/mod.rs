@@ -27,6 +27,8 @@ pub mod group_key_management;
 pub mod groupcast;
 pub mod groups;
 pub mod icd_management;
+pub mod joint_fabric_administrator;
+pub mod joint_fabric_datastore;
 pub mod labels;
 pub mod localization;
 pub mod network_commissioning;
@@ -73,6 +75,10 @@ pub struct RootConfig {
     /// Client Management (14.5). They need `time_sync` with the NTPClient
     /// or TimeSyncClient feature.
     pub tls: Option<tls::Config>,
+    /// The Joint Fabric Datastore cluster (11.24), when the node can act
+    /// as a Joint Fabric Anchor Administrator. It is accessible on the
+    /// fabrics the node anchors.
+    pub joint_fabric_datastore: Option<joint_fabric_datastore::Config>,
 }
 
 /// The root node clusters of this crate, ready for endpoint 0. `random`
@@ -302,6 +308,17 @@ pub fn root_clusters(
             )?);
         }
     }
+    if cfg.joint_fabric_datastore.is_some() {
+        optional.push(make(
+            &joint_fabric_datastore::DEF,
+            0,
+            vec![],
+            &[],
+            Box::new(joint_fabric_datastore::JointFabricDatastore::new(
+                core.clone(),
+            )),
+        )?);
+    }
     if cfg.power_source_configuration {
         optional.push(make(
             &power_source::CONFIGURATION_DEF,
@@ -417,7 +434,7 @@ pub(crate) fn flush(core: &mut NodeCore, req: &mut Request<'_>) {
         req.event(e);
     }
     for (c, a) in core.take_changes() {
-        req.changed(ROOT, c, a);
+        req.changed(core.change_endpoint(c), c, a);
     }
 }
 
@@ -428,6 +445,7 @@ pub(crate) fn refused(r: Refused) -> StatusIB {
         Refused::InvalidCommand => StatusIB::new(Status::INVALID_COMMAND),
         Refused::Failure => StatusIB::new(Status::FAILURE),
         Refused::UnsupportedAccess => StatusIB::new(Status::UNSUPPORTED_ACCESS),
+        Refused::InvalidInState => StatusIB::new(Status::INVALID_IN_STATE),
         Refused::Cluster(c) => StatusIB::cluster(c),
     }
 }

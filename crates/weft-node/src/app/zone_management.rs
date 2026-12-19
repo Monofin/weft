@@ -1338,6 +1338,25 @@ impl Part for ZoneManagement {
     }
 }
 
+/// Whether the zones' plane fits the camera's sensor (App 2.14.6.7): a
+/// Zone Management cluster beside a Camera AV Stream Management cluster
+/// with a video sensor has TwoDCartesianMax one less than the sensor's
+/// width and height, the largest pixel coordinates.
+pub(crate) fn fits_sensor(zones: &dyn Part, streams: &dyn Part) -> bool {
+    use super::camera_av_stream::attr::VIDEO_SENSOR_PARAMS;
+    let (Ok(max), Ok(sensor)) = (
+        zones.read(attr::TWO_D_CARTESIAN_MAX, 0),
+        streams.read(VIDEO_SENSOR_PARAMS, 0),
+    ) else {
+        return true;
+    };
+    let (Some(max), Some(m)) = (Vertex::from_value(&max), members(&sensor)) else {
+        return false;
+    };
+    let side = |k: u8| m.get(&k).and_then(|v| super::uint(v));
+    side(0) == Some(u64::from(max.x) + 1) && side(1) == Some(u64::from(max.y) + 1)
+}
+
 impl super::Device {
     /// With a Zone Management cluster (App 2.14).
     pub fn with_zone_management(self, config: Config) -> Self {

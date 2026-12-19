@@ -1286,7 +1286,17 @@ fn evse_composition() {
     ]);
     assert!(dt::check_composition(&m).is_empty());
     m.endpoints.get_mut(&4).unwrap().parent = 0;
-    assert_eq!(dt::check_composition(&m), vec![needs(0x0510)]);
+    assert_eq!(
+        dt::check_composition(&m),
+        vec![
+            needs(0x0510),
+            // App 9.2.5: nor is its power measurement the EVSE's.
+            Violation::ClusterDependency {
+                cluster: 0x0098,
+                needs: 0x0090
+            }
+        ]
+    );
 }
 
 // A three-phase EVSE: an Electrical Sensor endpoint for each phase below

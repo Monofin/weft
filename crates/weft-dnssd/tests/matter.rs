@@ -243,7 +243,7 @@ fn commissionable_limits() {
         (3, false),
         (4, false),
         (10, false),
-        (0, false),
+        (0, true),
     ] {
         let r = check(&|t| {
             t.vendor_product = vp;

@@ -1,0 +1,22 @@
+[package]
+name = "weft-controller"
+description = "The controller side of Matter 1.6.1: commissioner, device discovery, commissioning flows, device attestation verification, operational credential issuance, Interaction Model client policy, User Directed Commissioning, group and access administration, ICD clients, Fabric Synchronization, the Distributed Compliance Ledger and cluster clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-cert = { path = "../weft-cert" }
+weft-crypto = { path = "../weft-crypto" }
+weft-dnssd = { path = "../weft-dnssd" }
+weft-im = { path = "../weft-im" }
+weft-message = { path = "../weft-message" }
+weft-node = { path = "../weft-node" }
+weft-onboarding = { path = "../weft-onboarding" }
+weft-session = { path = "../weft-session" }
+weft-tlv = { path = "../weft-tlv" }

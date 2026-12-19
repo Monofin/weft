@@ -230,6 +230,10 @@ pub(crate) struct ThreadBorderRouter {
     bad_config: bool,
     follows: bool,
     activating: Option<Activation>,
+    /// The active and the pending dataset the node kept could not be
+    /// read back after a restart: until the radio reports them again or
+    /// a set command replaces them, asking for them is an internal error.
+    unreadable: [bool; 2],
 }
 
 fn active_ok(d: &Dataset) -> bool {
@@ -262,10 +266,12 @@ impl ThreadBorderRouter {
             bad_config: bad_a || bad_p,
             follows: false,
             activating: None,
+            unreadable: [false; 2],
         }
     }
 
     fn set_active(&mut self, d: Option<Dataset>, out: &mut Out) {
+        self.unreadable[0] = false;
         let before = self.active.as_ref().and_then(Dataset::active_timestamp);
         let after = d.as_ref().and_then(Dataset::active_timestamp);
         if self.active != d {
@@ -278,6 +284,7 @@ impl ThreadBorderRouter {
     }
 
     fn set_pending(&mut self, d: Option<Dataset>, out: &mut Out) {
+        self.unreadable[1] = false;
         let before = self.pending.as_ref().and_then(Dataset::pending_timestamp);
         let had = self.pending.is_some();
         if self.pending != d {
@@ -429,7 +436,13 @@ impl Part for ThreadBorderRouter {
                 if call.writer.is_none() {
                     return status(Status::UNSUPPORTED_ACCESS);
                 }
-                let d = if command == cmd::GET_ACTIVE_DATASET_REQUEST {
+                let which = usize::from(command == cmd::GET_PENDING_DATASET_REQUEST);
+                // App 10.3.6.1, 10.3.6.2: a dataset the node lost is an
+                // internal error, not an empty answer.
+                if self.unreadable[which] {
+                    return status(Status::FAILURE);
+                }
+                let d = if which == 0 {
                     self.active.as_ref()
                 } else {
                     self.pending.as_ref()
@@ -544,16 +557,24 @@ impl Part for ThreadBorderRouter {
         if let Some(Value::Bool(b)) = member(saved, 0) {
             self.enabled = *b;
         }
+        // Some(None) for a dataset kept that no longer reads.
         let get = |i, ok: fn(&Dataset) -> bool| match member(saved, i) {
-            Some(Value::Null) => Some(None),
-            Some(Value::Bytes(r)) => Dataset::parse(r).filter(ok).map(Some),
+            Some(Value::Null) => Some(Some(None)),
+            Some(Value::Bytes(r)) => Some(Dataset::parse(r).filter(ok).map(Some)),
             _ => None,
         };
-        if let Some(d) = get(1, active_ok) {
-            self.active = d;
-        }
-        if let Some(d) = get(2, pending_ok) {
-            self.pending = d;
+        for (i, ok, slot) in [
+            (1, active_ok as fn(&Dataset) -> bool, &mut self.active),
+            (2, pending_ok, &mut self.pending),
+        ] {
+            match get(i, ok) {
+                Some(Some(d)) => *slot = d,
+                Some(None) => {
+                    *slot = None;
+                    self.unreadable[usize::from(i) - 1] = true;
+                }
+                None => {}
+            }
         }
         Ok(())
     }

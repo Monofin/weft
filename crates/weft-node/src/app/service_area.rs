@@ -568,9 +568,11 @@ impl Progress {
         let time = |k: u8| -> Option<Option<Option<u32>>> {
             match m.get(&k) {
                 None => Some(None),
+                // A time too long for the field's 32 bits is unknown, so
+                // null (App 1.17.5.5.3, 1.17.5.5.4).
                 Some(v) => match super::nullable(v)? {
                     None => Some(Some(None)),
-                    Some(n) => Some(Some(Some(u32::try_from(n).ok()?))),
+                    Some(n) => Some(Some(u32::try_from(n).ok())),
                 },
             }
         };
@@ -969,6 +971,26 @@ impl ServiceArea {
         answer(skip_status::SUCCESS, "")
     }
 
+    /// An entry's EstimatedTime, once known, stays as it was while the
+    /// list keeps the same areas; only a list laid out anew (another set
+    /// of areas) brings new estimates (App 1.17.5.5.4), which spares
+    /// subscribers a report for every revised guess. A revision to null
+    /// (the estimate is no longer known, or too long for the field) is
+    /// not a guess revised but a must, so it is taken.
+    fn hold_estimates(&self, list: &mut [Progress]) {
+        let areas = |l: &[Progress]| l.iter().map(|p| p.area).collect::<BTreeSet<_>>();
+        if areas(list) != areas(&self.progress) {
+            return;
+        }
+        for p in list.iter_mut() {
+            let before = self.progress.iter().find(|b| b.area == p.area);
+            if let (Some(Some(Some(t))), Some(Some(_))) = (before.map(|b| b.estimated), p.estimated)
+            {
+                p.estimated = Some(Some(t));
+            }
+        }
+    }
+
     fn parse_progress(&self, v: &Value) -> Result<Vec<Progress>, Status> {
         let Value::Array(items) = v else {
             return Err(Status::INVALID_DATA_TYPE);
@@ -1183,7 +1205,8 @@ impl Part for ServiceArea {
                 self.set_end_time(t, out);
             }
             attr::PROGRESS if c.progress => {
-                let list = self.parse_progress(value)?;
+                let mut list = self.parse_progress(value)?;
+                self.hold_estimates(&mut list);
                 self.set_progress(list, out);
             }
             _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),

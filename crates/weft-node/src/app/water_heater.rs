@@ -612,6 +612,80 @@ impl Part for WaterHeater {
     }
 }
 
+/// The modes of a Water Heater Mode cluster whose tags include Off.
+fn off_modes(modes: &dyn Part) -> Vec<u8> {
+    use super::mode_base::{attr, water_heater::tag};
+    let Ok(Value::Array(list)) = modes.read(attr::SUPPORTED_MODES, 0) else {
+        return Vec::new();
+    };
+    let field = |v: &Value, k: u8| crate::fields::uint(v, k);
+    list.iter()
+        .filter(|m| {
+            let tags = match crate::fields::get(&m.value, 2) {
+                Some(Value::Array(t)) => t.as_slice(),
+                _ => &[],
+            };
+            tags.iter().any(|t| {
+                crate::fields::get(&t.value, 0).is_none()
+                    && field(&t.value, 1) == Some(tag::OFF.into())
+            })
+        })
+        .filter_map(|m| field(&m.value, 1).and_then(|n| u8::try_from(n).ok()))
+        .collect()
+}
+
+/// A Water Heater's Thermostat SystemMode Off and its Water Heater Mode's
+/// Off modes go together (DEV 14.2.6): the Thermostat turned Off puts the
+/// mode cluster in its first Off mode, and a mode with the Off tag turns
+/// the Thermostat Off. Either change, whether a client's or the thing's,
+/// brings the other along, as the thing's report would; leaving Off on
+/// one side leaves the other as it is, since the spec names no mode to go
+/// back to. `last` is the pair (SystemMode, CurrentMode) as last seen.
+pub(crate) fn couple_off(
+    thermostat: Option<&mut thermostat::Thermostat>,
+    parts: &mut std::collections::BTreeMap<u32, Box<dyn Part>>,
+    last: &mut Option<(u8, u8)>,
+    now: u64,
+    out: &mut Out,
+) {
+    use super::mode_base::{attr, water_heater};
+    let (Some(t), Some(modes)) = (thermostat, parts.get_mut(&water_heater::ID)) else {
+        return;
+    };
+    let read_u8 = |v: Result<Value, _>| {
+        v.ok()
+            .and_then(|v| super::uint(&v))
+            .and_then(|n| u8::try_from(n).ok())
+    };
+    let (Some(mut system), Some(mut mode)) = (
+        read_u8(t.read(thermostat::attr::SYSTEM_MODE, None)),
+        read_u8(modes.read(attr::CURRENT_MODE, 0)),
+    ) else {
+        return;
+    };
+    let off = off_modes(modes.as_ref());
+    if let Some((was_system, was_mode)) = *last {
+        let system_off = system == thermostat::mode::OFF;
+        if system_off && was_system != system && !off.contains(&mode) {
+            if let Some(&m) = off.first()
+                && modes
+                    .report(attr::CURRENT_MODE, &Value::Unsigned(m.into()), now, out)
+                    .is_ok()
+            {
+                mode = m;
+            }
+        } else if was_mode != mode && off.contains(&mode) && !system_off {
+            let v = Value::Unsigned(thermostat::mode::OFF.into());
+            if t.report(thermostat::attr::SYSTEM_MODE, &v, now, out)
+                .is_ok()
+            {
+                system = thermostat::mode::OFF;
+            }
+        }
+    }
+    *last = Some((system, mode));
+}
+
 impl super::Device {
     /// With a Water Heater Management cluster (App 9.5), which needs a
     /// Thermostat cluster on the device.

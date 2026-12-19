@@ -340,6 +340,7 @@ impl Fx {
             ota_requestor: None,
             ota_provider: None,
             tls: None,
+            joint_fabric_datastore: None,
         };
         let mut v = 100;
         for (id, c) in root_clusters(&core, &cfg, || {

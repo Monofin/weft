@@ -33,13 +33,27 @@ struct T {
 
 fn device() -> Device {
     Device::new()
+        .with_camera_av_stream_management(weft_node::app::camera_av_stream::Config::full())
         .with_webrtc_provider(ProviderConfig::new(2))
         .with_webrtc_requestor()
         .with_push_av_stream_transport(pav::Config::new(Arc::new(|_, _| TlsEndpoint::Valid)))
 }
 
 fn setup() -> T {
-    let mut w = World::new(CommissioningFlow::Standard);
+    // TLS Client Management on the root node, which Push AV Stream
+    // Transport needs.
+    let mut cfg = weft_node::runtime::Config::new("eth0");
+    cfg.root.tls = Some(Default::default());
+    cfg.root.time_sync = Some(weft_node::clusters::time_synchronization::Config {
+        time_sync_client: true,
+        ..Default::default()
+    });
+    let mut w = World::configured(
+        CommissioningFlow::Standard,
+        cfg,
+        weft_node::runtime::MemoryStore::default(),
+        std::time::Instant::now(),
+    );
     let a = w.admin();
     let (fabric, c) = w.commission(a, NODE);
     let (_, clusters) = w.node.device(device()).unwrap();

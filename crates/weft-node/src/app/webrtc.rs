@@ -794,6 +794,9 @@ pub(crate) struct Provider {
     utc_known: bool,
     standby: bool,
     references: References,
+    /// Whether the endpoint has the Camera AV Stream Management cluster
+    /// the Provider depends on (App 11.5).
+    beside_streams: bool,
 }
 
 impl Provider {
@@ -805,6 +808,7 @@ impl Provider {
             utc_known: false,
             standby: false,
             references: References::default(),
+            beside_streams: false,
         }
     }
 
@@ -1018,6 +1022,11 @@ impl Provider {
         av: &AvState,
         out: &mut Out,
     ) -> Result<Invoked, Status> {
+        // The signalling runs over CASE only (App 11.4.3.4.1): a session
+        // without a CASE peer (PASE) has no part in it.
+        if call.writer.is_none() {
+            return Err(Status::UNSUPPORTED_ACCESS);
+        }
         match command {
             cmd::SOLICIT_OFFER | cmd::PROVIDE_OFFER if call.fabric.is_none() => {
                 Err(Status::UNSUPPORTED_ACCESS)
@@ -1095,8 +1104,16 @@ impl Part for Provider {
         InstanceConfig::default()
     }
 
+    /// At least one session, and a Camera AV Stream Management cluster
+    /// on the endpoint (App 11.5).
     fn check(&self) -> Result<(), ()> {
-        (self.config.max_sessions > 0).then_some(()).ok_or(())
+        (self.config.max_sessions > 0 && self.beside_streams)
+            .then_some(())
+            .ok_or(())
+    }
+
+    fn built(&mut self, endpoint_clusters: &[u32], _supported_fabrics: u8) {
+        self.beside_streams = endpoint_clusters.contains(&camera::av::ID);
     }
 
     fn read(&self, attribute: u32, _now: u64) -> Result<Value, Status> {
@@ -1221,6 +1238,10 @@ impl Requestor {
         call: &Call,
         out: &mut Out,
     ) -> Result<(), Status> {
+        // CASE only, as for the Provider (App 11.4.3.4.1).
+        if call.writer.is_none() {
+            return Err(Status::UNSUPPORTED_ACCESS);
+        }
         match command {
             requestor_cmd::OFFER => {
                 let i = self.own(fields, call)?;
@@ -2252,5 +2273,155 @@ mod tests {
         assert_eq!(next_free(65535, |_| false), Some(0));
         assert_eq!(next_free(3, |i| i < 10), Some(10));
         assert_eq!(next_free(0, |_| true), None);
+    }
+
+    // Soft recording privacy ends the Recording and Analysis sessions,
+    // soft livestream privacy the LiveView ones, each with End and
+    // PrivacyMode; the others go on.
+    // req: APP-11.2.7.20-001, APP-11.2.7.21-001
+    #[test]
+    fn soft_privacy_ends_the_sessions_it_covers() {
+        let av = Av {
+            priorities: vec![usage::LIVE_VIEW, usage::RECORDING, usage::ANALYSIS],
+            ..camera_av()
+        };
+        let mut p = Provider::new(ProviderConfig::new(4));
+        let mut peers = peers(av.clone(), None);
+        let mut out = Out::default();
+        let a = call(1, NODE_A, 0);
+        for usage in [usage::LIVE_VIEW, usage::RECORDING, usage::ANALYSIS] {
+            let r = run(
+                &mut p,
+                &mut peers,
+                cmd::SOLICIT_OFFER,
+                solicit(usage, Some(&[1]), None),
+                &a,
+                &mut out,
+            );
+            assert!(matches!(r, Invoked::Response(..)), "{r:?}");
+        }
+        provider_actions(&mut out);
+        let ended = |out: &mut Out| -> Vec<(u16, EndReason)> {
+            provider_actions(out)
+                .into_iter()
+                .filter_map(|a| match a {
+                    ProviderAction::End { session, reason } => Some((session.id, reason)),
+                    _ => None,
+                })
+                .collect()
+        };
+        peers.insert(
+            camera::av::ID,
+            Box::new(Av {
+                soft_recording: true,
+                ..av.clone()
+            }),
+        );
+        p.among(0, &mut peers, &mut out);
+        assert_eq!(
+            ended(&mut out),
+            vec![(1, EndReason::PrivacyMode), (2, EndReason::PrivacyMode)]
+        );
+        let left = sessions(&p.read(attr::CURRENT_SESSIONS, 0).unwrap());
+        assert_eq!(left.len(), 1);
+        assert_eq!(crate::fields::uint(&left[0], 0), Some(0));
+        peers.insert(
+            camera::av::ID,
+            Box::new(Av {
+                soft_recording: true,
+                soft_livestream: true,
+                ..av
+            }),
+        );
+        p.among(0, &mut peers, &mut out);
+        assert_eq!(ended(&mut out), vec![(0, EndReason::PrivacyMode)]);
+        assert!(sessions(&p.read(attr::CURRENT_SESSIONS, 0).unwrap()).is_empty());
+    }
+
+    // A camera that starts a session answers ProvideOffer with the
+    // session's ID (the stream IDs of revision 1 are deprecated; the
+    // session's streams are in CurrentSessions); one that cannot answers
+    // with an error status and keeps nothing.
+    // req: APP-11.4.3.1-001, APP-11.4.3.1-002
+    #[test]
+    fn provide_offer_answers_with_the_session_or_fails() {
+        let mut p = Provider::new(ProviderConfig::new(1));
+        let mut peers = peers(camera_av(), None);
+        let mut out = Out::default();
+        let a = call(1, NODE_A, 0);
+        let mut f = offer(None, usage::LIVE_VIEW, Some(&[1]));
+        f.push(ctx(11, ids(&[5])));
+        let r = run(&mut p, &mut peers, cmd::PROVIDE_OFFER, f, &a, &mut out);
+        let Invoked::Response(id, v) = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(id, cmd::PROVIDE_OFFER_RESPONSE);
+        assert_eq!(crate::fields::uint(&v, 0), Some(0));
+        let s = sessions(&p.read(attr::CURRENT_SESSIONS, 0).unwrap());
+        assert_eq!(crate::fields::get(&s[0], 7), Some(&ids(&[1])));
+        assert_eq!(crate::fields::get(&s[0], 8), Some(&ids(&[5])));
+        provider_actions(&mut out);
+        // Streams the camera has not allocated: no session.
+        let b = call(1, NODE_B, 0);
+        let r = run(
+            &mut p,
+            &mut peers,
+            cmd::PROVIDE_OFFER,
+            offer(None, usage::LIVE_VIEW, Some(&[9])),
+            &b,
+            &mut out,
+        );
+        assert!(
+            matches!(r, Invoked::Status(ref s) if s.status != Status::SUCCESS),
+            "{r:?}"
+        );
+        assert!(provider_actions(&mut out).is_empty());
+        assert_eq!(
+            sessions(&p.read(attr::CURRENT_SESSIONS, 0).unwrap()).len(),
+            1
+        );
+    }
+
+    // The signalling runs over CASE only: over PASE (no CASE peer) both
+    // clusters refuse every command.
+    // req: APP-11.4.3.4.1-001
+    #[test]
+    fn signalling_needs_case() {
+        let mut p = Provider::new(ProviderConfig::new(2));
+        let mut peers = peers(camera_av(), None);
+        let mut out = Out::default();
+        let pase = Call {
+            writer: None,
+            ..call(1, NODE_A, 0)
+        };
+        for (command, f) in [
+            (
+                cmd::SOLICIT_OFFER,
+                solicit(usage::LIVE_VIEW, Some(&[1]), None),
+            ),
+            (
+                cmd::PROVIDE_OFFER,
+                offer(None, usage::LIVE_VIEW, Some(&[1])),
+            ),
+            (cmd::END_SESSION, vec![ctx(0, u(0)), ctx(1, u(2))]),
+        ] {
+            let r = run(&mut p, &mut peers, command, f, &pase, &mut out);
+            assert_eq!(code(&r), Status::UNSUPPORTED_ACCESS);
+        }
+        assert!(provider_actions(&mut out).is_empty());
+        let (mut r, mut out) = requestor_with(false);
+        let end = Value::Structure(vec![ctx(0, u(4)), ctx(1, u(2))]);
+        let pase = Call {
+            writer: None,
+            ..call(1, NODE_B, 0)
+        };
+        assert_eq!(
+            code(&r.invoke(requestor_cmd::END, &end, &pase, &mut out)),
+            Status::UNSUPPORTED_ACCESS
+        );
+        assert_eq!(
+            sessions(&r.read(attr::CURRENT_SESSIONS, 0).unwrap()).len(),
+            1
+        );
     }
 }

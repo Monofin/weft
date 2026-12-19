@@ -188,6 +188,64 @@ pub struct CmafOptions {
     pub chunk_duration: u16,
 }
 
+impl CmafOptions {
+    /// The segment duration a client is advised to ask for, in
+    /// milliseconds (App 11.7.7.10.2).
+    pub const RECOMMENDED_SEGMENT_MS: u16 = 4000;
+
+    /// Options without chunks, with the advised segment duration.
+    pub fn recommended(interface: u8) -> Self {
+        Self {
+            interface,
+            segment_duration: Self::RECOMMENDED_SEGMENT_MS,
+            chunk_duration: 0,
+        }
+    }
+
+    /// Options cutting each segment into `parts` chunks, the advised
+    /// half, quarter or eighth of a segment (App 11.7.7.10.3); `None` for
+    /// another number of parts or a segment they do not divide evenly.
+    pub fn chunked(interface: u8, segment_duration: u16, parts: u16) -> Option<Self> {
+        if ![2, 4, 8].contains(&parts) || !segment_duration.is_multiple_of(parts) {
+            return None;
+        }
+        Some(Self {
+            interface,
+            segment_duration,
+            chunk_duration: segment_duration / parts,
+        })
+    }
+
+    /// The chunk duration, if the uploads are chunked: a ChunkDuration of
+    /// 0 means whole segments (App 11.7.7.10.3).
+    pub fn chunk(&self) -> Option<u16> {
+        (self.chunk_duration != 0).then_some(self.chunk_duration)
+    }
+
+    /// Whether the chunks divide the segment evenly and each holds a whole
+    /// number of video frames at `video_fps` and of audio frames of
+    /// `audio_frame_us` microseconds (App 11.7.7.10.3). Unchunked options
+    /// always do.
+    pub fn chunks_align(&self, video_fps: u16, audio_frame_us: u32) -> bool {
+        let Some(c) = self.chunk() else {
+            return true;
+        };
+        let us = u64::from(c) * 1000;
+        self.segment_duration.is_multiple_of(c)
+            && video_fps != 0
+            && (u64::from(c) * u64::from(video_fps)) % 1000 == 0
+            && audio_frame_us != 0
+            && us % u64::from(audio_frame_us) == 0
+    }
+}
+
+/// The MaxPreRollLen a client is advised to ask for with segments of
+/// `segment_duration` ms: two segments, so that a whole one is always
+/// there to upload (App 11.7.7.10.6).
+pub fn recommended_pre_roll(segment_duration: u16) -> u16 {
+    segment_duration.saturating_mul(2)
+}
+
 /// ContainerOptionsStruct (App 11.7.7.11).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerOptions {
@@ -317,6 +375,9 @@ pub enum Action {
     /// Stop uploading the recording: finish it (its last segment, the
     /// closing uploads of the container), or, when `cancel`, drop what is
     /// queued and cancel the uploads in progress first (App 11.7.10.5.3).
+    /// A motion or command session is to hold two segments at least
+    /// (App 11.7.1.6): when the trigger's time control ends it sooner,
+    /// the uploader fills it out from the pre-roll it kept.
     Stop {
         /// ConnectionID.
         connection: u16,
@@ -1862,6 +1923,12 @@ impl Part for PushAv {
         &DEF
     }
 
+    /// Uploads authenticate with the TLS endpoints the node's TLS Client
+    /// Management cluster provisions (App 11.7).
+    fn needs_tls_client(&self) -> bool {
+        true
+    }
+
     fn instance_config(&self) -> InstanceConfig {
         let mut i = InstanceConfig::default();
         if self.per_zone() {
@@ -3350,5 +3417,77 @@ mod tests {
         let mut track = cmaf::Track::new();
         assert_eq!(track.next_segment(), 1001);
         assert_eq!(track.next_segment(), 1002);
+    }
+
+    // Uploads go over TLS only: an https URL, and a TLS endpoint of the
+    // fabric that carries a client certificate, which identifies and
+    // authorizes the camera; the transport the application gets names
+    // that endpoint.
+    // req: APP-11.7-002, APP-11.7-003
+    #[test]
+    fn uploads_go_over_tls_with_client_certificates() {
+        let ok = opts(TriggerType::Command);
+        let check = |o: TransportOptions| code(&T::new(None).allocate(&o, F1));
+        assert_eq!(
+            check(TransportOptions {
+                url: "http://ingest.example.org/home/cam1/".into(),
+                ..ok.clone()
+            }),
+            fails(code::INVALID_URL)
+        );
+        assert_eq!(
+            check(TransportOptions {
+                tls_endpoint: 3,
+                ..ok.clone()
+            }),
+            fails(code::INVALID_TLS_ENDPOINT)
+        );
+        let mut t = T::new(None);
+        assert!(matches!(t.allocate(&ok, F1), Invoked::Response(..)));
+        let a = t.actions();
+        let [Action::Allocated(tr)] = &a[..] else {
+            panic!("{a:?}")
+        };
+        assert_eq!(tr.options.tls_endpoint, 1);
+        assert!(tr.options.url.starts_with("https://"));
+    }
+
+    // What a client is advised to ask for: 4 s segments, chunks of a half,
+    // quarter or eighth of a segment that hold whole video and audio
+    // frames, and a pre-roll of two segments; a ChunkDuration of 0 means
+    // no chunks.
+    // req: APP-11.7.7.10.2-003, APP-11.7.7.10.3-002, APP-11.7.7.10.3-003, APP-11.7.7.10.3-004, APP-11.7.7.10.6-022
+    #[test]
+    fn advised_cmaf_options() {
+        let r = CmafOptions::recommended(CMAF_INTERFACE_1);
+        assert_eq!(r.segment_duration, 4000);
+        assert_eq!(r.chunk(), None);
+        assert!(r.chunks_align(30, 21_333));
+        let chunks: Vec<_> = [2, 4, 8, 3, 5]
+            .into_iter()
+            .map(|n| CmafOptions::chunked(CMAF_INTERFACE_1, 4000, n).and_then(|c| c.chunk()))
+            .collect();
+        assert_eq!(chunks, vec![Some(2000), Some(1000), Some(500), None, None]);
+        assert_eq!(CmafOptions::chunked(CMAF_INTERFACE_1, 4001, 2), None);
+        // 500 ms: 15 frames at 30 fps and 25 AAC frames of 20 ms; not a
+        // whole number of 21.333 ms frames.
+        let c = CmafOptions::chunked(CMAF_INTERFACE_1, 4000, 8).unwrap();
+        assert!(c.chunks_align(30, 20_000));
+        assert!(!c.chunks_align(30, 21_333));
+        assert!(c.chunks_align(24, 20_000));
+        // 12.5 frames at 25 fps.
+        assert!(!c.chunks_align(25, 20_000));
+        assert_eq!(recommended_pre_roll(4000), 8000);
+        // The node takes a chunkless transport and hands it on as such.
+        let mut t = T::new(None);
+        assert!(matches!(
+            t.allocate(&opts(TriggerType::Command), F1),
+            Invoked::Response(..)
+        ));
+        let a = t.actions();
+        let [Action::Allocated(tr)] = &a[..] else {
+            panic!("{a:?}")
+        };
+        assert_eq!(tr.options.container.cmaf.as_ref().unwrap().chunk(), None);
     }
 }

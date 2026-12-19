@@ -76,7 +76,7 @@ impl<St: Store> Node<St> {
         source: Box<dyn bdx::Source>,
         now: Instant,
     ) -> io::Result<ExchangeHandle> {
-        init.max_block_size = init.max_block_size.min(BDX_MAX_BLOCK);
+        init.max_block_size = init.max_block_size.min(self.bdx_block_cap(session));
         let (t, m) = Transfer::send_init(init, source);
         let x = self.bdx_open(session, t, m, None, now)?;
         self.pump(now)?;
@@ -106,7 +106,7 @@ impl<St: Store> Node<St> {
         sink: Box<dyn bdx::Sink>,
         now: Instant,
     ) -> io::Result<ExchangeHandle> {
-        init.max_block_size = init.max_block_size.min(BDX_MAX_BLOCK);
+        init.max_block_size = init.max_block_size.min(self.bdx_block_cap(session));
         let (t, m) = Transfer::receive_init(init, sink);
         self.bdx_open(session, t, m, None, now)
     }
@@ -396,19 +396,34 @@ impl<St: Store> Node<St> {
         true
     }
 
+    /// The largest block a transfer on `session` carries: what fits in one
+    /// message after the block counter, which over TCP is what the peer
+    /// takes, and over UDP [`BDX_MAX_BLOCK`].
+    pub(super) fn bdx_block_cap(&self, session: SessionHandle) -> u16 {
+        let layer = self.sessions.message_layer();
+        if !matches!(layer.session_link(session), Some(Link::Tcp(_))) {
+            return BDX_MAX_BLOCK;
+        }
+        layer.max_message_size(session).map_or(BDX_MAX_BLOCK, |m| {
+            let room = m.saturating_sub(24 + 12 + 16 + 4);
+            u16::try_from(room).unwrap_or(u16::MAX).max(BDX_MAX_BLOCK)
+        })
+    }
+
     fn answer_upload(
         &mut self,
         peer: &bdx::Peer,
         init: &bdx::Init,
     ) -> Result<(Transfer, Vec<bdx::Outgoing>), u16> {
         Transfer::choose(init.control)?;
+        let cap = self.bdx_block_cap(peer.session);
         let files = self
             .bdx
             .files
             .as_mut()
             .ok_or(bdx::code::FILE_DESIGNATOR_UNKNOWN)?;
         let (sink, mut answer) = files.upload(peer, init)?;
-        answer.max_block_size = answer.max_block_size.min(BDX_MAX_BLOCK);
+        answer.max_block_size = answer.max_block_size.min(cap);
         Transfer::accept_send(init, sink, answer)
     }
 
@@ -418,17 +433,18 @@ impl<St: Store> Node<St> {
         init: &bdx::Init,
     ) -> Result<(Transfer, Vec<bdx::Outgoing>), u16> {
         // OTA Software Images the node offers as an OTA Provider.
-        if let Some(r) = self.ota_serve(init) {
+        if let Some(r) = self.ota_serve(peer.session, init) {
             return r;
         }
         Transfer::choose(init.control)?;
+        let cap = self.bdx_block_cap(peer.session);
         let files = self
             .bdx
             .files
             .as_mut()
             .ok_or(bdx::code::FILE_DESIGNATOR_UNKNOWN)?;
         let (source, mut answer) = files.download(peer, init)?;
-        answer.max_block_size = answer.max_block_size.min(BDX_MAX_BLOCK);
+        answer.max_block_size = answer.max_block_size.min(cap);
         Transfer::accept_receive(init, source, answer)
     }
 

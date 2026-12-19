@@ -350,7 +350,7 @@ pub const PH_MAY_USE_PI: u32 = 1 << 9 | 1 << 11 | 1 << 16 | 1 << 18;
 /// optional bits, is free text. The spec's own examples leave some fields
 /// blank (`5,,0x46`, `0,0,0,sequence`), so a blank field is accepted
 /// wherever the text says a blank or zero leaves that aspect unspecified.
-fn pairing_instruction_valid(ph: u32, pi: &str) -> bool {
+pub fn pairing_instruction_valid(ph: u32, pi: &str) -> bool {
     let num = |s: &str| decimal(s.as_bytes(), 10).is_some();
     let num_or_blank = |s: &str| s.is_empty() || num(s);
     let cec = |s: &str| {
@@ -396,12 +396,14 @@ pub mod joint_fabric {
 
 /// Whether `jf` is a combination Table 6 and its notes allow: Available
 /// alone, or Administrator with optionally Anchor, and Datastore only with
-/// both.
+/// both. No bit at all is a node on a Joint Fabric that stopped
+/// advertising its roles, as the anchor does while handing them over
+/// (12.2.6 step 2.e); it is still capable, so the key stays (4.3.1.13).
 fn joint_fabric_valid(jf: u8) -> bool {
     use joint_fabric::*;
     matches!(
         jf,
-        AVAILABLE
+        0 | AVAILABLE
             | ADMINISTRATOR
             | 0x06 // ADMINISTRATOR | ANCHOR
             | 0x0e // ADMINISTRATOR | ANCHOR | DATASTORE

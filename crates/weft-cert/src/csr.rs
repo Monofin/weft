@@ -16,6 +16,19 @@ const EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0
 /// Builds the CSR for `key`. The subject may be anything (6.4.6.1); Weft
 /// uses OU=CSR, and an empty extension request as in the example of 6.4.7.
 pub fn generate(key: &KeyPair, drbg: &mut Drbg) -> Vec<u8> {
+    generate_with(&key.public_key().to_uncompressed(), |info| {
+        key.sign(drbg, info)
+    })
+}
+
+/// Builds a CSR for `public_key`, its CertificationRequestInfo signed by
+/// `sign` with the matching private key, wherever that key is held: the
+/// ICA CSR of Joint Fabric cross-signing (12.2.5.4) is signed with an
+/// administrator's ICA key, which the node may not hold itself.
+pub fn generate_with(
+    public_key: &[u8; PUBLIC_KEY_SIZE_BYTES],
+    sign: impl FnOnce(&[u8]) -> Signature,
+) -> Vec<u8> {
     let mut atv = der::wrap(tag::OID, OU);
     atv.extend(der::wrap(tag::UTF8_STRING, b"CSR"));
     let subject = der::wrap(
@@ -26,13 +39,13 @@ pub fn generate(key: &KeyPair, drbg: &mut Drbg) -> Vec<u8> {
     attr.extend(der::wrap(tag::SET, &der::wrap(tag::SEQUENCE, &[])));
     let mut info = der::wrap(tag::INTEGER, &[0]);
     info.extend(subject);
-    info.extend(spki_der(&key.public_key().to_uncompressed()));
+    info.extend(spki_der(public_key));
     info.extend(der::wrap(
         tag::context_constructed(0),
         &der::wrap(tag::SEQUENCE, &attr),
     ));
     let info = der::wrap(tag::SEQUENCE, &info);
-    let sig = key.sign(drbg, &info);
+    let sig = sign(&info);
     let mut out = info;
     out.extend(der::wrap(
         tag::SEQUENCE,

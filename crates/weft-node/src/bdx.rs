@@ -1154,3 +1154,92 @@ pub trait Files: Send {
         Err(code::FILE_DESIGNATOR_UNKNOWN)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Carries messages both ways until neither side has more; returns
+    /// the block counters seen, in order.
+    fn run(a: &mut Transfer, b: &mut Transfer, first: Vec<Outgoing>) -> Vec<u32> {
+        let mut seen = Vec::new();
+        let mut to_a = first;
+        let mut to_b = Vec::new();
+        for _ in 0..1000 {
+            if to_a.is_empty() && to_b.is_empty() {
+                break;
+            }
+            for o in std::mem::take(&mut to_a) {
+                if let Outgoing::Bdx(m) = o {
+                    if let Message::Block(n, _) | Message::BlockEof(n, _) = &m {
+                        seen.push(*n);
+                    }
+                    to_b.extend(a.on_message(m.opcode(), &m.encode()));
+                }
+            }
+            for o in std::mem::take(&mut to_b) {
+                if let Outgoing::Bdx(m) = o {
+                    if let Message::Block(n, _) | Message::BlockEof(n, _) = &m {
+                        seen.push(*n);
+                    }
+                    to_a.extend(b.on_message(m.opcode(), &m.encode()));
+                }
+            }
+        }
+        seen
+    }
+
+    fn control(receiver_drive: bool) -> Control {
+        Control {
+            version: VERSION,
+            sender_drive: !receiver_drive,
+            receiver_drive,
+            asynchronous: false,
+        }
+    }
+
+    // A transfer whose counters start just below 2^32 goes on through 0;
+    // no wire test can reach the wrap, as it needs 4 GiB of blocks.
+    // req: CORE-11.22.6.1-009
+    #[test]
+    fn block_counters_wrap_modulo_2_32() {
+        for receiver_drive in [true, false] {
+            let data: Vec<u8> = (0..64u8).collect();
+            let got = Collect::default();
+            let init = Init {
+                control: control(receiver_drive),
+                max_block_size: 16,
+                start_offset: None,
+                length: None,
+                wide: false,
+                designator: b"f".to_vec(),
+                metadata: Vec::new(),
+            };
+            let answer = Answer {
+                max_block_size: 16,
+                remaining: None,
+                metadata: Vec::new(),
+            };
+            // Receiver drive: a download; Sender drive: an upload, so that
+            // no block goes before the counters are set.
+            let (mut a, mut b, out) = if receiver_drive {
+                let (a, _) = Transfer::receive_init(init.clone(), Box::new(got.clone()));
+                let (b, out) =
+                    Transfer::accept_receive(&init, Box::new(Bytes::new(data.clone())), answer)
+                        .unwrap();
+                (a, b, out)
+            } else {
+                let (a, _) = Transfer::send_init(init.clone(), Box::new(Bytes::new(data.clone())));
+                let (b, out) = Transfer::accept_send(&init, Box::new(got.clone()), answer).unwrap();
+                (a, b, out)
+            };
+            a.next = u32::MAX - 1;
+            b.next = u32::MAX - 1;
+            let seen = run(&mut a, &mut b, out);
+            assert_eq!(seen, vec![u32::MAX - 1, u32::MAX, 0, 1], "{receiver_drive}");
+            assert!(a.take_events().contains(&TransferEvent::Completed));
+            assert!(b.take_events().contains(&TransferEvent::Completed));
+            assert_eq!(*got.0.lock().unwrap(), data);
+        }
+    }
+}

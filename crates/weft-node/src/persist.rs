@@ -189,6 +189,12 @@ impl NodeCore {
         if let Some(tls) = &self.tls {
             m.push(c(30, tls.to_value()));
         }
+        if let Some(ds) = &self.jf_datastore {
+            m.push(c(41, ds.to_value()));
+        }
+        if let Some(j) = &self.joint_fabric {
+            m.push(c(40, j.to_value()));
+        }
         let l = &self.localization;
         m.push(c(
             13,
@@ -309,6 +315,12 @@ impl NodeCore {
         }
         if let (Some(v), Some(tls)) = (m.get(30), self.tls.as_mut()) {
             tls.restore(v)?;
+        }
+        if let (Some(v), Some(ds)) = (m.get(41), self.jf_datastore.as_mut()) {
+            ds.restore(v)?;
+        }
+        if let (Some(v), Some(j)) = (m.get(40), self.joint_fabric.as_mut()) {
+            j.restore(v)?;
         }
         if let Some(v) = m.get(13) {
             // A value the firmware no longer supports gives way to its

@@ -374,7 +374,7 @@ fn intercom() -> E {
 // An Intercom: audio (video optional, no snapshots), both WebRTC
 // clusters as server and client, and a momentary Generic Switch below
 // it; its conditions on the root node.
-// req: DEV-16.4.4-001, DEV-16.4.6-001, DEV-16.4.6-T002, DEV-16.4.6-T004, DEV-16.4.6-T005, DEV-16.4.6-T006, DEV-16.4.6-T007, DEV-16.4.7-T001, DEV-16.4.7-T002, DEV-16.4.7-T003, DEV-16.4.8-T001, DEV-2.1.5-002
+// req: DEV-16.4.4-001, DEV-16.4.4-002, DEV-16.4.6-001, DEV-16.4.6-T002, DEV-16.4.6-T004, DEV-16.4.6-T005, DEV-16.4.6-T006, DEV-16.4.6-T007, DEV-16.4.7-T001, DEV-16.4.7-T002, DEV-16.4.7-T003, DEV-16.4.8-T001, DEV-2.1.5-002
 #[test]
 fn intercom_clusters_and_parts() {
     let mut m = model(true, true);
@@ -723,4 +723,70 @@ fn optional_clusters() {
         e = e.client(c);
     }
     assert_eq!(check(&m, 1, &e.done()), vec![]);
+}
+
+/// An Occupancy Sensor below endpoint `parent`, tagged by Position
+/// (namespace 0x08) with `tags`.
+fn occupancy_part(parent: u16, tags: &[u8]) -> Endpoint {
+    let mut e = E::new(&[(0x0107, 4)])
+        .plain(0x0406)
+        .plain(IDENTIFY)
+        .parent(parent);
+    e.e.tags = tags
+        .iter()
+        .map(|&tag| weft_im::model::common::SemanticTag {
+            mfg_code: None,
+            namespace: 0x08,
+            tag,
+            label: None,
+        })
+        .collect();
+    e.done()
+}
+
+// Composed cameras, intercoms, snapshot cameras and chimes keep to the
+// System Model's disambiguation: two parts of the same device type side
+// by side are told apart by their tags, and refused without them.
+// req: DEV-16.1.4-001, DEV-16.4.4-003, DEV-16.6.4-001, DEV-16.7.3-001
+#[test]
+fn composed_parts_are_told_apart() {
+    let parents = [
+        camera(),
+        intercom(),
+        E::new(&[(SNAPSHOT, 1)]).server(av(&["Snapshot"])),
+        E::new(&[(CHIME, 2)]).plain(CHIME_CLUSTER),
+    ];
+    for parent in parents {
+        let mut m = model(true, true);
+        m.endpoints.insert(1, parent.done());
+        m.endpoints.insert(2, occupancy_part(1, &[]));
+        assert_eq!(check(&m, 2, &m.endpoints[&2]), vec![]);
+        let twin = occupancy_part(1, &[]);
+        assert!(check(&m, 3, &twin).contains(&element(0, 0x001D, "TagList")));
+        m.endpoints.insert(2, occupancy_part(1, &[0]));
+        let twin = occupancy_part(1, &[1]);
+        assert_eq!(check(&m, 3, &twin), vec![]);
+        assert_eq!(check(&m, 2, &m.endpoints[&2]), vec![]);
+    }
+}
+
+// An intercom part that lists a superset device type beside its subset
+// has the superset as its primary device type (the superset rules of
+// the System Model the Intercom's composition keeps to).
+// req: DEV-16.4.4-003
+#[test]
+fn intercom_parts_keep_the_superset_rules() {
+    let mut m = model(true, true);
+    m.endpoints.insert(1, intercom().done());
+    let light = E::new(&[(DIMMABLE_LIGHT, 4), (ON_OFF_LIGHT, 3)])
+        .parent(1)
+        .done();
+    assert_eq!(
+        dt::check_primary(ON_OFF_LIGHT, &light),
+        Some(Violation::PrimaryIsSubset {
+            primary: ON_OFF_LIGHT,
+            superset: DIMMABLE_LIGHT
+        })
+    );
+    assert_eq!(dt::check_primary(DIMMABLE_LIGHT, &light), None);
 }

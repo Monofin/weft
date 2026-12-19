@@ -367,6 +367,13 @@ impl BridgedDevice {
         changed
     }
 
+    /// NodeLabel, when the instance has it and it is not empty: the name
+    /// shown for the device.
+    pub fn node_label(&self) -> Option<&str> {
+        self.info.node_label.as_ref()?;
+        (!self.node_label.is_empty()).then_some(self.node_label.as_str())
+    }
+
     /// Sets NodeLabel, as the bridge learns a new name; whether it
     /// changed. `None` when the instance has no NodeLabel.
     pub fn set_node_label(&mut self, label: &str) -> Option<bool> {

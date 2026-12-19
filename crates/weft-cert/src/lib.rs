@@ -17,7 +17,7 @@ pub mod vid;
 pub mod x509;
 
 pub use cert::{CertType, Extension, MatterCert};
-pub use chain::{ChainTime, NodeIdentity, verify_noc_chain, verify_noc_chain_at};
+pub use chain::{ChainTime, NodeIdentity, Validity, verify_noc_chain, verify_noc_chain_at};
 pub use dn::Dn;
 
 /// Why a certificate or chain was refused.

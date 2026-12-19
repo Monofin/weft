@@ -35,7 +35,20 @@ struct Seen {
 }
 
 fn setup(d: Device, name: &str) -> T {
-    let mut w = World::new(CommissioningFlow::Standard);
+    // TLS Client Management on the root node, which Push AV Stream
+    // Transport needs.
+    let mut cfg = weft_node::runtime::Config::new("eth0");
+    cfg.root.tls = Some(Default::default());
+    cfg.root.time_sync = Some(weft_node::clusters::time_synchronization::Config {
+        time_sync_client: true,
+        ..Default::default()
+    });
+    let mut w = World::configured(
+        CommissioningFlow::Standard,
+        cfg,
+        weft_node::runtime::MemoryStore::default(),
+        std::time::Instant::now(),
+    );
     let a = w.admin();
     let (_, c) = w.commission(a, NODE);
     let (_, clusters) = w.node.device(d).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -1036,6 +1049,7 @@ fn cases() -> Vec<Case> {
         }),
         (&["Provider", "Requestor"], || {
             Device::new()
+                .with_camera_av_stream_management(camera_av_stream::Config::full())
                 .with_webrtc_provider(webrtc::ProviderConfig::new(4))
                 .with_webrtc_requestor()
         }),

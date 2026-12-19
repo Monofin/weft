@@ -64,6 +64,29 @@ pub struct Sound {
 pub struct Play {
     /// The ChimeID of the sound.
     pub chime: u8,
+    /// The Speaker endpoint composed below the chime, as it stood when
+    /// the sound was asked for; `None` without one (DEV 16.7.3). It
+    /// governs the sound only: light or other feedback plays whatever
+    /// it says.
+    pub speaker: Option<Speaker>,
+}
+
+/// A chime's Speaker (DEV 16.7.3): its On/Off gates the sound, and its
+/// level, when it has a Level Control, sets how loud it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Speaker {
+    /// OnOff: `false` mutes the sound.
+    pub on: bool,
+    /// CurrentLevel, if the Speaker has a Level Control and it is not
+    /// null.
+    pub level: Option<u8>,
+}
+
+impl Play {
+    /// Whether the sound itself is heard: not when the Speaker is off.
+    pub fn audible(&self) -> bool {
+        self.speaker.is_none_or(|s| s.on)
+    }
 }
 
 /// A Chime cluster's configuration.
@@ -271,8 +294,10 @@ impl Part for Chime {
         };
         let ends = sound.duration_ms.map(|d| call.now + u64::from(d));
         self.playing = Some((id, ends));
-        out.effects
-            .push(Effect::Camera(Action::Chime(Play { chime: id })));
+        out.effects.push(Effect::Camera(Action::Chime(Play {
+            chime: id,
+            speaker: None,
+        })));
         out.events.push((
             ID,
             event::CHIME_STARTED_PLAYING,

@@ -98,7 +98,7 @@ impl T {
             .take_effects()
             .into_iter()
             .filter_map(|(_, e)| match e {
-                Effect::Camera(Action::Chime(Play { chime })) => Some(chime),
+                Effect::Camera(Action::Chime(Play { chime, .. })) => Some(chime),
                 _ => None,
             })
             .collect()
@@ -276,4 +276,85 @@ fn activity_without_its_cluster() {
             .camera_activity(b"chime", Activity::Standby(true), now),
         Err(ExposeError::InvalidValue)
     ));
+}
+
+// A Speaker composed below the chime governs the sound: each Play says
+// how the Speaker's On/Off and level stood, and the sound is heard only
+// while it is on. The chime still plays, and tells of it, with the
+// Speaker off, so feedback other than sound is left alone.
+// req: DEV-16.7.3-002, DEV-16.7.3-003, DEV-16.7.3-004
+#[test]
+fn a_composed_speaker_gates_the_sound() {
+    use weft_node::app::chime::Speaker;
+    use weft_node::app::{level as lvl, on_off as oo};
+    let mut t = setup(Device::new().with_chime(Config::new(sounds())));
+    let plays = |t: &mut T| -> Vec<Play> {
+        t.w.node
+            .take_effects()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                Effect::Camera(Action::Chime(p)) => Some(p),
+                _ => None,
+            })
+            .collect()
+    };
+    // No Speaker: nothing to say about the sound.
+    assert_eq!(t.play(Some(1)), Status::SUCCESS);
+    let p = plays(&mut t);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].speaker, None);
+    assert!(p[0].audible());
+    t.w.advance(Duration::from_secs(3));
+    let speaker = Device::new()
+        .with_on_off(oo::Config {
+            features: 0,
+            on: true,
+        })
+        .with_level(lvl::Config {
+            features: lvl::feature::OO,
+            min: 1,
+            max: 254,
+            level: Some(100),
+            transitions: false,
+        });
+    let (_, clusters) = t.w.node.device(speaker).unwrap();
+    let mut e = weft_im::engine::model::Endpoint {
+        device_types: vec![(0x0022, 1)],
+        parent: t.n,
+        ..Default::default()
+    };
+    e.clusters.extend(clusters);
+    let now = t.w.now;
+    let s = t.w.node.expose(b"chime-speaker", e, now).unwrap();
+    t.w.node.take_effects();
+    assert_eq!(t.play(Some(1)), Status::SUCCESS);
+    let p = plays(&mut t);
+    assert_eq!(
+        p[0].speaker,
+        Some(Speaker {
+            on: true,
+            level: Some(100)
+        })
+    );
+    assert!(p[0].audible());
+    t.w.advance(Duration::from_secs(3));
+    // Muted: the chime still plays, silently.
+    let (a, c) = (t.a, t.c);
+    let r =
+        t.w.invoke_at(a, c, s, oo::ID, 0x00, Value::Structure(vec![]), None)
+            .expect("response");
+    assert_eq!(support::status(&r).status, Status::SUCCESS);
+    t.w.node.take_effects();
+    assert_eq!(t.play(Some(1)), Status::SUCCESS);
+    let p = plays(&mut t);
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        p[0].speaker,
+        Some(Speaker {
+            on: false,
+            level: Some(100)
+        })
+    );
+    assert!(!p[0].audible());
+    assert_eq!(t.started(), vec![started(1), started(1), started(1)]);
 }

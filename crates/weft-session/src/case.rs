@@ -79,6 +79,9 @@ pub struct ResumptionState {
     pub peer_node_id: u64,
     /// Peer CASE Authenticated Tags.
     pub peer_cats: Vec<u32>,
+    /// When the peer's certificates are all valid, as the CASE run that
+    /// first established it saw them; `None` when not known.
+    pub peer_validity: Option<weft_cert::Validity>,
 }
 
 impl core::fmt::Debug for ResumptionState {
@@ -235,6 +238,16 @@ fn verify_peer(
     )
     .map_err(|_| invalid_parameter())?;
     Ok(id)
+}
+
+/// When the peer's NOC, ICAC and this fabric's RCAC are all valid.
+fn peer_validity(fabric: &OperationalCredentials, t: &Tbe) -> Option<weft_cert::Validity> {
+    let (rcac, _, _) = fabric.certificates();
+    let mut certs: Vec<&[u8]> = vec![&t.noc, rcac];
+    if let Some(i) = t.icac.as_deref() {
+        certs.push(i);
+    }
+    weft_cert::Validity::of(&certs).ok()
 }
 
 /// The fields of Sigma1.
@@ -599,6 +612,7 @@ impl CaseResponder {
         // CORE-4.14.2.3-084..087
         let eph_pub = eph.public_key().to_uncompressed();
         let id = verify_peer(&fabric, &t, &initiator_eph, &eph_pub, time)?;
+        let peer_validity = peer_validity(&fabric, &t);
         // CORE-4.14.2.3-088, CORE-4.14.2.6-011, CORE-4.14.2.6-012
         let keys = session_keys(
             &shared_secret[..],
@@ -620,6 +634,7 @@ impl CaseResponder {
                 fabric_index: fabric.fabric_index(),
                 peer_node_id: id.node_id,
                 peer_cats: id.cats,
+                peer_validity,
             },
             resumed: false,
         })
@@ -773,6 +788,7 @@ impl CaseInitiator {
         let own_eph = self.eph.public_key().to_uncompressed();
         // CORE-4.14.2.3-051..061
         let id = verify_peer(&self.fabric, &t, responder_eph, &own_eph, time)?;
+        let peer_validity = peer_validity(&self.fabric, &t);
         if id.node_id != self.peer_node_id {
             return Err(invalid_parameter());
         }
@@ -819,6 +835,7 @@ impl CaseInitiator {
                 fabric_index: self.fabric.fabric_index(),
                 peer_node_id: id.node_id,
                 peer_cats: id.cats,
+                peer_validity,
             },
             resumed: false,
         }));

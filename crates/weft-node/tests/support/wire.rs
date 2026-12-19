@@ -1279,3 +1279,71 @@ pub fn ocw_fields(timeout: u64, passcode: u32, discriminator: u64) -> Value {
         (4, b(&pbkdf.salt)),
     ])
 }
+
+impl World {
+    /// Sends a Subscribe Request as given; the subscription ID once
+    /// active. Reports stay in the admin's client events.
+    pub fn subscribe_request(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        req: &SubscribeRequest,
+    ) -> Option<u32> {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        let i = ad.im.client.subscribe(&mut t, s, None, req).ok()?;
+        self.pump();
+        self.admins[a].client.iter().find_map(|e| match e {
+            ClientEvent::SubscriptionActive {
+                interaction, id, ..
+            } if *interaction == i => Some(*id),
+            _ => None,
+        })
+    }
+
+    /// Invokes commands as given, in one Invoke Request (timed if
+    /// `timed`); every event of the interaction.
+    pub fn invoke_commands(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        commands: Vec<Command>,
+        timed: Option<u16>,
+    ) -> Vec<ClientEvent> {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        match ad.im.client.invoke(&mut t, s, commands, timed, false) {
+            Ok(i) => self.finish(a, i),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Writes attribute data as given (data versions included); every
+    /// event of the interaction.
+    pub fn write_items(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        items: Vec<AttributeData>,
+        timed: Option<u16>,
+    ) -> Vec<ClientEvent> {
+        let now = self.now;
+        let ad = &mut self.admins[a];
+        let mut t = Glue {
+            sm: &mut ad.sm,
+            now,
+        };
+        match ad.im.client.write(&mut t, s, items, timed, false, 1000) {
+            Ok(i) => self.finish(a, i),
+            Err(_) => Vec::new(),
+        }
+    }
+}

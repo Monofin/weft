@@ -977,6 +977,9 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let isd = &peer.isd;
         let mut attributes = Vec::new();
         let mut kept: Vec<AttrTarget> = Vec::new();
+        // The targets a concrete path named; the others came from a
+        // wildcard.
+        let mut named: Vec<(u16, u32, u32)> = Vec::new();
         for p in attribute_requests {
             // Step 1.a.
             if !paths::read_path_valid(p) {
@@ -985,7 +988,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             if let (Some(e), Some(c), Some(a)) = (p.endpoint, p.cluster, p.attribute) {
                 // Step 1.b.
                 match self.concrete_read(peer, p.node, e, c, a) {
-                    Ok(target) => kept.push(target),
+                    Ok(target) => {
+                        named.push((e, c, a));
+                        kept.push(target);
+                    }
                     Err(s) => attributes.push(AttributeReport::Status(AttributeStatus {
                         path: AttributePath {
                             node: p.node,
@@ -1045,6 +1051,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                     path,
                     data,
                 })),
+                // A cluster that refuses the requester beyond the ACL (such
+                // as one accessible only on some fabrics) is left out of a
+                // wildcard expansion, as an ACL refusal is (step 1.c).
+                Err(Status::UNSUPPORTED_ACCESS) if !named.contains(&key) => {}
                 Err(s) => attributes.push(AttributeReport::Status(AttributeStatus {
                     path,
                     status: StatusIB::new(s),
@@ -1458,6 +1468,8 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                     path,
                     data,
                 })),
+                // Refused by the cluster itself: left out, as above.
+                Err(Status::UNSUPPORTED_ACCESS) => {}
                 Err(st) => attributes.push(AttributeReport::Status(AttributeStatus {
                     path,
                     status: StatusIB::new(st),
