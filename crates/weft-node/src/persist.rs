@@ -172,6 +172,9 @@ impl NodeCore {
         if let Some(v) = self.group_control_counter {
             m.push(c(50, Value::Unsigned(v.into())));
         }
+        if let Some(v) = self.group_data_counter {
+            m.push(c(52, Value::Unsigned(v.into())));
+        }
         #[cfg(feature = "provisional")]
         if let Some(r) = &self.network_recovery {
             m.push(c(51, Value::Bytes(r.identifier.to_vec())));
@@ -307,6 +310,9 @@ impl NodeCore {
         }
         if m.get(50).is_some() {
             self.group_control_counter = Some(m.small(50)?);
+        }
+        if m.get(52).is_some() {
+            self.group_data_counter = Some(m.small(52)?);
         }
         // The RecoveryIdentifier stays as it was until a factory reset.
         #[cfg(feature = "provisional")]

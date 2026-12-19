@@ -10,7 +10,9 @@ use std::time::Duration;
 use support::fake::{Fake, Side};
 use support::*;
 use weft_controller::commissioner::{Event, Target};
-use weft_controller::commissioning::{Commissioning, Input, NetworkCredentials, Output, Request};
+use weft_controller::commissioning::{
+    Commissioning, Input, NetworkCredentials, Output, Request, transport_margin,
+};
 use weft_controller::discovery::{Discriminator, Filter};
 use weft_controller::fields;
 use weft_controller::ids::{general_commissioning as gc, network_commissioning as nc};
@@ -84,7 +86,10 @@ fn the_fail_safe_is_rearmed_for_the_connection() {
         timed: false,
         wait: true,
     };
-    assert_eq!(f.response_wait(&connect), Some(Duration::from_secs(90)));
+    assert_eq!(
+        f.response_wait(&connect),
+        Some(Duration::from_secs(90) + transport_margin())
+    );
 
     // Capped by MaxCumulativeFailsafeSeconds.
     let mut dev = Fake::new().with_interfaces(&[(0, nc::FEATURE_THREAD)]);
@@ -191,5 +196,79 @@ fn scans_are_left_to_need_and_given_their_time() {
         timed: false,
         wait: true,
     };
-    assert_eq!(f.response_wait(&scan), Some(Duration::from_secs(45)));
+    assert_eq!(
+        f.response_wait(&scan),
+        Some(Duration::from_secs(45) + transport_margin())
+    );
+}
+
+// Beyond ScanMaxTimeSeconds the client allows for the message layer's
+// retries of the request and of the response: every MRP transmission at
+// the default idle interval with the largest jitter, both ways.
+// req: CORE-11.9.7.1-005
+#[test]
+fn scans_get_time_for_retries() {
+    use weft_message::mrp::{MRP_MAX_TRANSMISSIONS, MrpParameters, backoff};
+    let idle = MrpParameters::default().idle_interval;
+    let least: Duration = (0..MRP_MAX_TRANSMISSIONS)
+        .map(|n| backoff(idle, n, 0.0))
+        .sum();
+    let m = transport_margin();
+    assert!(m >= 2 * least, "{m:?}");
+    assert!(m <= Duration::from_secs(15), "{m:?}");
+    let mut s = Side::new();
+    let mut dev = Fake::new().with_interfaces(&[(0, nc::FEATURE_WIFI)]);
+    dev.set(0, nc::ID, nc::SCAN_MAX_TIME_SECONDS, Value::Unsigned(10));
+    let mut p = s.params();
+    p.network = Some(NetworkCredentials::WiFi {
+        ssid: b"home".to_vec(),
+        credentials: b"passphrase".to_vec(),
+    });
+    let mut f = Commissioning::new(p);
+    s.run(&mut f, &mut dev, Input::Start);
+    let scan = Request::Invoke {
+        endpoint: 0,
+        cluster: nc::ID,
+        command: nc::SCAN_NETWORKS,
+        fields: Value::Structure(vec![]),
+        response: Some(0x01),
+        timed: false,
+        wait: true,
+    };
+    let w = f.response_wait(&scan).unwrap();
+    assert!(w > Duration::from_secs(10) && w == Duration::from_secs(10) + m);
+}
+
+// Without concurrent connection the ConnectNetwork goes unanswered; the
+// client then looks for the node on the operational network for the
+// interface's ConnectMaxTimeSeconds and, beyond it, the fail-safe expiry
+// it armed for the discovery: not for ConnectMaxTimeSeconds alone.
+// req: CORE-11.9.7.8-009
+#[test]
+fn non_concurrent_connect_allows_for_discovery() {
+    let mut s = Side::new();
+    let mut dev = Fake::new().with_interfaces(&[(0, nc::FEATURE_WIFI)]);
+    dev.set(0, nc::ID, nc::CONNECT_MAX_TIME_SECONDS, Value::Unsigned(40));
+    dev.set(
+        0,
+        gc::ID,
+        gc::SUPPORTS_CONCURRENT_CONNECTION,
+        Value::Bool(false),
+    );
+    let mut p = s.params();
+    p.network = Some(NetworkCredentials::WiFi {
+        ssid: b"home".to_vec(),
+        credentials: b"passphrase".to_vec(),
+    });
+    let mut f = Commissioning::new(p.clone());
+    assert_eq!(f.case_wait(), None);
+    s.run(&mut f, &mut dev, Input::Start);
+    assert!(!f.concurrent());
+    // FailSafeExpiryLengthSeconds 60 beyond ConnectMaxTimeSeconds 40.
+    assert_eq!(f.case_wait(), Some(Duration::from_secs(100)));
+    // With concurrent connection the response tells.
+    let mut dev = Fake::new().with_interfaces(&[(0, nc::FEATURE_WIFI)]);
+    let mut f = Commissioning::new(p);
+    s.run(&mut f, &mut dev, Input::Start);
+    assert_eq!(f.case_wait(), None);
 }

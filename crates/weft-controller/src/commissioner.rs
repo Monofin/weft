@@ -186,10 +186,12 @@ struct Job {
 /// A connection to an operational node being set up.
 struct Connect {
     node_id: u64,
-    query: QueryId,
+    query: Option<QueryId>,
     attempt: Option<ExchangeHandle>,
     /// For the commissioning flow rather than the application.
     for_flow: bool,
+    /// When to give up looking, if ever.
+    deadline: Option<Instant>,
 }
 
 /// The commissioner.
@@ -368,6 +370,7 @@ impl Commissioner {
             self.im.poll_timeout(),
             self.querier.poll_timeout(),
             self.pending.iter().map(|p| p.deadline).min(),
+            self.connects.iter().filter_map(|c| c.deadline).min(),
         ]
         .into_iter()
         .flatten()
@@ -393,6 +396,28 @@ impl Commissioner {
         };
         for p in late {
             self.replied(p, Reply::Failed(None), now);
+        }
+        // Nodes not found in time.
+        let (gone, keep): (Vec<Connect>, Vec<Connect>) = std::mem::take(&mut self.connects)
+            .into_iter()
+            .partition(|c| c.deadline.is_some_and(|d| d <= now));
+        self.connects = keep;
+        for c in gone {
+            if let Some(q) = c.query {
+                self.querier.stop(q);
+            }
+            if let Some(a) = c.attempt {
+                self.sm.cancel_case(a, now);
+            }
+            if c.for_flow {
+                if let Some(j) = self.job.as_mut() {
+                    j.stage = Stage::Running;
+                    self.run(Input::Reply(Reply::Failed(None)), now);
+                }
+            } else {
+                self.events
+                    .push_back(Event::ConnectFailed { node_id: c.node_id });
+            }
         }
         self.process(now);
     }
@@ -506,9 +531,10 @@ impl Commissioner {
             .resolve(discovery::operational_name(cfid, node_id), now);
         self.connects.push(Connect {
             node_id,
-            query: q,
+            query: Some(q),
             attempt: None,
             for_flow,
+            deadline: None,
         });
     }
 
@@ -591,6 +617,74 @@ impl Commissioner {
         let i = self.im.client.subscribe(&mut t, session, None, &req).ok();
         self.process(now);
         i
+    }
+
+    // ----- Network Recovery (provisional) -------------------------------------
+
+    /// A commissioning channel (BTP over BLE or Wi-Fi PAF, the
+    /// application's) to a Recovery Node is up: the handle names it in
+    /// [`Commissioner::receive_recovery_channel`],
+    /// [`Commissioner::recovery_channel_closed`],
+    /// [`Commissioner::poll_recovery_channel`] and
+    /// [`Commissioner::connect_over_channel`] (Core 5.9.3 step 8).
+    #[cfg(feature = "provisional")]
+    pub fn recovery_channel_opened(&mut self, now: Instant) -> weft_message::ConnectionHandle {
+        self.sm.channel_opened(now)
+    }
+
+    /// One whole Matter message arrived on a recovery channel.
+    #[cfg(feature = "provisional")]
+    pub fn receive_recovery_channel(
+        &mut self,
+        channel: weft_message::ConnectionHandle,
+        message: &[u8],
+        now: Instant,
+    ) {
+        self.sm.receive_channel(channel, message, now);
+        self.process(now);
+    }
+
+    /// The next thing for the recovery channel driver to do: send a whole
+    /// message, or close the channel.
+    #[cfg(feature = "provisional")]
+    pub fn poll_recovery_channel(&mut self) -> Option<weft_message::StreamOutput> {
+        self.sm.poll_channel()
+    }
+
+    /// A recovery channel ended.
+    #[cfg(feature = "provisional")]
+    pub fn recovery_channel_closed(
+        &mut self,
+        channel: weft_message::ConnectionHandle,
+        now: Instant,
+    ) {
+        self.sm.connection_closed(channel, now);
+        self.process(now);
+    }
+
+    /// Opens CASE with `node_id` over a recovery channel (Core 5.9.3 step
+    /// 9): [`Event::Connected`] or [`Event::ConnectFailed`].
+    #[cfg(feature = "provisional")]
+    pub fn connect_over_channel(
+        &mut self,
+        channel: weft_message::ConnectionHandle,
+        node_id: u64,
+        now: Instant,
+    ) {
+        match self
+            .sm
+            .start_case_over(channel, self.fabric_index, node_id, now)
+        {
+            Ok(x) => self.connects.push(Connect {
+                node_id,
+                query: None,
+                attempt: Some(x),
+                for_flow: false,
+                deadline: None,
+            }),
+            Err(_) => self.events.push_back(Event::ConnectFailed { node_id }),
+        }
+        self.process(now);
     }
 
     /// Closes a session.
@@ -707,7 +801,15 @@ impl Commissioner {
                 }
                 Output::OpenCase { node_id, .. } => {
                     job.stage = Stage::Locating;
+                    // Without concurrent connection, the ConnectNetwork
+                    // went unanswered: the search gets the interface's
+                    // time and the discovery margin the fail-safe allows
+                    // (CORE-11.9.7.8-009).
+                    let wait = job.flow.case_wait();
                     self.locate(node_id, true, now);
+                    if let (Some(w), Some(c)) = (wait, self.connects.last_mut()) {
+                        c.deadline = Some(now + w);
+                    }
                     return;
                 }
                 Output::ClosePase => {
@@ -826,7 +928,9 @@ impl Commissioner {
                     .position(|c| Some(c.node_id) == peer && c.attempt.is_some())
                 {
                     let c = self.connects.remove(i);
-                    self.querier.stop(c.query);
+                    if let Some(q) = c.query {
+                        self.querier.stop(q);
+                    }
                     if c.for_flow {
                         if let Some(j) = self.job.as_mut() {
                             j.case = Some(session);
@@ -848,7 +952,9 @@ impl Commissioner {
                     .position(|c| c.attempt == Some(attempt))
                 {
                     let c = self.connects.remove(i);
-                    self.querier.stop(c.query);
+                    if let Some(q) = c.query {
+                        self.querier.stop(q);
+                    }
                     if c.for_flow {
                         if self.job.is_some() {
                             self.job.as_mut().expect("checked").stage = Stage::Running;
@@ -913,7 +1019,7 @@ impl Commissioner {
                     }
                     return;
                 }
-                if let Some(i) = self.connects.iter().position(|c| c.query == query) {
+                if let Some(i) = self.connects.iter().position(|c| c.query == Some(query)) {
                     if self.connects[i].attempt.is_some() {
                         return;
                     }
@@ -934,7 +1040,9 @@ impl Commissioner {
                         Ok(x) => self.connects[i].attempt = Some(x),
                         Err(_) => {
                             let c = self.connects.remove(i);
-                            self.querier.stop(c.query);
+                            if let Some(q) = c.query {
+                                self.querier.stop(q);
+                            }
                             if c.for_flow {
                                 self.run(Input::Reply(Reply::Failed(None)), now);
                             } else {

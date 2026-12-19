@@ -291,6 +291,10 @@ pub struct GroupStore {
     /// can hold (11.27.7.1 step 3.b). Kept up to date by the node, not
     /// saved.
     pub endpoints: BTreeSet<u16>,
+    /// Whether the node has the Groupcast Sender feature as well as the
+    /// Listener one: a membership may then have no endpoints, joined only
+    /// for sending (11.27.5.4). Set by the node, not saved.
+    pub sender: bool,
     fabrics: BTreeMap<u8, FabricGroups>,
 }
 
@@ -499,7 +503,8 @@ impl GroupStore {
         let mut per = Vec::new();
         let mut iana = false;
         for (f, g) in &self.fabrics {
-            for m in &g.members {
+            // A membership for sending only does not listen.
+            for m in g.members.iter().filter(|m| !m.endpoints.is_empty()) {
                 match m.mcast {
                     McastPolicy::PerGroup => per.push((*f, m.group)),
                     McastPolicy::IanaAddr => iana = true,
@@ -647,8 +652,9 @@ impl GroupStore {
         if !self.room_for(fabric, j.group, mcast) {
             return Status::RESOURCE_EXHAUSTED;
         }
-        // Steps 2 and 3: a Listener only.
-        if j.endpoints.is_empty() {
+        // Step 2: no endpoints is a membership for sending only. Step 3:
+        // Weft is always a Listener.
+        if j.endpoints.is_empty() && !self.sender {
             return Status::CONSTRAINT_ERROR;
         }
         if j.endpoints
@@ -754,7 +760,9 @@ impl GroupStore {
                             removed.push(*e);
                         }
                     }
-                    if m.endpoints.is_empty() {
+                    // A Sender keeps the membership, for sending, once its
+                    // endpoints are gone (11.27.7.2 step 3.c).
+                    if m.endpoints.is_empty() && !self.sender {
                         f.drop_member(g);
                     }
                 }

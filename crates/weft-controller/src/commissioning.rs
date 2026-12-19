@@ -617,6 +617,20 @@ fn b(v: &[u8]) -> Value {
 /// fail-safe is armed (5.5.1).
 pub const MIN_RESPONSE_WAIT: Duration = Duration::from_secs(30);
 
+/// The time the message layer may take to get one request and its
+/// response through with every retransmission MRP allows, at the default
+/// idle interval and the largest jitter (4.12.2.1, 4.12.8): what a client
+/// adds to an operation's own time before calling it timed out
+/// (CORE-11.9.7.1-005).
+pub fn transport_margin() -> Duration {
+    use weft_message::mrp::{MRP_MAX_TRANSMISSIONS, MrpParameters, backoff};
+    let idle = MrpParameters::default().idle_interval;
+    let one: Duration = (0..MRP_MAX_TRANSMISSIONS)
+        .map(|n| backoff(idle, n, 0.999_999))
+        .sum();
+    2 * one
+}
+
 impl Commissioning {
     /// A flow with these parameters.
     pub fn new(params: Params) -> Self {
@@ -829,7 +843,27 @@ impl Commissioning {
             .attrs
             .get(*endpoint, nc::ID, attribute)
             .and_then(fields::as_uint)?;
-        Some(Duration::from_secs(s))
+        // Beyond the interface's own time, the message layer's retries of
+        // the request and of its response (CORE-11.9.7.1-005).
+        Some(Duration::from_secs(s) + transport_margin())
+    }
+
+    /// How long to look for the commissionee on the operational network,
+    /// with operational discovery and CASE, after a ConnectNetwork it does
+    /// not answer because it left the commissioning channel to join
+    /// (non-concurrent connection): its ConnectMaxTimeSeconds and then the
+    /// fail-safe expiry the flow armed for the discovery that follows
+    /// (CORE-11.9.7.8-009). After that the commissionee has gone back to
+    /// its previous configuration. `None` while the flow is not there, or
+    /// with concurrent connection (the response says how it went).
+    pub fn case_wait(&self) -> Option<Duration> {
+        if self.concurrent {
+            return None;
+        }
+        let (ep, _) = self.network.as_ref()?;
+        Some(Duration::from_secs(
+            self.fail_safe_expiry() + self.connect_max(*ep),
+        ))
     }
 
     fn attr(&self, cluster: u32, attribute: u32) -> Option<&Value> {

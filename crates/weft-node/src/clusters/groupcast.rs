@@ -1,6 +1,7 @@
 //! The Groupcast cluster (11.27), as a Listener with PerGroup addresses:
-//! the node joins groups on its endpoints and receives their messages. It
-//! does not send groupcast messages, so not the Sender feature.
+//! the node joins groups on its endpoints and receives their messages.
+//! When the node is configured to send groupcast messages it is a Sender
+//! too (see [`crate::runtime::Node::send_group_command`]).
 
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use weft_im::{Status, StatusIB};
 use weft_tlv::{Element, Tag, Value};
 
 use super::{Shared, enum8, ev, f, flush, lock};
+use crate::core::GroupTest;
 use crate::fields;
 use crate::groups::{ENDPOINTS_PER_ENTRY, Join, McastPolicy};
 
@@ -315,8 +317,18 @@ pub static DEF: ClusterDef = ClusterDef {
     events: &EVENTS,
 };
 
-/// The features Weft's Groupcast cluster has.
+/// The features Weft's Groupcast cluster has when it does not send.
 pub const FEATURE_MAP: u32 = feature::LISTENER | feature::PER_GROUP;
+
+/// The features of the node's Groupcast cluster: Sender as well when the
+/// node sends groupcast messages.
+pub fn feature_map(core: &Shared) -> u32 {
+    if lock(core).groups.sender {
+        FEATURE_MAP | feature::SENDER
+    } else {
+        FEATURE_MAP
+    }
+}
 
 fn ctx(n: u8, v: Value) -> Element {
     Element::new(Tag::Context(n), v)
@@ -333,7 +345,13 @@ pub fn membership(c: &crate::core::NodeCore) -> Value {
     for (fabric, fg) in c.groups.fabrics() {
         for m in &fg.members {
             let eps: Vec<u16> = m.endpoints.iter().copied().collect();
-            for chunk in eps.chunks(ENDPOINTS_PER_ENTRY) {
+            // A membership for sending only is one entry with no endpoints.
+            let chunks: Vec<&[u16]> = if eps.is_empty() {
+                vec![&[]]
+            } else {
+                eps.chunks(ENDPOINTS_PER_ENTRY).collect()
+            };
+            for chunk in chunks {
                 out.push(Value::Structure(vec![
                     ctx(0, Value::Unsigned(m.group.into())),
                     ctx(1, list(chunk.iter().map(|e| Value::Unsigned((*e).into())))),
@@ -522,15 +540,22 @@ impl ClusterServer for Groupcast {
                 status(s)
             }
             cmd::GROUPCAST_TESTING => {
+                let secs = Duration::from_secs(fields::uint(fv, 1).unwrap_or(60));
                 match fields::uint(fv, 0) {
                     Some(1) => {
-                        let secs = fields::uint(fv, 1).unwrap_or(60);
-                        c.set_group_testing(Some((fabric, Duration::from_secs(secs))));
+                        c.set_group_testing(Some((fabric, secs, GroupTest::Listener)));
                     }
-                    // DisableTesting; the Sender value is not supported
-                    // and was refused as outside the enum. Testing runs
-                    // until the fabric that enabled it sends the command
-                    // again (11.27.7.6).
+                    // EnableSenderTesting: only offered by a Sender (the
+                    // value's conformance), and its behaviour is
+                    // provisional.
+                    #[cfg(feature = "provisional")]
+                    Some(2) => {
+                        c.set_group_testing(Some((fabric, secs, GroupTest::Sender)));
+                    }
+                    #[cfg(not(feature = "provisional"))]
+                    Some(2) => return status(Status::CONSTRAINT_ERROR),
+                    // DisableTesting. Testing runs until the fabric that
+                    // enabled it sends the command again (11.27.7.6).
                     _ => {
                         if c.fabric_under_test() == fabric {
                             c.set_group_testing(None);

@@ -20,6 +20,8 @@ pub mod io;
 pub mod joint_fabric;
 pub mod ota_image;
 pub mod persist;
+#[cfg(feature = "provisional")]
+pub mod recovery;
 pub mod runtime;
 pub mod tls_client;
 pub mod udc;

@@ -246,6 +246,10 @@ pub struct World {
     pub tcp: Vec<(usize, ConnectionHandle, ConnectionHandle)>,
     /// Every framed TCP write the node made, delivered or not.
     pub tcp_sniff: Vec<Vec<u8>>,
+    /// Recovery channels (provisional): the admin, its end, the node's end.
+    pub channels: Vec<(usize, ConnectionHandle, ConnectionHandle)>,
+    /// Every message the node sent on a recovery channel.
+    pub channel_sniff: Vec<Vec<u8>>,
 }
 
 impl World {
@@ -285,6 +289,8 @@ impl World {
             config,
             tcp: Vec::new(),
             tcp_sniff: Vec::new(),
+            channels: Vec::new(),
+            channel_sniff: Vec::new(),
         }
     }
 
@@ -341,6 +347,10 @@ impl World {
                 self.admins[i].process(now);
             }
             moved |= self.pump_tcp();
+            #[cfg(feature = "provisional")]
+            {
+                moved |= self.pump_channels();
+            }
             while self.node.poll_mdns_transmit().is_some() {}
             if !moved {
                 break;
@@ -391,6 +401,84 @@ impl World {
             self.admins[i].process(now);
         }
         moved
+    }
+
+    /// Carries recovery channel messages and closes both ways (Network
+    /// Recovery, provisional); whether anything moved.
+    #[cfg(feature = "provisional")]
+    fn pump_channels(&mut self) -> bool {
+        let now = self.now;
+        let mut moved = false;
+        while let Some(o) = self.node.poll_recovery_channel() {
+            moved = true;
+            match o {
+                StreamOutput::Send { connection, data } => {
+                    self.channel_sniff.push(data.clone());
+                    if let Some(&(a, mine, _)) = self.channels.iter().find(|t| t.2 == connection) {
+                        self.admins[a].sm.receive_channel(mine, &data, now);
+                        self.admins[a].process(now);
+                    }
+                }
+                StreamOutput::Close { connection } => {
+                    if let Some(i) = self.channels.iter().position(|t| t.2 == connection) {
+                        let (a, mine, _) = self.channels.remove(i);
+                        self.admins[a].sm.connection_closed(mine, now);
+                        self.admins[a].process(now);
+                    }
+                }
+            }
+        }
+        for i in 0..self.admins.len() {
+            while let Some(o) = self.admins[i].sm.poll_channel() {
+                moved = true;
+                match o {
+                    StreamOutput::Send { connection, data } => {
+                        if let Some(&(_, _, theirs)) =
+                            self.channels.iter().find(|t| t.1 == connection)
+                        {
+                            self.node
+                                .receive_recovery_channel(theirs, &data, now)
+                                .unwrap();
+                        }
+                    }
+                    StreamOutput::Close { connection } => {
+                        if let Some(j) = self.channels.iter().position(|t| t.1 == connection) {
+                            let (_, _, theirs) = self.channels.remove(j);
+                            self.node.recovery_channel_closed(theirs, now).unwrap();
+                        }
+                    }
+                }
+            }
+            self.admins[i].process(now);
+        }
+        moved
+    }
+
+    /// A recovery channel from admin `a` to the node (provisional): the
+    /// admin's end, or `None` if the node refused it.
+    #[cfg(feature = "provisional")]
+    pub fn connect_channel(&mut self, a: usize) -> Option<ConnectionHandle> {
+        let now = self.now;
+        let theirs = self.node.recovery_channel_opened(now)?;
+        let mine = self.admins[a].sm.channel_opened(now);
+        self.channels.push((a, mine, theirs));
+        self.pump();
+        Some(mine)
+    }
+
+    /// CASE from admin `a` to `node_id` over a new recovery channel
+    /// (provisional).
+    #[cfg(feature = "provisional")]
+    pub fn case_channel(&mut self, a: usize, node_id: u64) -> Option<SessionHandle> {
+        let c = self.connect_channel(a)?;
+        self.admins[a].events.clear();
+        let now = self.now;
+        self.admins[a].sm.start_case_over(c, 1, node_id, now).ok()?;
+        self.pump();
+        self.admins[a].events.iter().find_map(|e| match e {
+            SessionEvent::CaseEstablished { session, .. } => Some(*session),
+            _ => None,
+        })
     }
 
     /// A TCP connection from admin `a` to the node: the admin's end, or

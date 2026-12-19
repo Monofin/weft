@@ -389,7 +389,7 @@ pub fn root_clusters(
         gkm,
         make(
             &groupcast::DEF,
-            groupcast::FEATURE_MAP,
+            groupcast::feature_map(core),
             vec![],
             &[groupcast::event::GROUPCAST_TESTING],
             Box::new(groupcast::Groupcast::new(core.clone())),

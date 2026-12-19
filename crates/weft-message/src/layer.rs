@@ -125,6 +125,11 @@ pub enum Link {
     Udp,
     /// A TCP connection, which is reliable by itself.
     Tcp(ConnectionHandle),
+    /// A commissioning channel other than IP (a BTP link over BLE or
+    /// Wi-Fi PAF, say) that carries whole messages reliably; the driver
+    /// of the channel does the framing. Made with
+    /// [`MessageLayer::add_channel`]. No MRP, no Large Messages.
+    Channel(ConnectionHandle),
     /// The TCP connection the session ran on has gone. The session is
     /// kept but carries nothing until the peer reaches it again over a
     /// new connection (CORE-4.15.1-002).
@@ -153,7 +158,18 @@ struct Connection {
     inbound: Vec<u8>,
     /// When a message last went either way.
     active: Instant,
+    /// A commissioning channel rather than a TCP connection.
+    channel: bool,
 }
+
+/// The address a commissioning channel's sessions are given: they have
+/// no IP peer.
+pub const CHANNEL_PEER: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
+    std::net::Ipv6Addr::UNSPECIFIED,
+    0,
+    0,
+    0,
+));
 
 /// Initiator or responder, of a session (4.13.2.1, 4.13.3.1) or of an
 /// exchange (4.10.1).
@@ -573,6 +589,7 @@ pub struct MessageLayer {
     ack_wait_extra: Duration,
     connections: HashMap<ConnectionHandle, Connection>,
     stream: VecDeque<StreamOutput>,
+    channel_out: VecDeque<StreamOutput>,
     max_tcp_message: usize,
 }
 
@@ -607,6 +624,7 @@ impl MessageLayer {
             counter_syncs: Vec::new(),
             connections: HashMap::new(),
             stream: VecDeque::new(),
+            channel_out: VecDeque::new(),
             max_tcp_message: DEFAULT_MAX_TCP_MESSAGE_SIZE,
             ack_wait_extra: Duration::ZERO,
         }
@@ -707,9 +725,63 @@ impl MessageLayer {
                 peer,
                 inbound: Vec::new(),
                 active: now,
+                channel: false,
             },
         );
         c
+    }
+
+    /// A commissioning channel to a peer is up ([`Link::Channel`]): its
+    /// messages come whole through [`MessageLayer::receive_channel`] and
+    /// go out whole through [`MessageLayer::poll_channel`]. It is closed
+    /// with [`MessageLayer::close_connection`] or
+    /// [`MessageLayer::connection_closed`], as a TCP connection is.
+    pub fn add_channel(&mut self, now: Instant) -> ConnectionHandle {
+        let c = ConnectionHandle(self.handle());
+        self.connections.insert(
+            c,
+            Connection {
+                peer: CHANNEL_PEER,
+                inbound: Vec::new(),
+                active: now,
+                channel: true,
+            },
+        );
+        c
+    }
+
+    /// Whether a connection is a commissioning channel.
+    pub fn is_channel(&self, connection: ConnectionHandle) -> bool {
+        self.connections.get(&connection).is_some_and(|c| c.channel)
+    }
+
+    /// One whole message arrived on a commissioning channel.
+    pub fn receive_channel(&mut self, connection: ConnectionHandle, message: &[u8], now: Instant) {
+        let Some(c) = self.connections.get_mut(&connection).filter(|c| c.channel) else {
+            return;
+        };
+        c.active = now;
+        let peer = c.peer;
+        if message.len() > MAX_UDP_MESSAGE_SIZE {
+            return self.dropped(DropReason::TooLarge, peer);
+        }
+        self.process(message, peer, None, Some(connection), now);
+    }
+
+    /// The next thing for the commissioning channel driver to do: send
+    /// one whole message ([`StreamOutput::Send`], not framed), or close
+    /// the channel.
+    pub fn poll_channel(&mut self) -> Option<StreamOutput> {
+        self.channel_out.pop_front()
+    }
+
+    /// The link a message arriving over `via` belongs to.
+    fn link_via(&self, via: Option<ConnectionHandle>) -> Link {
+        match via {
+            None => Link::Udp,
+            Some(c) if self.is_channel(c) => Link::Channel(c),
+            Some(c) => Link::Tcp(c),
+        }
     }
 
     /// Closes the connection no session uses that has been quiet longest,
@@ -745,7 +817,7 @@ impl MessageLayer {
     pub fn connection_in_use(&self, connection: ConnectionHandle) -> bool {
         self.sessions
             .values()
-            .any(|s| s.link == Link::Tcp(connection))
+            .any(|s| s.link == Link::Tcp(connection) || s.link == Link::Channel(connection))
     }
 
     /// How a session's messages travel.
@@ -766,7 +838,7 @@ impl MessageLayer {
     pub fn max_message_size(&self, session: SessionHandle) -> Option<usize> {
         let s = self.sessions.get(&session)?;
         Some(match s.link {
-            Link::Udp => MAX_UDP_MESSAGE_SIZE,
+            Link::Udp | Link::Channel(_) => MAX_UDP_MESSAGE_SIZE,
             Link::Tcp(_) | Link::Lost => s.peer_max_tcp,
         })
     }
@@ -823,14 +895,19 @@ impl MessageLayer {
     /// sessions on it are kept as [`Link::Lost`] (CORE-4.15.1-002). The
     /// upper layer hears of it in [`Event::ConnectionClosed`].
     pub fn connection_closed(&mut self, connection: ConnectionHandle, _now: Instant) {
-        if self.connections.remove(&connection).is_none() {
+        let Some(c) = self.connections.remove(&connection) else {
             return;
+        };
+        if c.channel {
+            self.channel_out
+                .push_back(StreamOutput::Close { connection });
+        } else {
+            self.stream.push_back(StreamOutput::Close { connection });
         }
-        self.stream.push_back(StreamOutput::Close { connection });
         let mut sessions: Vec<SessionHandle> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.link == Link::Tcp(connection))
+            .filter(|(_, s)| s.link == Link::Tcp(connection) || s.link == Link::Channel(connection))
             .map(|(h, _)| *h)
             .collect();
         sessions.sort();
@@ -979,6 +1056,12 @@ impl MessageLayer {
         Ok(())
     }
 
+    /// The datagram queued last and not yet polled, if any: for the owner
+    /// of a message it has just sent to follow that datagram.
+    pub fn last_queued(&self) -> Option<&Transmit> {
+        self.transmits.back()
+    }
+
     /// The DRBG, for layers above that need randomness.
     pub fn drbg(&mut self) -> &mut Drbg {
         &mut self.drbg
@@ -1017,7 +1100,8 @@ impl MessageLayer {
         now: Instant,
     ) -> Option<SessionHandle> {
         let peer = self.connections.get(&connection)?.peer;
-        Some(self.open_unsecured(peer, Link::Tcp(connection), MrpParameters::default(), now))
+        let link = self.link_via(Some(connection));
+        Some(self.open_unsecured(peer, link, MrpParameters::default(), now))
     }
 
     fn open_unsecured(
@@ -1246,7 +1330,7 @@ impl MessageLayer {
             .ok_or(SendError::NoSession)?;
         // The UDP limit (CORE-4.4.4-001), or over TCP what the peer takes.
         let limit = match s.link {
-            Link::Udp => MAX_UDP_MESSAGE_SIZE,
+            Link::Udp | Link::Channel(_) => MAX_UDP_MESSAGE_SIZE,
             Link::Tcp(_) | Link::Lost => s.peer_max_tcp,
         };
         let (data, counter) = match &mut s.kind {
@@ -1331,9 +1415,10 @@ impl MessageLayer {
             .get(&session)
             .ok_or(SendError::NoSession)?
             .link;
-        if let Link::Tcp(connection) = link {
+        if let Link::Tcp(connection) | Link::Channel(connection) = link {
             // TCP is reliable by itself: no R flag, no acknowledgements,
-            // no retransmission (CORE-4.12.4-002, CORE-4.15-001).
+            // no retransmission (CORE-4.12.4-002, CORE-4.15-001). So is a
+            // commissioning channel (BTP).
             let ph = PayloadHeader {
                 initiator: e.role == Role::Initiator,
                 reliable: false,
@@ -1346,10 +1431,15 @@ impl MessageLayer {
             if let Some(c) = self.connections.get_mut(&connection) {
                 c.active = now;
             }
-            self.stream.push_back(StreamOutput::Send {
-                connection,
-                data: frame_for_stream(&data),
-            });
+            if matches!(link, Link::Channel(_)) {
+                self.channel_out
+                    .push_back(StreamOutput::Send { connection, data });
+            } else {
+                self.stream.push_back(StreamOutput::Send {
+                    connection,
+                    data: frame_for_stream(&data),
+                });
+            }
             return Ok(());
         }
         if link == Link::Lost {
@@ -1769,7 +1859,7 @@ impl MessageLayer {
             (None, Some(src)) => self.new_unsecured_responder(src, from, via, now),
             (None, None) => return Err(DropReason::NoUnsecuredSession),
         };
-        let expected = via.map_or(Link::Udp, Link::Tcp);
+        let expected = self.link_via(via);
         if self.sessions[&session].link != expected {
             return Err(DropReason::WrongTransport);
         }
@@ -1823,7 +1913,7 @@ impl MessageLayer {
             h,
             Session {
                 kind,
-                link: via.map_or(Link::Udp, Link::Tcp),
+                link: self.link_via(via),
                 peer_max_tcp: DEFAULT_MAX_TCP_MESSAGE_SIZE,
                 peer_address: from,
                 peer_mrp: MrpParameters::default(),
@@ -2228,6 +2318,8 @@ impl MessageLayer {
         fixed: FixedHeader,
         via: Option<ConnectionHandle>,
     ) -> Result<(SessionHandle, MessageHeader, Vec<u8>, bool), DropReason> {
+        let via_link = self.link_via(via);
+        let channel_via = matches!(via_link, Link::Channel(_));
         let session = *self
             .secure_by_local_id
             .get(&fixed.session_id)
@@ -2253,16 +2345,17 @@ impl MessageLayer {
         // over a new connection (CORE-4.15.1-002); a replay never moves it.
         let ok = match (s.link, via) {
             (Link::Udp, None) => true,
-            (Link::Tcp(c), Some(v)) if c == v => true,
-            (Link::Tcp(_) | Link::Lost, Some(_)) => true,
+            (Link::Tcp(c) | Link::Channel(c), Some(v)) if c == v => true,
+            // A commissioning channel's session stays on it.
+            (Link::Tcp(_) | Link::Lost, Some(_)) => !channel_via,
             _ => false,
         };
         if !ok {
             return Err(DropReason::WrongTransport);
         }
         let duplicate = sec.reception.check_and_record(opened.header.counter);
-        if let (Some(v), false) = (via, duplicate) {
-            s.link = Link::Tcp(v);
+        if via.is_some() && !duplicate {
+            s.link = via_link;
         }
         Ok((session, opened.header, opened.payload, duplicate))
     }

@@ -29,6 +29,10 @@ use crate::fabric::{Fabric, FabricTable, VID_STATEMENT_LEN};
 /// How long the fail-safe is armed when a PASE session is established
 /// (5.5, initial phase step 6).
 pub const PASE_FAIL_SAFE: Duration = Duration::from_secs(60);
+/// The fail-safe a Recovery Node arms itself once CASE is up over a
+/// recovery channel (5.9.3 step 10).
+#[cfg(feature = "provisional")]
+pub const RECOVERY_FAIL_SAFE: Duration = Duration::from_secs(60);
 /// After this many failed PASE attempts the node leaves Commissioning Mode
 /// (5.5.1).
 pub const MAX_FAILED_PASE: u32 = 20;
@@ -338,6 +342,15 @@ pub struct IcdSave {
     pub table: Vec<crate::icd::Registration>,
 }
 
+/// What Groupcast testing reports (11.27.7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupTest {
+    /// Groupcast messages the node receives.
+    Listener,
+    /// Groupcast messages the node sends.
+    Sender,
+}
+
 /// The node's commissioning state.
 pub struct NodeCore {
     /// Basic Information.
@@ -376,6 +389,10 @@ pub struct NodeCore {
     /// the node keeps so that it never goes back (4.6.1.3): with the
     /// `provisional` feature, MCSP requests use it.
     pub group_control_counter: Option<u32>,
+    /// The Global Group Encrypted Data Message Counter last used by a
+    /// node that sends groupcast messages, kept so that it never goes
+    /// back (4.6.1.3); `None` until the first such message.
+    pub group_data_counter: Option<u32>,
     /// The provisional NetworkRecovery feature of General Commissioning
     /// (5.9): `None` for a node without it.
     #[cfg(feature = "provisional")]
@@ -423,7 +440,7 @@ pub struct NodeCore {
     pub joint_fabric: Option<crate::joint_fabric::JointFabric>,
     /// Groupcast listener testing (11.27.7.6): the fabric under test and
     /// when the test ends. Never saved: FabricUnderTest is 0 at start.
-    group_testing: Option<(u8, Instant)>,
+    group_testing: Option<(u8, Instant, GroupTest)>,
     groups_admin: Option<u64>,
     window: Option<Window>,
     failsafe: Option<FailSafe>,
@@ -476,6 +493,7 @@ impl NodeCore {
             link_up: true,
             groups: crate::groups::GroupStore::default(),
             group_control_counter: None,
+            group_data_counter: None,
             #[cfg(feature = "provisional")]
             network_recovery: None,
             scene_removals: Vec::new(),
@@ -719,7 +737,7 @@ impl NodeCore {
     pub fn poll_timeout(&self) -> Option<Instant> {
         let fs = self.failsafe.as_ref().map(|f| f.expiry.min(f.cumulative));
         let w = self.window.as_ref().map(|w| w.deadline);
-        let t = self.group_testing.map(|(_, until)| until);
+        let t = self.group_testing.map(|(_, until, _)| until);
         // TotalOperationalHours is saved as each hour passes (11.12.6.4).
         let h = Some(self.diagnostics.next_hour(self.now));
         let r = self.jf_datastore.as_ref().and_then(|d| d.poll_timeout());
@@ -748,7 +766,7 @@ impl NodeCore {
         if self.window.as_ref().is_some_and(|w| now >= w.deadline) {
             self.close_window();
         }
-        if self.group_testing.is_some_and(|(_, until)| now >= until) {
+        if self.group_testing.is_some_and(|(_, until, _)| now >= until) {
             self.set_group_testing(None);
         }
         if self.diagnostics.hour_passed(now) {
@@ -760,14 +778,31 @@ impl NodeCore {
 
     /// FabricUnderTest (11.27.6.5): 0 when testing is off.
     pub fn fabric_under_test(&self) -> u8 {
-        self.group_testing.map_or(0, |(f, _)| f)
+        self.group_testing.map_or(0, |(f, _, _)| f)
     }
 
-    /// Starts listener testing for `fabric` for `duration`, or, with
+    /// The fabric whose received groupcast messages are reported, or 0.
+    pub fn listener_under_test(&self) -> u8 {
+        match self.group_testing {
+            Some((f, _, GroupTest::Listener)) => f,
+            _ => 0,
+        }
+    }
+
+    /// The fabric whose groupcast messages sent by the node are reported,
+    /// or 0.
+    pub fn sender_under_test(&self) -> u8 {
+        match self.group_testing {
+            Some((f, _, GroupTest::Sender)) => f,
+            _ => 0,
+        }
+    }
+
+    /// Starts testing of this kind for `fabric` for `duration`, or, with
     /// `None`, ends any testing.
-    pub fn set_group_testing(&mut self, t: Option<(u8, Duration)>) {
+    pub fn set_group_testing(&mut self, t: Option<(u8, Duration, GroupTest)>) {
         let before = self.fabric_under_test();
-        self.group_testing = t.map(|(f, d)| (f, self.now + d));
+        self.group_testing = t.map(|(f, d, k)| (f, self.now + d, k));
         if before != self.fabric_under_test() {
             self.changed(ids::GROUPCAST, 0x0004);
         }
@@ -1082,6 +1117,12 @@ impl NodeCore {
             return CommissioningError::TcAcknowledgementsNotReceived;
         }
         if !ctx.is_case() || ctx.fabric != f.fabric {
+            return CommissioningError::InvalidAuthentication;
+        }
+        // Network Recovery ends over the operational network only
+        // (5.9.3 step 16): not over the recovery channel.
+        #[cfg(feature = "provisional")]
+        if self.over_recovery_channel(ctx) {
             return CommissioningError::InvalidAuthentication;
         }
         // Commit: the context goes without cleanup (1).
@@ -1872,8 +1913,41 @@ impl NodeCore {
             self.network_recovery = Some(crate::clusters::general_commissioning::NetworkRecovery {
                 identifier,
                 reason: None,
+                channel_session: None,
             });
         }
+    }
+
+    /// An Administrator opened CASE over a recovery channel (5.9.3 step
+    /// 9): the session is the recovery session, and the fail-safe is
+    /// armed by the node itself for 60 seconds on its fabric (step 10),
+    /// unless a fail-safe is already armed. Whether it armed it.
+    #[cfg(feature = "provisional")]
+    pub fn recovery_secured(&mut self, session: u64, fabric: u8) -> bool {
+        let Some(r) = &mut self.network_recovery else {
+            return false;
+        };
+        r.channel_session = Some(session);
+        if self.failsafe.is_some() {
+            return false;
+        }
+        self.arm(RECOVERY_FAIL_SAFE, fabric, false);
+        true
+    }
+
+    /// The recovery session is over.
+    #[cfg(feature = "provisional")]
+    pub fn recovery_session_ended(&mut self) {
+        if let Some(r) = &mut self.network_recovery {
+            r.channel_session = None;
+        }
+    }
+
+    /// Whether `ctx` came over the recovery channel's session.
+    #[cfg(feature = "provisional")]
+    fn over_recovery_channel(&self, ctx: &Ctx) -> bool {
+        let s = self.network_recovery.and_then(|r| r.channel_session);
+        s.is_some() && s == ctx.session_id()
     }
 
     /// Sets NetworkRecoveryReason (11.10.6.12): the reason the node is
@@ -1917,6 +1991,8 @@ impl NodeCore {
             self.window_changed();
         }
         self.failed_pase = 0;
+        // The data counter starts again from a new random value.
+        self.group_data_counter = None;
         self.set_breadcrumb(0);
         self.regulatory_config = self.commissioning.location_capability;
         self.location = "XX".into();

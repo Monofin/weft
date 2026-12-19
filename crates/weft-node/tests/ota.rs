@@ -902,6 +902,8 @@ fn restart_as(w: World, version: u32, platform: &Platform0) -> World {
         config: w.config,
         tcp: Vec::new(),
         tcp_sniff: Vec::new(),
+        channels: Vec::new(),
+        channel_sniff: Vec::new(),
     };
     w.node
         .set_ota_platform(Box::new(platform.clone()), now)

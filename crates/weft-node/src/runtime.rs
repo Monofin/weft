@@ -62,10 +62,14 @@ use crate::factory::FactoryData;
 use crate::persist::{Corrupt, Fields, c};
 
 mod bdx_glue;
+mod group_send;
 mod ota_glue;
 mod peer_invoke;
+#[cfg(feature = "provisional")]
+mod recovery_glue;
 mod udc_glue;
 pub use bdx_glue::BDX_MAX_BLOCK;
+pub use group_send::{GroupCommand, GroupSendError};
 pub use ota_glue::{OTA_BLOCK, OTA_DOWNLOAD_IDLE};
 pub use peer_invoke::{PeerCommand, PeerConnect, PeerOrigin, PeerOutcome};
 
@@ -404,15 +408,22 @@ pub struct Config {
     /// them per fabric (2.11.1.2), so this bounds how many such endpoints
     /// can be exposed.
     pub group_limits: crate::groups::GroupLimits,
+    /// Whether the node sends groupcast messages: its Groupcast cluster
+    /// then has the Sender feature, a group may be joined for sending
+    /// only, and [`Node::send_group_command`] sends to its groups.
+    pub groupcast_sender: bool,
     /// Terms and Conditions the user must accept during commissioning
     /// (the TC feature of General Commissioning, 11.10): TCMinRequiredVersion
     /// and the required acknowledgement bits, from the Enhanced Setup Flow.
     /// `None`: the node offers no terms.
     pub terms: Option<(u16, u16)>,
     /// The provisional NetworkRecovery feature of General Commissioning
-    /// (5.9, 11.10.4): RecoveryIdentifier and NetworkRecoveryReason.
+    /// (5.9, 11.10.4): RecoveryIdentifier, NetworkRecoveryReason and the
+    /// Network Recovery flow over the commissioning channels named
+    /// (see [`crate::recovery`]). `None`: no Network Recovery. A
+    /// configuration with no channel is refused at start.
     #[cfg(feature = "provisional")]
-    pub network_recovery: bool,
+    pub network_recovery: Option<crate::recovery::RecoveryConfig>,
     /// The node as an Intermittently Connected Device (Core 9.15), with
     /// the ICD Management cluster on its root endpoint (9.16). `None`: the
     /// node is always active, as a mains-powered bridge is.
@@ -479,9 +490,10 @@ impl Config {
             lock_or_barrier: false,
             acl_extension: false,
             group_limits: crate::groups::GroupLimits::default(),
+            groupcast_sender: false,
             terms: None,
             #[cfg(feature = "provisional")]
-            network_recovery: false,
+            network_recovery: None,
             icd: None,
             tcp: None,
             joint_fabric: None,
@@ -537,6 +549,10 @@ pub enum StartError {
     Limits,
     /// The ICD configuration breaks the rules of Core 9.15 or 9.16.
     Icd(crate::icd::IcdConfigError),
+    /// Network Recovery was asked for with no commissioning channel to
+    /// recover over (5.9.1).
+    #[cfg(feature = "provisional")]
+    NoRecoveryChannel,
 }
 
 impl std::fmt::Display for StartError {
@@ -548,6 +564,8 @@ impl std::fmt::Display for StartError {
             Self::Io(e) => write!(f, "store: {e}"),
             Self::Limits => write!(f, "engine limits below the reported capability minima"),
             Self::Icd(e) => write!(f, "ICD configuration: {e:?}"),
+            #[cfg(feature = "provisional")]
+            Self::NoRecoveryChannel => write!(f, "Network Recovery without a recovery channel"),
         }
     }
 }
@@ -922,6 +940,12 @@ pub struct Node<St: Store> {
     icd_pending: Vec<(weft_dnssd::QueryId, Vec<u8>)>,
     /// ICD: the session parameters and DNS-SD keys in use.
     icd_published: Option<(weft_message::MrpParameters, weft_dnssd::matter::CommonTxt)>,
+    /// The Network Recovery flow (5.9), provisional.
+    #[cfg(feature = "provisional")]
+    recovery: Option<crate::recovery::Flow>,
+    /// Groupcast messages prepared during sender testing whose
+    /// transmission is still to be reported.
+    group_sends: Vec<group_send::PendingGroupSend>,
 }
 
 /// `t` in microseconds since the Matter epoch; none before it.
@@ -983,8 +1007,12 @@ impl<St: Store> Node<St> {
         )
         .map_err(StartError::Config)?;
         core.groups = crate::groups::GroupStore::new(cfg.group_limits);
+        core.groups.sender = cfg.groupcast_sender;
         #[cfg(feature = "provisional")]
-        if cfg.network_recovery {
+        if let Some(r) = &cfg.network_recovery {
+            if !r.has_channel() {
+                return Err(StartError::NoRecoveryChannel);
+            }
             core.enable_network_recovery();
         }
         core.diagnostics.config = cfg.root.diagnostics.clone();
@@ -1254,9 +1282,15 @@ impl<St: Store> Node<St> {
             peers: Default::default(),
             icd_held: false,
             udc: crate::udc::Commissionee::default(),
+            #[cfg(feature = "provisional")]
+            recovery: cfg
+                .network_recovery
+                .clone()
+                .map(|c| crate::recovery::Flow::new(c, [0; 8])),
             icd_addresses: BTreeMap::new(),
             icd_pending: Vec::new(),
             icd_published,
+            group_sends: Vec::new(),
         };
         // An image this node applied is running now.
         if node.ota_started() {
@@ -1446,17 +1480,29 @@ impl<St: Store> Node<St> {
             self.ota_due(),
             icd,
             self.udc.retries.poll_timeout(),
+            self.recovery_due(),
         ]
         .into_iter()
         .flatten()
         .min()
     }
 
+    /// When the Network Recovery flow next has something to do.
+    fn recovery_due(&self) -> Option<Instant> {
+        #[cfg(feature = "provisional")]
+        return self.recovery.as_ref().and_then(|f| f.poll_timeout());
+        #[cfg(not(feature = "provisional"))]
+        None
+    }
+
     /// Runs what is due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) -> io::Result<()> {
         self.sessions.handle_timeout(now);
+        #[cfg(feature = "provisional")]
+        self.recovery_tick(now);
         self.udc_retries(now);
         self.core().handle_timeout(now);
+        self.group_sends_tick();
         if self.power_due.is_some_and(|d| d <= now) {
             self.report_power_due(now);
         }
@@ -1666,13 +1712,30 @@ impl<St: Store> Node<St> {
             c.set_now(now);
             if c.window().is_some() || c.fail_safe_armed() {
                 false
+            } else if cfg!(feature = "provisional") && self.recovery_in_progress() {
+                // A node in Network Recovery takes the steps as a restart
+                // of the recovery procedure (5.9.3 step 5).
+                false
             } else {
                 c.open_initial_window();
                 true
             }
         };
+        #[cfg(feature = "provisional")]
+        let opened = opened || self.recovery_restart(now);
         self.pump(now)?;
         Ok(opened)
+    }
+
+    /// Whether the node is in the Network Recovery flow.
+    fn recovery_in_progress(&self) -> bool {
+        #[cfg(feature = "provisional")]
+        return self
+            .recovery
+            .as_ref()
+            .is_some_and(|f| f.phase() != crate::recovery::Phase::Online);
+        #[cfg(not(feature = "provisional"))]
+        false
     }
 
     /// Factory Data Reset.
@@ -1682,6 +1745,8 @@ impl<St: Store> Node<St> {
             c.set_now(now);
             c.factory_reset();
         }
+        #[cfg(feature = "provisional")]
+        self.recovery_factory_reset(now);
         for (_, d) in self.devices() {
             app::lock(&d).factory_reset();
         }
@@ -4044,7 +4109,11 @@ impl<St: Store> Node<St> {
                 self.core().pase_established();
             }
             SessionEvent::PaseFailed(_) => self.core().pase_failed(),
+            #[cfg(feature = "provisional")]
+            SessionEvent::CaseEstablished { session, .. } => self.recovery_case(session, now),
             SessionEvent::SessionClosed { session, .. } => {
+                #[cfg(feature = "provisional")]
+                self.recovery_session_closed(session, now);
                 self.bdx_session_closed(session, now);
                 self.engine.session_closed(session);
                 if self.pase == Some(session) {
@@ -4086,7 +4155,7 @@ impl<St: Store> Node<St> {
             }
             SessionEvent::Layer(Event::GroupMessage(g)) => self.group_message(g, now),
             SessionEvent::Layer(Event::GroupDropped(d)) => {
-                let fut = self.core().fabric_under_test();
+                let fut = self.core().listener_under_test();
                 if fut != 0 {
                     let report = clusters::groupcast::TestReport {
                         source: v6(d.from.ip()),
@@ -4150,7 +4219,13 @@ impl<St: Store> Node<St> {
             SessionEvent::Layer(Event::SessionKeyExpired { session }) => {
                 self.sessions.close_session(session, now);
             }
-            SessionEvent::Layer(Event::ConnectionClosed { exchanges, .. }) => {
+            SessionEvent::Layer(Event::ConnectionClosed {
+                exchanges,
+                sessions: _sessions,
+                ..
+            }) => {
+                #[cfg(feature = "provisional")]
+                self.recovery_channel_gone(&_sessions, now);
                 // The application hears of it: every exchange that ran on
                 // the connection has ended (CORE-4.15.2.2-001,
                 // CORE-4.15.2.2-002).
@@ -4187,7 +4262,7 @@ impl<St: Store> Node<St> {
                 .fabric(g.fabric_index)
                 .is_some_and(|f| f.key_set_of(g.group_id) == g.key_set_id);
             let local = c.fabrics.get(g.fabric_index).map(|f| f.node_id);
-            (mapped, local, c.fabric_under_test())
+            (mapped, local, c.listener_under_test())
         };
         let peer = Peer {
             session: SessionHandle::GROUP,
@@ -4259,8 +4334,14 @@ impl<St: Store> Node<St> {
 
     fn action(&mut self, a: Action, now: Instant) {
         match a {
-            Action::FailSafeExpired => self.fail_safe_expired(now),
+            Action::FailSafeExpired => {
+                #[cfg(feature = "provisional")]
+                self.recovery_fail_safe_ended(false, now);
+                self.fail_safe_expired(now)
+            }
             Action::FailSafeCommitted => {
+                #[cfg(feature = "provisional")]
+                self.recovery_fail_safe_ended(true, now);
                 let ms = self.ms(now);
                 for (_, d) in self.devices() {
                     app::lock(&d).fail_safe_committed(ms);
@@ -4384,6 +4465,11 @@ impl<St: Store> Node<St> {
         self.sessions.layer().set_group_node_ids(ids);
         if let (false, Some(v)) = (events, counter) {
             self.sessions.layer().set_group_control_counter(v);
+        }
+        // A sender answers MCSP requests with its data counter (4.18.5).
+        let data = self.core().group_data_counter;
+        if !events && data.is_some() {
+            self.sessions.layer().set_group_data_counter(data);
         }
         let limits = self.engine.access_control.limits;
         let subjects = usize::from(limits.subjects_per_entry);

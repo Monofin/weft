@@ -370,7 +370,12 @@ pub fn send_all<St: Store>(
     // A datagram the network refuses is lost as it would be on the wire;
     // MRP retransmits what needs it.
     while let Some(t) = node.poll_transmit() {
-        let _ = matter.send_to(&t.data, t.to);
+        let r = matter.send_to(&t.data, t.to);
+        // Groupcast messages the node sent are reported to it, for sender
+        // testing; the socket is unbound, so the source is not known.
+        if t.to.ip().is_multicast() {
+            node.group_transmit_done(&t, None, r.is_ok(), Instant::now());
+        }
     }
     while let Some(t) = node.poll_mdns_transmit() {
         if let Some((s, index)) = mdns {

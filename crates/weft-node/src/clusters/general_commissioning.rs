@@ -357,6 +357,9 @@ pub struct NetworkRecovery {
     pub identifier: [u8; 8],
     /// NetworkRecoveryReason: `None` unless the node is in the flow.
     pub reason: Option<NetworkRecoveryReason>,
+    /// The CASE session an Administrator opened over a recovery channel
+    /// (5.9.3 step 9), while it lasts.
+    pub channel_session: Option<u64>,
 }
 
 /// The General Commissioning cluster of a node offering the provisional

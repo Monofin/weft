@@ -267,6 +267,45 @@ pub fn adding_is_ambiguous(networks: &Value) -> bool {
     network_count(networks) >= 1
 }
 
+/// Something to tell the user before changing a node's network
+/// configuration (11.9.8.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkNotice {
+    /// The interface would then hold more than one configuration, any of
+    /// which could connect: the node might settle on one where this
+    /// fabric's administrators cannot reach it (CORE-11.9.8.3-007).
+    SeveralConfigurations,
+    /// The node is on other fabrics too; their administrators may lose it
+    /// and report connectivity failures (CORE-11.9.8.3-010). The number
+    /// of other fabrics.
+    OtherFabrics(usize),
+}
+
+/// What to tell the user before changing the configured networks of an
+/// interface whose Networks attribute is `networks`, on a node whose
+/// Operational Credentials Fabrics attribute, read unfiltered, is
+/// `fabrics`. `adding` when the change adds a configuration, `removing`
+/// when it takes one away; updating the credentials of a configuration
+/// already there does neither.
+pub fn network_change_notices(
+    networks: &Value,
+    fabrics: &Value,
+    adding: bool,
+    removing: bool,
+) -> Vec<NetworkNotice> {
+    let mut out = Vec::new();
+    if adding && adding_is_ambiguous(networks) {
+        out.push(NetworkNotice::SeveralConfigurations);
+    }
+    // Other fabrics are told of only when the set of configured networks
+    // changes (CORE-11.9.8.3-010).
+    let n = entries(fabrics).len();
+    if n > 1 && (adding || removing) {
+        out.push(NetworkNotice::OtherFabrics(n - 1));
+    }
+    out
+}
+
 /// The addresses to try to reach a node, each one rather than the first
 /// alone, those on `preferred` (the technology the final state needs)
 /// first (CORE-11.9.8-001, -002).

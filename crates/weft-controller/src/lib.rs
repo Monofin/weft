@@ -43,6 +43,8 @@ pub mod issuer;
 pub mod joint_fabric;
 pub mod location;
 pub mod policy;
+#[cfg(feature = "provisional")]
+pub mod recovery;
 pub mod revocation;
 pub mod setup;
 pub mod tags;

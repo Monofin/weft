@@ -1650,6 +1650,28 @@ impl SessionManager {
         self.layer.poll_stream()
     }
 
+    /// A commissioning channel (BTP over BLE or Wi-Fi PAF, say) to a peer
+    /// is up, either way: CASE or PASE can run over it with
+    /// [`SessionManager::start_case_over`] or
+    /// [`SessionManager::start_pase_over`], or be answered on it. It is
+    /// closed with [`SessionManager::connection_closed`].
+    pub fn channel_opened(&mut self, now: Instant) -> ConnectionHandle {
+        self.layer.add_channel(now)
+    }
+
+    /// Processes one whole message that arrived on a commissioning
+    /// channel.
+    pub fn receive_channel(&mut self, channel: ConnectionHandle, message: &[u8], now: Instant) {
+        self.layer.receive_channel(channel, message, now);
+        self.pump(now);
+    }
+
+    /// The next thing for the commissioning channel driver to do: send a
+    /// whole message, or close the channel.
+    pub fn poll_channel(&mut self) -> Option<StreamOutput> {
+        self.layer.poll_channel()
+    }
+
     /// When [`SessionManager::handle_timeout`] next has work.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let pase = self.pase.as_ref().and_then(|p| p.deadline);
