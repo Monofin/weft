@@ -157,18 +157,7 @@ impl DataModel {
         // The conditions apply to every path the expansion produces, whichever
         // component was the wildcard; the caller passes flags only for a
         // wildcard path, since only expansion is affected.
-        let flags = flags
-            .map(|(f, v)| {
-                let v = v
-                    .filter(|v| *v != u32::MAX)
-                    .unwrap_or(self.configuration_version);
-                if v >= self.configuration_version {
-                    f
-                } else {
-                    0
-                }
-            })
-            .unwrap_or(0);
+        let flags = flags.map(|(f, v)| self.wildcard_flags(f, v)).unwrap_or(0);
         for (&e, ep) in &self.endpoints {
             if p.endpoint.is_some_and(|x| x != e) {
                 continue;
@@ -204,6 +193,22 @@ impl DataModel {
             }
         }
         out
+    }
+
+    /// The WildcardPathFlags in effect for a path with these flags and
+    /// WildcardFilterConfigurationVersion: an absent or all-ones version is
+    /// the current ConfigurationVersion, and the flags apply only while the
+    /// version is at least the current one (CORE-8.9.2.4-001,
+    /// CORE-8.2.1.7-002).
+    pub(crate) fn wildcard_flags(&self, flags: u32, version: Option<u32>) -> u32 {
+        let v = version
+            .filter(|v| *v != u32::MAX)
+            .unwrap_or(self.configuration_version);
+        if v >= self.configuration_version {
+            flags
+        } else {
+            0
+        }
     }
 
     /// Expands a write or command path's endpoint wildcard, or a group

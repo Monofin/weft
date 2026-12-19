@@ -570,3 +570,94 @@ fn access_is_checked_again_at_each_report() {
     let m: ReportData = fx.net.only();
     assert!(m.attribute_reports.is_empty());
 }
+
+/// An endpoint like 1 and 2, with the test cluster, as endpoint 3.
+fn third_endpoint(fx: &mut Fx) {
+    use std::sync::{Arc, Mutex};
+    use weft_im::engine::model::{Cluster, Endpoint};
+    let mut data = probe_data();
+    data.values.insert(attr::ON_OFF, Value::Bool(true));
+    let mut ep = Endpoint {
+        device_types: vec![(0x0100, 1)],
+        ..Default::default()
+    };
+    ep.clusters.insert(
+        PROBE,
+        Cluster {
+            instance: probe_instance(4000),
+            server: Some(Box::new(Probe(Arc::new(Mutex::new(data))))),
+        },
+    );
+    // The fixture leaves the root node endpoint without a device type.
+    fx.n.model.endpoints.get_mut(&0).unwrap().device_types = vec![(0x0016, 1)];
+    fx.n.add_endpoint(3, ep, true).unwrap();
+}
+
+// A wildcard path's expansion is the existent paths, so an endpoint added
+// while the subscription runs brings its matching paths into the
+// subscription data: they are reported with their current values, and its
+// events are delivered. Paths the subscriber may not read stay out, and
+// concrete paths are unaffected.
+// req: CORE-8.2.1.6-004, CORE-8.5-004, CORE-8.5.3.4-001
+#[test]
+fn an_added_endpoint_joins_wildcard_subscriptions() {
+    let mut fx = Fx::new();
+    let operator = case(OPERATOR, 1);
+    let viewer = case(VIEWER, 1);
+    let wild = AttributePath {
+        endpoint: None,
+        ..AttributePath::new(0, PROBE, attr::ON_OFF)
+    };
+    let urgent = EventPath {
+        endpoint: None,
+        is_urgent: Some(true),
+        ..EventPath::new(0, PROBE, ev::PING)
+    };
+    let _ = establish(&mut fx, 1, &operator, &sub(vec![wild], vec![urgent], 0, 60));
+    let _ = establish(&mut fx, 2, &viewer, &sub(vec![wild], vec![], 0, 60));
+    let concrete = case(ADMIN, 1);
+    let _ = establish(
+        &mut fx,
+        3,
+        &concrete,
+        &sub(
+            vec![AttributePath::new(1, PROBE, attr::LEVEL)],
+            vec![],
+            0,
+            60,
+        ),
+    );
+    third_endpoint(&mut fx);
+    tick(&mut fx, Duration::from_secs(1));
+    let sent = fx.net.take();
+    let reports: Vec<ReportData> = sent
+        .iter()
+        .filter(|s| s.opcode == Opcode::ReportData)
+        .map(|s| ReportData::decode(&s.payload).unwrap())
+        .filter(|r| !r.attribute_reports.is_empty())
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "only the operator's subscription gains a path"
+    );
+    assert_eq!(
+        values(&reports[0]),
+        vec![(3, PROBE, attr::ON_OFF, Value::Bool(true))]
+    );
+    // Later changes on the new endpoint are deltas like any other.
+    for s in sent.iter().filter(|s| s.opcode == Opcode::ReportData) {
+        fx.send(
+            s.exchange,
+            &operator,
+            &StatusResponse {
+                status: Status::SUCCESS,
+            },
+        );
+    }
+    let _ = fx.net.take();
+    ping(&mut fx, 3);
+    tick(&mut fx, Duration::from_secs(1));
+    let m: ReportData = fx.net.only();
+    assert_eq!(m.event_reports.len(), 1);
+}

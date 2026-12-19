@@ -597,3 +597,36 @@ fn bridged_devices_conform_to_their_device_types() {
         r => panic!("{r:?}"),
     }
 }
+
+// A device bridged while a controller holds a wildcard-endpoint
+// subscription (here */BridgedDeviceBasicInformation/Reachable) is reported
+// to it with its current value, and its later changes are reported too.
+// req: CORE-8.2.1.6-004, CORE-8.5-004, CORE-9.2.10-001
+#[test]
+fn a_new_bridged_device_joins_wildcard_subscriptions() {
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (_, c) = w.commission(a, NODE);
+    let now = w.now;
+    let agg = w.node.expose(b"agg", aggregator(), now).unwrap();
+    let lamp = w.node.expose(b"lamp", light(agg), now).unwrap();
+    let path = AttributePath {
+        endpoint: None,
+        ..AttributePath::new(0, bd::ID, attr::REACHABLE)
+    };
+    w.subscribe_attributes(a, c, vec![path], 3600)
+        .expect("subscription");
+    w.take_attribute_reports(a);
+    let now = w.now;
+    let plug = w.node.expose(b"plug", light(agg), now).unwrap();
+    assert_ne!(plug, lamp);
+    w.advance(Duration::from_millis(1));
+    let reports = w.take_attribute_reports(a);
+    let at = AttributePath::new(plug, bd::ID, attr::REACHABLE);
+    assert_eq!(reports, vec![vec![(at, Value::Bool(true))]]);
+    let now = w.now;
+    w.node.set_reachable(b"plug", false, now).unwrap();
+    w.advance(Duration::from_millis(1));
+    let reports = w.take_attribute_reports(a);
+    assert_eq!(reports, vec![vec![(at, Value::Bool(false))]]);
+}

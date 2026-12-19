@@ -259,6 +259,12 @@ struct Subscription<X, S> {
     large_transport: bool,
     attributes: Vec<(u16, u32, u32)>,
     events: Vec<SubEventPath>,
+    /// The requested attribute paths with a wildcard, each with the
+    /// WildcardPathFlags in effect when the subscription was made: an
+    /// endpoint added later is expanded against them.
+    attribute_wildcards: Vec<(AttributePath, u32)>,
+    /// The requested event paths with a wildcard, likewise.
+    event_wildcards: Vec<EventPath>,
     min_interval: Duration,
     max_interval: Duration,
     /// The requested floor and ceiling.
@@ -704,6 +710,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             self.model.endpoints.remove(&number);
             return Err(e);
         }
+        self.endpoint_added(number);
         let mut owners = self.model.ancestors(number);
         owners.retain(|&a| self.model.parts_list(a).contains(&number));
         if configuration_change {
@@ -716,11 +723,87 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         Ok(())
     }
 
+    /// The subscription data of a wildcard path is its expansion into
+    /// existent paths (CORE-8.2.1.6-004, CORE-8.5.3.4-001), so a new
+    /// endpoint brings the paths it makes existent into each subscription
+    /// whose wildcards match them and whose subscriber may read them, as
+    /// at priming (step 1.c). Their current values are a delta in the
+    /// subscription data (CORE-8.5-004) and go in the next report; its
+    /// events are delivered from now on.
+    fn endpoint_added(&mut self, number: u16) {
+        let ids: Vec<u32> = self.subscriptions.keys().copied().collect();
+        for id in ids {
+            let s = &self.subscriptions[&id];
+            let mut attributes = Vec::new();
+            for (p, flags) in &s.attribute_wildcards {
+                if p.endpoint.is_some_and(|e| e != number) {
+                    continue;
+                }
+                let q = AttributePath {
+                    endpoint: Some(number),
+                    ..*p
+                };
+                for t in self.model.expand_attribute(None, &q, Some((*flags, None))) {
+                    let Some(read) = t.def.read else { continue };
+                    if self.access(
+                        &s.isd,
+                        read,
+                        RequestType::AttributeRead,
+                        t.endpoint,
+                        t.cluster,
+                        t.def.id,
+                    ) == AccessStatus::Granted
+                    {
+                        attributes.push((t.endpoint, t.cluster, t.def.id));
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            for p in &s.event_wildcards {
+                if p.endpoint.is_some_and(|e| e != number) {
+                    continue;
+                }
+                let q = EventPath {
+                    endpoint: Some(number),
+                    ..*p
+                };
+                for (e, c, d) in self.model.expand_event(None, &q) {
+                    if self.access(&s.isd, d.read, RequestType::EventRead, e, c, d.id)
+                        == AccessStatus::Granted
+                    {
+                        events.push(SubEventPath {
+                            endpoint: e,
+                            cluster: c,
+                            event: d.id,
+                            urgent: p.is_urgent == Some(true),
+                        });
+                    }
+                }
+            }
+            let s = self.subscriptions.get_mut(&id).expect("listed");
+            for key in attributes {
+                if let Err(i) = s.attributes.binary_search(&key) {
+                    s.attributes.insert(i, key);
+                }
+                s.dirty.insert(key);
+            }
+            for e in events {
+                let known = s.events.iter().any(|k| {
+                    (k.endpoint, k.cluster, k.event, k.urgent)
+                        == (e.endpoint, e.cluster, e.event, e.urgent)
+                });
+                if !known {
+                    s.events.push(e);
+                }
+            }
+        }
+    }
+
     /// Removes an endpoint that has no children (9.2.10), and returns it.
     /// The PartsLists that named it change, and so does the node's
-    /// configuration (CORE-9.2.11-001). Subscriptions keep the paths they
-    /// were activated with (CORE-8.5.3.4-001); clients learn of the change
-    /// from PartsList (CORE-9.2.10-005).
+    /// configuration (CORE-9.2.11-001). Its paths stay in subscriptions
+    /// but are no longer existent, so nothing is reported for them;
+    /// clients learn of the change from PartsList (CORE-9.2.10-005).
     pub fn remove_endpoint(&mut self, number: u16) -> Result<Endpoint, CompositionError> {
         if number == 0 || !self.model.endpoints.contains_key(&number) {
             return Err(CompositionError::InvalidEndpoint(number));
@@ -1291,6 +1374,24 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         };
         let mut attribute_paths = res.attribute_paths;
         attribute_paths.sort_unstable();
+        // Wildcard paths naming this node, kept for endpoints added later.
+        let attribute_wildcards = r
+            .attribute_requests
+            .iter()
+            .filter(|p| p.is_wildcard() && paths::node_ok(p.node, peer.local_node))
+            .map(|p| {
+                let flags = self
+                    .model
+                    .wildcard_flags(p.flags(), p.wildcard_filter_configuration_version);
+                (AttributePath { node: None, ..*p }, flags)
+            })
+            .collect();
+        let event_wildcards = r
+            .event_requests
+            .iter()
+            .filter(|p| p.is_wildcard() && paths::node_ok(p.node, peer.local_node))
+            .map(|p| EventPath { node: None, ..*p })
+            .collect();
         // CORE-8.5.3.4-001: the error-free existent paths.
         let sub = Subscription {
             session: peer.session,
@@ -1300,6 +1401,8 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             large_transport: peer.large_transport,
             attributes: attribute_paths,
             events: res.event_paths,
+            attribute_wildcards,
+            event_wildcards,
             min_interval: Duration::ZERO,
             max_interval: Duration::ZERO,
             requested: (r.min_interval_floor, r.max_interval_ceiling),
