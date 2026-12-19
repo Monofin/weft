@@ -63,9 +63,11 @@ use crate::persist::{Corrupt, Fields, c};
 
 mod bdx_glue;
 mod ota_glue;
+mod peer_invoke;
 mod udc_glue;
 pub use bdx_glue::BDX_MAX_BLOCK;
 pub use ota_glue::{OTA_BLOCK, OTA_DOWNLOAD_IDLE};
+pub use peer_invoke::{PeerCommand, PeerConnect, PeerOrigin, PeerOutcome};
 
 fn v6(a: std::net::IpAddr) -> Option<std::net::Ipv6Addr> {
     match a {
@@ -900,6 +902,8 @@ pub struct Node<St: Store> {
     bdx: bdx_glue::Bdx,
     /// OTA Software Update work (11.20).
     ota: ota_glue::Ota,
+    /// Commands the node sends to peers.
+    peers: peer_invoke::PeerInvokes,
     /// ICD: whether something holds the node in Active Mode, as of the
     /// last round.
     icd_held: bool,
@@ -1237,6 +1241,7 @@ impl<St: Store> Node<St> {
             awaiting: BTreeMap::new(),
             bdx: Default::default(),
             ota: Default::default(),
+            peers: Default::default(),
             icd_held: false,
             udc: crate::udc::Commissionee::default(),
             icd_addresses: BTreeMap::new(),
@@ -1501,9 +1506,19 @@ impl<St: Store> Node<St> {
             .iter()
             .filter_map(|(_, d)| app::lock(d).thread_network())
             .collect();
+        // An interface about to connect: the others drop connections to
+        // networks they no longer list (Core 11.9.7.8).
+        let connecting: Vec<u16> = devices
+            .iter()
+            .filter(|(_, d)| app::lock(d).connect_starting())
+            .map(|(n, _)| *n)
+            .collect();
         for (n, d) in devices {
             let mut d = app::lock(&d);
             d.node_thread_networks(&thread_networks);
+            if connecting.iter().any(|c| *c != n) {
+                d.other_connecting();
+            }
             for (fabric, ep, group) in &removals {
                 if *ep == n {
                     d.groups_removed(*fabric, *group);
@@ -1537,6 +1552,7 @@ impl<St: Store> Node<St> {
                     p.speaker = self.chime_speaker(n, ms);
                 }
             }
+            self.webrtc_camera_ended(n, &effects, now);
             self.effects.extend(effects.into_iter().map(|e| (n, e)));
             for c in out.commands {
                 if c.ticket != 0 {
@@ -3195,7 +3211,7 @@ impl<St: Store> Node<St> {
                 response = again;
             }
         }
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             Ok(Some(fields)) => match response {
                 weft_im::engine::model::Invoked::Response(id, _) => {
                     weft_im::engine::model::Invoked::Response(id, fields)
@@ -3205,6 +3221,14 @@ impl<St: Store> Node<St> {
             Ok(None) => response,
             Err(s) => weft_im::engine::model::Invoked::Status(s),
         };
+        // The cluster takes the outcome into its attributes before the
+        // response goes (Core 11.9.7.2, 11.9.7.9).
+        if let weft_im::engine::model::Invoked::Response(_, fields) = &mut outcome
+            && let Some(d) = self.engine.model.endpoints.get_mut(&n).and_then(device_of)
+            && let Some(f) = app::lock(&d).answered(&replay, fields, ms)
+        {
+            *fields = f;
+        }
         let mut t = Glue {
             sessions: &mut self.sessions,
             now,
@@ -3781,9 +3805,13 @@ impl<St: Store> Node<St> {
             while let Some(e) = self.sessions.poll_event() {
                 busy = true;
                 self.ota_session_event(&e, now);
+                self.peer_session_event(&e, now);
                 self.session_event(e, now);
             }
             busy |= self.pump_ota(now);
+            let mut other = std::mem::take(&mut self.ota.other);
+            busy |= self.pump_peer_invokes(&mut other);
+            self.ota.other = other;
             let actions = self.core().take_actions();
             for a in actions {
                 busy = true;
@@ -4184,6 +4212,12 @@ impl<St: Store> Node<St> {
     fn action(&mut self, a: Action, now: Instant) {
         match a {
             Action::FailSafeExpired => self.fail_safe_expired(now),
+            Action::FailSafeCommitted => {
+                let ms = self.ms(now);
+                for (_, d) in self.devices() {
+                    app::lock(&d).fail_safe_committed(ms);
+                }
+            }
             Action::WindowChanged => {
                 self.sync_pase_window();
                 self.window_advertising(now);

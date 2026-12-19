@@ -26,6 +26,7 @@ use crate::ids::{
     network_commissioning as nc, operational_credentials as oc, time_synchronization as ts,
 };
 use crate::issuer::{Authority, Cat, IssueError, NocChain};
+use crate::joint_fabric as jf;
 use crate::revocation::RevocationSource;
 
 /// Where the commissionee is to be used (RegulatoryLocationTypeEnum).
@@ -193,6 +194,16 @@ pub struct Params {
     /// Whether to start the review of fabric restrictions after
     /// commissioning, when the device reports any.
     pub review_restrictions: bool,
+    /// Whether only the concurrent connection flow will do: a commissionee
+    /// that cannot keep its commissioning channel while it joins the
+    /// operational network is refused (as when one Fabric Synchronizing
+    /// Administrator commissions another, 12.6.8.4).
+    pub concurrent_only: bool,
+    /// The Joint Commissioning Method (Core 12.2.5), when the
+    /// commissionee is another ecosystem's Joint Fabric Administrator and
+    /// this commissioner the Anchor Administrator: set with
+    /// [`crate::joint_fabric::jcm_params`].
+    pub joint: Option<crate::joint_fabric::Jcm>,
 }
 
 impl Params {
@@ -218,6 +229,8 @@ impl Params {
             time: None,
             expire_fail_safe_on_failure: true,
             review_restrictions: false,
+            concurrent_only: false,
+            joint: None,
         }
     }
 }
@@ -297,6 +310,9 @@ pub enum Question {
     /// The device runs without operational power: answer once it is
     /// powered and able to join the network.
     Power,
+    /// Joint Commissioning Method, step 4.d: onboard this fabric of the
+    /// other ecosystem? Proceed to go on, decline to end.
+    JointFabric(Box<crate::joint_fabric::JointPrompt>),
     /// A step of the network or setup part failed and the flow can go
     /// back to the step its restart names, over the same PASE session:
     /// proceed to try again (new network credentials may be given
@@ -368,6 +384,8 @@ pub enum Step {
     Complete,
     /// Time setup.
     Time,
+    /// The steps of the Joint Commissioning Method (12.2.5 steps 4, 6, 7).
+    Joint,
     /// ReviewFabricRestrictions.
     Review,
 }
@@ -395,6 +413,11 @@ pub enum Reason {
     Malformed(&'static str),
     /// No usable network interface matches the credentials.
     NoInterface,
+    /// The commissionee does not support the concurrent connection flow,
+    /// and the parameters asked for it.
+    NotConcurrent,
+    /// A step of the Joint Commissioning Method failed.
+    Joint(crate::joint_fabric::JcmFailure),
 }
 
 /// Where the flow must go back to (5.5.1).
@@ -445,6 +468,10 @@ pub struct Commissioned {
     pub time_source_access: Option<(u64, u16)>,
     /// The Terms and Conditions version and bits sent, for caching.
     pub terms: Option<(u16, u16)>,
+    /// Whether the concurrent connection flow was used.
+    pub concurrent: bool,
+    /// What the Joint Commissioning Method gave, when it ran.
+    pub joint: Option<crate::joint_fabric::Joined>,
 }
 
 /// What the flow borrows from its owner at each step.
@@ -506,6 +533,7 @@ enum State {
     Restrictions,
     Acl,
     NetAdd(usize),
+    NetArm(usize),
     NetConnect(usize),
     NetRemove(usize),
     PowerAsk,
@@ -521,6 +549,13 @@ enum State {
     Expire(Box<Failed>),
     RetryAsk(Box<Failed>),
     NetUndo,
+    JcmDescriptor,
+    JcmFabric,
+    JcmVid,
+    JcmAsk,
+    JcmAnnounce,
+    JcmCsr,
+    JcmIcac,
     Done,
 }
 
@@ -549,6 +584,7 @@ pub struct Commissioning {
     pase_open: bool,
     armed: bool,
     pending_noc: Option<NocChain>,
+    jcm: crate::joint_fabric::JcmRun,
 }
 
 fn invoke(
@@ -608,6 +644,7 @@ impl Commissioning {
             pase_open: true,
             armed: false,
             pending_noc: None,
+            jcm: Default::default(),
         }
     }
 
@@ -646,8 +683,13 @@ impl Commissioning {
     }
 
     fn fail(&mut self, step: Step, reason: Reason) -> Output {
+        let joint = self.params.joint.is_some();
         let restart = match (&reason, step) {
             (Reason::Declined, _) => Restart::None,
+            // The Joint Commissioning Method ends on a failure of its own
+            // steps, or of AddNOC (12.2.5 steps 4, 5, 7).
+            (_, Step::Joint) => Restart::None,
+            (Reason::NocStatus(_), Step::AddNoc) if joint => Restart::None,
             (_, Step::Network | Step::Power | Step::Case | Step::Complete) if self.concurrent => {
                 Restart::Network
             }
@@ -671,7 +713,7 @@ impl Commissioning {
         // once instead of waiting for it to expire.
         if self.armed
             && self.pase_open
-            && restart == Restart::Discovery
+            && (restart == Restart::Discovery || (joint && restart == Restart::None))
             && self.params.expire_fail_safe_on_failure
         {
             self.state = State::Expire(Box::new(f));
@@ -742,6 +784,54 @@ impl Commissioning {
             .map(|v| v as u32)
     }
 
+    /// The fail-safe expiry to arm with: the one asked for, else the
+    /// commissionee's FailSafeExpiryLengthSeconds.
+    fn fail_safe_expiry(&self) -> u64 {
+        self.params
+            .fail_safe_seconds
+            .map(u64::from)
+            .unwrap_or_else(|| {
+                self.attr(gc::ID, gc::BASIC_COMMISSIONING_INFO)
+                    .and_then(|v| fields::uint(v, 0))
+                    .unwrap_or(60)
+            })
+    }
+
+    /// ConnectMaxTimeSeconds of the interface on endpoint `ep`.
+    fn connect_max(&self, ep: u16) -> u64 {
+        self.attrs
+            .get(ep, nc::ID, nc::CONNECT_MAX_TIME_SECONDS)
+            .and_then(fields::as_uint)
+            .unwrap_or(0)
+    }
+
+    /// The least time to wait for the response to `request` to the
+    /// commissionee, beyond the general minimum: a ConnectNetwork is not
+    /// given up on before its interface's ConnectMaxTimeSeconds, nor a
+    /// ScanNetworks before its ScanMaxTimeSeconds (Core 11.9.7.1,
+    /// 11.9.7.8).
+    pub fn response_wait(&self, request: &Request) -> Option<Duration> {
+        let Request::Invoke {
+            endpoint,
+            cluster: nc::ID,
+            command,
+            ..
+        } = request
+        else {
+            return None;
+        };
+        let attribute = match *command {
+            nc::CONNECT_NETWORK => nc::CONNECT_MAX_TIME_SECONDS,
+            nc::SCAN_NETWORKS => nc::SCAN_MAX_TIME_SECONDS,
+            _ => return None,
+        };
+        let s = self
+            .attrs
+            .get(*endpoint, nc::ID, attribute)
+            .and_then(fields::as_uint)?;
+        Some(Duration::from_secs(s))
+    }
+
     fn attr(&self, cluster: u32, attribute: u32) -> Option<&Value> {
         self.attrs.get(0, cluster, attribute)
     }
@@ -770,6 +860,13 @@ impl Commissioning {
                 let p = |c, a| AttributePath::new(0, c, a);
                 let mut nc_all = AttributePath::new(0, nc::ID, crate::ids::FEATURE_MAP);
                 nc_all.endpoint = None;
+                // How long each interface may take to scan and to
+                // connect (Core 11.9.6.3, 11.9.6.4): the fail-safe and
+                // the waits for the responses allow for it.
+                let mut nc_scan = AttributePath::new(0, nc::ID, nc::SCAN_MAX_TIME_SECONDS);
+                nc_scan.endpoint = None;
+                let mut nc_connect = AttributePath::new(0, nc::ID, nc::CONNECT_MAX_TIME_SECONDS);
+                nc_connect.endpoint = None;
                 Ok(Output::Send(
                     Channel::Pase,
                     Request::Read(vec![
@@ -781,6 +878,8 @@ impl Commissioning {
                         p(bi::ID, bi::PRODUCT_ID),
                         p(bi::ID, bi::SOFTWARE_VERSION),
                         nc_all,
+                        nc_scan,
+                        nc_connect,
                         p(ts::ID, crate::ids::FEATURE_MAP),
                     ]),
                 ))
@@ -794,6 +893,9 @@ impl Commissioning {
                     .attr(gc::ID, gc::SUPPORTS_CONCURRENT_CONNECTION)
                     .and_then(fields::as_bool)
                     .unwrap_or(true);
+                if self.params.concurrent_only && !self.concurrent {
+                    return Err((Step::ReadInfo, Reason::NotConcurrent));
+                }
                 self.state = State::ReadMore;
                 let p = |c, a| AttributePath::new(0, c, a);
                 Ok(Output::Send(
@@ -817,15 +919,7 @@ impl Commissioning {
                     .attr(gc::ID, gc::IS_COMMISSIONING_WITHOUT_POWER)
                     .and_then(fields::as_bool)
                     .unwrap_or(false);
-                let expiry = self
-                    .params
-                    .fail_safe_seconds
-                    .map(u64::from)
-                    .unwrap_or_else(|| {
-                        self.attr(gc::ID, gc::BASIC_COMMISSIONING_INFO)
-                            .and_then(|v| fields::uint(v, 0))
-                            .unwrap_or(60)
-                    });
+                let expiry = self.fail_safe_expiry();
                 self.state = State::Arm;
                 let bc = self.next_breadcrumb();
                 Ok(Output::Send(
@@ -957,7 +1051,7 @@ impl Commissioning {
                 let attested = report.attested();
                 self.report = Some(report.clone());
                 if attested || self.params.attestation_policy == AttestationPolicy::Allow {
-                    return self.request_csr(env);
+                    return self.after_attestation(env);
                 }
                 match self.params.attestation_policy {
                     AttestationPolicy::Ask => {
@@ -968,7 +1062,7 @@ impl Commissioning {
                 }
             }
             State::AttestAsk => match input {
-                Input::Answer(Answer::Proceed) => self.request_csr(env),
+                Input::Answer(Answer::Proceed) => self.after_attestation(env),
                 _ => Err((Step::Attestation, Reason::Declined)),
             },
             State::Csr => {
@@ -1113,22 +1207,30 @@ impl Commissioning {
                     Ok(Some(0)) => {
                         let id = self.params.network.as_ref().and_then(|n| n.network_id());
                         let id = id.ok_or((Step::Network, Reason::Malformed("NetworkID")))?;
-                        self.network = Some((ep, id.clone()));
-                        self.state = State::NetConnect(i);
+                        self.network = Some((ep, id));
+                        // Re-arm first, so that the fail-safe covers the
+                        // connection as well as what follows it (Core
+                        // 11.9.7.8): the usual expiry plus the interface's
+                        // ConnectMaxTimeSeconds, within the commissionee's
+                        // MaxCumulativeFailsafeSeconds.
+                        let mut expiry = self.fail_safe_expiry() + self.connect_max(ep);
+                        if let Some(max) = self
+                            .attr(gc::ID, gc::BASIC_COMMISSIONING_INFO)
+                            .and_then(|v| fields::uint(v, 1))
+                        {
+                            expiry = expiry.min(max);
+                        }
+                        self.state = State::NetArm(i);
                         let bc = self.next_breadcrumb();
                         Ok(Output::Send(
                             Channel::Pase,
-                            Request::Invoke {
-                                endpoint: ep,
-                                cluster: nc::ID,
-                                command: nc::CONNECT_NETWORK,
-                                fields: structure(vec![(0, b(&id)), (1, bc)]),
-                                response: Some(nc::CONNECT_NETWORK_RESPONSE),
-                                timed: false,
-                                // Without concurrent connection the device
-                                // leaves the commissioning channel to join.
-                                wait: self.concurrent,
-                            },
+                            invoke(
+                                0,
+                                gc::ID,
+                                gc::ARM_FAIL_SAFE,
+                                vec![(0, u(expiry)), (1, bc)],
+                                Some(gc::ARM_FAIL_SAFE_RESPONSE),
+                            ),
                         ))
                     }
                     Ok(Some(s)) => {
@@ -1137,6 +1239,27 @@ impl Commissioning {
                     }
                     _ => self.next_interface(i + 1),
                 }
+            }
+            State::NetArm(i) => {
+                let f = Self::command_response(&input, Step::ArmFailSafe)?;
+                Self::gc_error(f, Step::ArmFailSafe)?;
+                let (ep, id) = self.network.clone().expect("added");
+                self.state = State::NetConnect(i);
+                let bc = self.next_breadcrumb();
+                Ok(Output::Send(
+                    Channel::Pase,
+                    Request::Invoke {
+                        endpoint: ep,
+                        cluster: nc::ID,
+                        command: nc::CONNECT_NETWORK,
+                        fields: structure(vec![(0, b(&id)), (1, bc)]),
+                        response: Some(nc::CONNECT_NETWORK_RESPONSE),
+                        timed: false,
+                        // Without concurrent connection the device
+                        // leaves the commissioning channel to join.
+                        wait: self.concurrent,
+                    },
+                ))
             }
             State::NetConnect(i) => {
                 if !self.concurrent {
@@ -1178,20 +1301,107 @@ impl Commissioning {
             },
             State::Case => match input {
                 Input::Reply(Reply::CaseOpen) => {
-                    self.state = State::Complete;
-                    Ok(Output::Send(
-                        Channel::Case,
-                        invoke(
-                            0,
-                            gc::ID,
-                            gc::COMMISSIONING_COMPLETE,
-                            vec![],
-                            Some(gc::COMMISSIONING_COMPLETE_RESPONSE),
-                        ),
-                    ))
+                    if let Some(j) = &self.params.joint {
+                        // 12.2.5 step 6.a, over CASE on the Joint Fabric.
+                        self.state = State::JcmAnnounce;
+                        return Ok(Output::Send(
+                            Channel::Case,
+                            jf::announce(self.jcm.endpoint_b, j.own_endpoint),
+                        ));
+                    }
+                    self.complete()
                 }
                 _ => Err((Step::Case, Reason::Status(failed_status(&input)))),
             },
+            State::JcmDescriptor => {
+                let Input::Reply(Reply::Read(r)) = &input else {
+                    return Err((Step::Joint, Reason::Status(failed_status(&input))));
+                };
+                self.jcm.endpoint_b = jf::joint_endpoint(r).map_err(joint)?;
+                self.state = State::JcmFabric;
+                Ok(Output::Send(
+                    Channel::Pase,
+                    jf::fabric_read(self.jcm.endpoint_b),
+                ))
+            }
+            State::JcmFabric => {
+                let Input::Reply(Reply::Read(r)) = &input else {
+                    return Err((Step::Joint, Reason::Status(failed_status(&input))));
+                };
+                let (ev, label) =
+                    jf::administrator_fabric(r, self.jcm.endpoint_b).map_err(joint)?;
+                let (c, req) = crate::admin::sign_vid_verification(ev.fabric_index, env.drbg);
+                self.jcm.challenge = c;
+                self.jcm.evidence = Some(ev);
+                self.jcm.label = label;
+                self.state = State::JcmVid;
+                Ok(Output::Send(Channel::Pase, req))
+            }
+            State::JcmVid => {
+                let f = Self::command_response(&input, Step::Joint)?;
+                let j = self.params.joint.as_ref().expect("joint");
+                let ev = self.jcm.evidence.as_ref().expect("read");
+                // Without a clock, the NOC's own start of validity.
+                let at = env.utc_now().map(jf::matter_seconds).unwrap_or_else(|| {
+                    weft_cert::MatterCert::decode(&ev.noc).map_or(0, |c| c.not_before)
+                });
+                jf::verify_fabric_vendor(
+                    ev,
+                    &self.jcm.challenge,
+                    &env.challenge,
+                    f,
+                    &j.trust_anchors,
+                    at,
+                )
+                .map_err(joint)?;
+                let p = jf::prompt(ev, &self.jcm.label, j).map_err(joint)?;
+                self.jcm.prompt = Some(p.clone());
+                self.state = State::JcmAsk;
+                Ok(Output::Ask(Question::JointFabric(Box::new(p))))
+            }
+            State::JcmAsk => match input {
+                Input::Answer(Answer::Proceed) => {
+                    let ev = self.jcm.evidence.as_ref().expect("read");
+                    self.jcm.trusted_key = Some(jf::trusted_key(ev).map_err(joint)?);
+                    self.request_csr(env)
+                }
+                _ => Err((Step::Joint, Reason::Declined)),
+            },
+            State::JcmAnnounce => {
+                Self::status_ok(&input, Step::Joint)?;
+                self.state = State::JcmCsr;
+                Ok(Output::Send(
+                    Channel::Case,
+                    jf::icac_csr_request(self.jcm.endpoint_b),
+                ))
+            }
+            State::JcmCsr => {
+                let f = Self::command_response(&input, Step::Joint)?;
+                let csr = jf::csr_of(f).map_err(joint)?;
+                let j = self.params.joint.as_ref().expect("joint");
+                let key = self.jcm.trusted_key.expect("saved at step 4.e");
+                let icac = jf::cross_sign(
+                    env.authority,
+                    self.params.fabric_id,
+                    &csr,
+                    &key,
+                    j.icac_id,
+                    j.validity,
+                    env.drbg,
+                )
+                .map_err(joint)?;
+                self.jcm.cross_signed = Some(icac.clone());
+                self.state = State::JcmIcac;
+                Ok(Output::Send(
+                    Channel::Case,
+                    jf::add_icac(self.jcm.endpoint_b, &icac),
+                ))
+            }
+            State::JcmIcac => {
+                let f = Self::command_response(&input, Step::Joint)?;
+                jf::icac_ok(f).map_err(joint)?;
+                self.complete()
+            }
             State::Complete => {
                 let f = Self::command_response(&input, Step::Complete)?;
                 Self::gc_error(f, Step::Complete)?;
@@ -1320,6 +1530,29 @@ impl Commissioning {
                 oc::CERTIFICATE_CHAIN_REQUEST,
                 vec![(0, u(1))],
                 Some(oc::CERTIFICATE_CHAIN_RESPONSE),
+            ),
+        ))
+    }
+
+    fn after_attestation(&mut self, env: &mut Env<'_>) -> Result<Output, (Step, Reason)> {
+        if self.params.joint.is_some() {
+            // 12.2.5 step 4, between attestation and the CSR.
+            self.state = State::JcmDescriptor;
+            return Ok(Output::Send(Channel::Pase, jf::descriptor_read()));
+        }
+        self.request_csr(env)
+    }
+
+    fn complete(&mut self) -> Result<Output, (Step, Reason)> {
+        self.state = State::Complete;
+        Ok(Output::Send(
+            Channel::Case,
+            invoke(
+                0,
+                gc::ID,
+                gc::COMMISSIONING_COMPLETE,
+                vec![],
+                Some(gc::COMMISSIONING_COMPLETE_RESPONSE),
             ),
         ))
     }
@@ -1602,8 +1835,20 @@ impl Commissioning {
             review_token: self.review_token,
             time_source_access,
             terms: self.terms_sent,
+            concurrent: self.concurrent,
+            joint: self.params.joint.as_ref().and_then(|_| {
+                Some(jf::Joined {
+                    endpoint: self.jcm.endpoint_b,
+                    peer: self.jcm.prompt.clone()?,
+                    cross_signed_icac: self.jcm.cross_signed.clone()?,
+                })
+            }),
         }))))
     }
+}
+
+fn joint(e: jf::JcmFailure) -> (Step, Reason) {
+    (Step::Joint, Reason::Joint(e))
 }
 
 fn failed_status(i: &Input) -> Option<Status> {

@@ -181,6 +181,225 @@ impl IceCandidate {
     }
 }
 
+impl IceServer {
+    fn encode(&self) -> Value {
+        let mut m = vec![ctx(
+            0,
+            Value::Array(
+                self.urls
+                    .iter()
+                    .map(|u| Element::anonymous(Value::Utf8(u.clone())))
+                    .collect(),
+            ),
+        )];
+        if let Some(u) = &self.username {
+            m.push(ctx(1, Value::Utf8(u.clone())));
+        }
+        if let Some(c) = &self.credential {
+            m.push(ctx(2, Value::Utf8(c.clone())));
+        }
+        if let Some(c) = self.caid {
+            m.push(ctx(3, Value::Unsigned(c.into())));
+        }
+        Value::Structure(m)
+    }
+}
+
+impl IceCandidate {
+    fn encode(&self) -> Value {
+        Value::Structure(vec![
+            ctx(0, Value::Utf8(self.candidate.clone())),
+            ctx(
+                1,
+                self.sdp_mid
+                    .as_ref()
+                    .map_or(Value::Null, |m| Value::Utf8(m.clone())),
+            ),
+            ctx(
+                2,
+                self.sdp_m_line_index
+                    .map_or(Value::Null, |i| Value::Unsigned(i.into())),
+            ),
+        ])
+    }
+}
+
+impl IceServer {
+    /// Within the field constraints of ICEServerStruct (App 11.4.5.3).
+    fn sound(&self) -> bool {
+        self.urls.len() <= 10
+            && self.urls.iter().all(|u| u.len() <= 2000)
+            && self.username.as_ref().is_none_or(|u| u.len() <= 508)
+            && self.credential.as_ref().is_none_or(|c| c.len() <= 512)
+            && self.caid.is_none_or(|c| c <= 65534)
+    }
+}
+
+/// A non-empty list of candidates whose SDPMid, when given, is not empty
+/// (App 11.4.5.4, 11.5.6.6, 11.6.5.3).
+fn candidates_sound(c: &[IceCandidate]) -> bool {
+    !c.is_empty()
+        && c.iter()
+            .all(|c| c.sdp_mid.as_ref().is_none_or(|m| !m.is_empty()))
+}
+
+fn candidates_value(c: &[IceCandidate]) -> Value {
+    Value::Array(c.iter().map(|c| Element::anonymous(c.encode())).collect())
+}
+
+/// What the Provider side of a session sends to its peer, the session's
+/// Requestor (App 11.4.3, 11.6.6): the node sends it as the Requestor
+/// cluster's command to the session's PeerNodeID and PeerEndpointID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProviderSignal {
+    /// Offer: the camera's SDP Offer for a session the peer solicited.
+    Offer {
+        /// The SDP Offer.
+        sdp: String,
+        /// ICEServers, if any.
+        ice_servers: Option<Vec<IceServer>>,
+        /// ICETransportPolicy, if any.
+        ice_transport_policy: Option<String>,
+    },
+    /// Answer: the camera's SDP Answer to the peer's Offer.
+    Answer {
+        /// The SDP Answer.
+        sdp: String,
+    },
+    /// ICECandidates: candidates the camera gathered (at least one).
+    Candidates(Vec<IceCandidate>),
+    /// End: the camera ends the session; it leaves CurrentSessions.
+    End(EndReason),
+}
+
+impl ProviderSignal {
+    /// Whether the command's fields keep to their constraints (App
+    /// 11.6.5): at most ten ICE servers, a known ICETransportPolicy, at
+    /// least one candidate.
+    pub fn sound(&self) -> bool {
+        match self {
+            Self::Offer {
+                ice_servers,
+                ice_transport_policy,
+                ..
+            } => {
+                ice_servers
+                    .as_ref()
+                    .is_none_or(|l| l.len() <= 10 && l.iter().all(IceServer::sound))
+                    && ice_transport_policy
+                        .as_ref()
+                        .is_none_or(|p| p == "all" || p == "relay")
+            }
+            Self::Candidates(c) => candidates_sound(c),
+            Self::Answer { .. } | Self::End(_) => true,
+        }
+    }
+
+    /// The Requestor command and its fields for session `session`.
+    pub fn command(&self, session: u16) -> (u32, Value) {
+        let id = ctx(0, Value::Unsigned(session.into()));
+        match self {
+            Self::Offer {
+                sdp,
+                ice_servers,
+                ice_transport_policy,
+            } => {
+                let mut m = vec![id, ctx(1, Value::Utf8(sdp.clone()))];
+                if let Some(l) = ice_servers {
+                    m.push(ctx(
+                        2,
+                        Value::Array(l.iter().map(|s| Element::anonymous(s.encode())).collect()),
+                    ));
+                }
+                if let Some(p) = ice_transport_policy {
+                    m.push(ctx(3, Value::Utf8(p.clone())));
+                }
+                (requestor_cmd::OFFER, Value::Structure(m))
+            }
+            Self::Answer { sdp } => (
+                requestor_cmd::ANSWER,
+                Value::Structure(vec![id, ctx(1, Value::Utf8(sdp.clone()))]),
+            ),
+            Self::Candidates(c) => (
+                requestor_cmd::ICE_CANDIDATES,
+                Value::Structure(vec![id, ctx(1, candidates_value(c))]),
+            ),
+            Self::End(r) => (
+                requestor_cmd::END,
+                Value::Structure(vec![id, ctx(1, Value::Unsigned(*r as u64))]),
+            ),
+        }
+    }
+}
+
+/// What the Requestor side of a session sends to its peer, the session's
+/// Provider (App 11.4.3, 11.5.6), as the Provider cluster's command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RequestorSignal {
+    /// ProvideAnswer: the SDP Answer to the Provider's Offer.
+    Answer {
+        /// The SDP Answer.
+        sdp: String,
+    },
+    /// ProvideICECandidates (at least one).
+    Candidates(Vec<IceCandidate>),
+    /// EndSession: the Requestor ends the session; it leaves
+    /// CurrentSessions.
+    End(EndReason),
+}
+
+impl RequestorSignal {
+    /// Whether the command's fields keep to their constraints (App
+    /// 11.5.6.6): at least one candidate.
+    pub fn sound(&self) -> bool {
+        match self {
+            Self::Candidates(c) => candidates_sound(c),
+            Self::Answer { .. } | Self::End(_) => true,
+        }
+    }
+
+    /// The Provider command and its fields for session `session`.
+    pub fn command(&self, session: u16) -> (u32, Value) {
+        let id = ctx(0, Value::Unsigned(session.into()));
+        match self {
+            Self::Answer { sdp } => (
+                cmd::PROVIDE_ANSWER,
+                Value::Structure(vec![id, ctx(1, Value::Utf8(sdp.clone()))]),
+            ),
+            Self::Candidates(c) => (
+                cmd::PROVIDE_ICE_CANDIDATES,
+                Value::Structure(vec![id, ctx(1, candidates_value(c))]),
+            ),
+            Self::End(r) => (
+                cmd::END_SESSION,
+                Value::Structure(vec![id, ctx(1, Value::Unsigned(*r as u64))]),
+            ),
+        }
+    }
+}
+
+/// The session `id` (of fabric `fabric`, when given) in a CurrentSessions
+/// list as read: its fabric, peer node and peer endpoint.
+pub(crate) fn session_peer(list: &Value, id: u16, fabric: Option<u8>) -> Option<(u8, u64, u16)> {
+    let get = |v: &Value, t| crate::fields::uint(v, t);
+    list_of(list).iter().find_map(|e| {
+        let v = &e.value;
+        let f = u8::try_from(get(v, 0xFE)?).ok()?;
+        (get(v, 0)? == u64::from(id) && fabric.is_none_or(|x| x == f)).then_some((
+            f,
+            get(v, 1)?,
+            u16::try_from(get(v, 2)?).ok()?,
+        ))
+    })
+}
+
+fn list_of(v: &Value) -> &[Element] {
+    match v {
+        Value::Array(m) | Value::List(m) => m,
+        _ => &[],
+    }
+}
+
 /// A WebRTC session (WebRTCSessionStruct, App 11.4.5.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -289,9 +508,10 @@ pub enum ProviderAction {
         /// Reason.
         reason: EndReason,
     },
-    /// The camera ends the session: send the Requestor's End command to
-    /// the session's peer with this reason, and tear the peer connection
-    /// down. The session is no longer in CurrentSessions (or never was,
+    /// The camera ends the session: tear the peer connection down. The
+    /// node itself sends the Requestor's End command, with this reason,
+    /// to the session's peer (its outcome comes from
+    /// `Node::take_peer_outcomes`). The session is no longer in CurrentSessions (or never was,
     /// for a SolicitOffer the camera had no resources for).
     End {
         /// The session.

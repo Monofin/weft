@@ -259,6 +259,19 @@ pub fn batch_commands(commands: Vec<Command>, max_paths: usize) -> Vec<Vec<Comma
     out
 }
 
+/// Marks every path that sets WildcardPathFlags with the
+/// ConfigurationVersion the client last read from the server's Basic
+/// Information, so the server can tell when the flags were chosen against
+/// an older configuration and stop applying them (8.9.2.3, 8.9.2.4). A
+/// version already given is kept.
+pub fn filter_against(paths: &mut [AttributePath], configuration_version: u32) {
+    for p in paths {
+        if p.flags() != 0 && p.wildcard_filter_configuration_version.is_none() {
+            p.wildcard_filter_configuration_version = Some(configuration_version);
+        }
+    }
+}
+
 /// A command on `endpoint` with `fields`, expecting `response` (a response
 /// command ID, or `None` for a status).
 pub fn command(

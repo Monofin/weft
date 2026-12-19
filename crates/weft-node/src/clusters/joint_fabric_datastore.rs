@@ -1784,6 +1784,58 @@ impl Datastore {
         }
     }
 
+    /// The node takes over a Datastore it copied from the former Anchor
+    /// Administrator (Core 12.2.6 step 4): every list as read, with the
+    /// Status, AnchorNodeID and CAT versions the candidate set. Refused
+    /// like [`Datastore::form`] when the node already anchors `fabric`, or
+    /// when the copy lacks the two CAT groups.
+    pub fn adopt(&mut self, fabric: u8, copy: &client::View) -> Result<(), FormError> {
+        if self.stores.contains_key(&fabric) {
+            return Err(FormError::Formed);
+        }
+        let has = |cat: u16| {
+            copy.groups
+                .iter()
+                .any(|g| g.cat == Some(cat) && g.permission == AclPrivilege::Administer)
+        };
+        if fabric == 0
+            || copy.anchor_root_ca.len() > MAX_CERT
+            || copy.name.len() > MAX_NAME
+            || !has(ADMINISTRATOR_CAT)
+            || !has(ANCHOR_CAT)
+            || copy.status.state == DatastoreState::CommitFailed
+        {
+            return Err(FormError::Invalid);
+        }
+        // List IDs continue after the highest one copied.
+        let next = |ids: &mut dyn Iterator<Item = u16>| ids.max().map_or(0, |m| m.wrapping_add(1));
+        self.stores.insert(
+            fabric,
+            Store {
+                anchor_root_ca: copy.anchor_root_ca.clone(),
+                anchor_node: copy.anchor_node,
+                anchor_vendor: copy.anchor_vendor,
+                name: copy.name.clone(),
+                key_sets: copy.key_sets.clone(),
+                groups: copy.groups.clone(),
+                nodes: copy.nodes.clone(),
+                admins: copy.admins.clone(),
+                status: copy.status,
+                endpoint_groups: copy.endpoint_groups.clone(),
+                bindings: copy.bindings.clone(),
+                node_key_sets: copy.node_key_sets.clone(),
+                acls: copy.acls.clone(),
+                endpoints: copy.endpoints.clone(),
+                next_binding: next(&mut copy.bindings.iter().map(|b| b.list_id)),
+                next_acl: next(&mut copy.acls.iter().map(|a| a.list_id)),
+            },
+        );
+        for a in attr::ALL {
+            self.changed(a);
+        }
+        Ok(())
+    }
+
     /// Sets the Status attribute (11.24.6.9): Pending while the Datastore
     /// is not ready, DeletePending while it moves to another Anchor
     /// Administrator, Committed when ready. CommitFailed is not a state

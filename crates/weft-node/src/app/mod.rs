@@ -75,6 +75,7 @@ pub mod meter_identification;
 pub mod microwave_oven_control;
 pub mod mode_base;
 pub mod mode_select;
+pub mod network_commissioning;
 pub mod occupancy;
 pub mod on_off;
 pub mod operational_state;
@@ -228,6 +229,10 @@ pub enum Effect {
     DeviceEnergy(device_energy::Action),
     /// Set the datasets of a Thread Border Router's radio (App 10.3).
     ThreadBorderRouter(thread_border_router::Action),
+    /// Configure, scan with or connect a Wi-Fi or Thread interface the
+    /// node has besides its primary one (Network Commissioning, Core
+    /// 11.9).
+    NetworkCommissioning(network_commissioning::Action),
     /// Reset the counts of a diagnostics cluster that ResetCounts covers
     /// (for Thread Network Diagnostics, Core 11.14.7.1, OverrunCount
     /// only: the other counters go back to 0 only when the radio
@@ -682,6 +687,31 @@ pub(crate) trait Part: Send + PartClone {
     fn fail_safe_expired(&mut self, _now: u64, _out: &mut Out) -> Option<u32> {
         None
     }
+    /// CommissioningComplete ended the fail-safe context with success
+    /// (Core 11.10.7.6): what it changed is kept.
+    fn fail_safe_committed(&mut self, _now: u64, _out: &mut Out) {}
+    /// A command handed to the thing is being answered with this
+    /// response (`response`, the thing's fields or the node's own) to the
+    /// request `request`: the cluster may take the outcome into its
+    /// attributes first, and give the fields to answer with instead.
+    fn answered(
+        &mut self,
+        _command: u32,
+        _request: &Value,
+        _response: &Value,
+        _now: u64,
+        _out: &mut Out,
+    ) -> Option<Value> {
+        None
+    }
+    /// Whether the cluster started connecting an interface since last
+    /// asked (Network Commissioning, Core 11.9.7.8).
+    fn connect_starting(&mut self) -> bool {
+        false
+    }
+    /// Another interface of the node is about to connect (Network
+    /// Commissioning, Core 11.9.7.8).
+    fn other_connecting(&mut self, _out: &mut Out) {}
     /// The device is being built: the clusters on the endpoint and the
     /// node's SupportedFabrics, before [`Part::check`].
     fn built(&mut self, _endpoint_clusters: &[u32], _supported_fabrics: u8) {}
@@ -1481,7 +1511,7 @@ impl Device {
         }
     }
 
-    fn read(
+    pub(crate) fn read(
         &self,
         cluster: u32,
         attribute: u32,
@@ -1815,6 +1845,34 @@ impl Device {
             }
         }
         waiting
+    }
+
+    /// The fail-safe context was committed.
+    pub(crate) fn fail_safe_committed(&mut self, now: u64) {
+        for p in self.parts.values_mut() {
+            p.fail_safe_committed(now, &mut self.out);
+        }
+    }
+
+    /// A command handed to the thing is answered with `response`: the
+    /// fields to send instead, if its cluster changes them.
+    pub(crate) fn answered(&mut self, r: &Replay, response: &Value, now: u64) -> Option<Value> {
+        let p = self.parts.get_mut(&r.cluster)?;
+        p.answered(r.command, &r.fields, response, now, &mut self.out)
+    }
+
+    /// Whether a cluster of the endpoint started connecting an interface.
+    pub(crate) fn connect_starting(&mut self) -> bool {
+        self.parts
+            .values_mut()
+            .fold(false, |a, p| p.connect_starting() | a)
+    }
+
+    /// An interface on another endpoint is about to connect.
+    pub(crate) fn other_connecting(&mut self) {
+        for p in self.parts.values_mut() {
+            p.other_connecting(&mut self.out);
+        }
     }
 
     /// The active dataset of this endpoint's Thread Border Router

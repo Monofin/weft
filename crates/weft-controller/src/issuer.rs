@@ -239,6 +239,17 @@ impl Authority {
         }
     }
 
+    /// The root: its key signs ICACs, as the anchor's does when it
+    /// cross-signs another ecosystem's ICAC (Core 12.2.5.4).
+    pub fn root(&self) -> &Signer {
+        &self.root
+    }
+
+    /// The intermediate, if any.
+    pub fn intermediate(&self) -> Option<&Signer> {
+        self.intermediate.as_ref()
+    }
+
     /// The encoded RCAC.
     pub fn rcac(&self) -> Vec<u8> {
         self.root.encoded()

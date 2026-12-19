@@ -269,3 +269,40 @@ pub fn version_matches_compliance(v: &ModelVersion, c: &Compliance) -> bool {
         && v.software_version_string == c.software_version_string
         && v.cd_version_number == c.cd_version_number
 }
+
+/// A product of a Certification Declaration whose DeviceModel record
+/// names another primary device type than the declaration does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceTypeMismatch {
+    /// The Product ID.
+    pub product_id: u16,
+    /// The declaration's device_type_id.
+    pub declared: u32,
+    /// The ledger's DeviceTypeID for the product.
+    pub ledger: u32,
+}
+
+/// Compares a Certification Declaration's device_type_id with the
+/// DeviceModel records of each Vendor ID and Product ID it covers (6.3.1).
+/// The two are expected to agree; a difference is something to note, not
+/// a reason to refuse the device. Products without a usable record are
+/// passed over.
+pub fn cd_device_type_mismatches<L: Ledger>(
+    cd: &CertificationElements,
+    ledger: &mut L,
+) -> Result<Vec<DeviceTypeMismatch>, L::Error> {
+    let mut out = Vec::new();
+    for &pid in &cd.product_ids {
+        let Some(m) = ledger.model(cd.vendor_id, pid)? else {
+            continue;
+        };
+        if m.validate(cd.vendor_id, pid).is_ok() && m.device_type_id != cd.device_type_id {
+            out.push(DeviceTypeMismatch {
+                product_id: pid,
+                declared: cd.device_type_id,
+                ledger: m.device_type_id,
+            });
+        }
+    }
+    Ok(out)
+}

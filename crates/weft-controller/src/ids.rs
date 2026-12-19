@@ -57,6 +57,9 @@ pub mod general_commissioning {
 pub mod network_commissioning {
     pub const ID: u32 = 0x0031;
     pub const NETWORKS: u32 = 0x0001;
+    pub const SCAN_MAX_TIME_SECONDS: u32 = 0x0002;
+    pub const CONNECT_MAX_TIME_SECONDS: u32 = 0x0003;
+    pub const SCAN_NETWORKS: u32 = 0x00;
     pub const FEATURE_WIFI: u32 = 1 << 0;
     pub const FEATURE_THREAD: u32 = 1 << 1;
     pub const FEATURE_ETHERNET: u32 = 1 << 2;
@@ -89,8 +92,10 @@ pub mod operational_credentials {
     pub const CSR_REQUEST: u32 = 0x04;
     pub const CSR_RESPONSE: u32 = 0x05;
     pub const ADD_NOC: u32 = 0x06;
+    pub const UPDATE_NOC: u32 = 0x07;
     pub const NOC_RESPONSE: u32 = 0x08;
     pub const UPDATE_FABRIC_LABEL: u32 = 0x09;
+    pub const REMOVE_FABRIC: u32 = 0x0A;
     pub const ADD_TRUSTED_ROOT_CERTIFICATE: u32 = 0x0B;
     pub const SIGN_VID_VERIFICATION_REQUEST: u32 = 0x0D;
     pub const SIGN_VID_VERIFICATION_RESPONSE: u32 = 0x0E;

@@ -520,10 +520,18 @@ impl Commissioner {
         r: Request,
         now: Instant,
     ) -> Option<Interaction> {
+        // A scan or connection asked of the commissionee under way gets
+        // the time its interface may take (Core 11.9.7.1, 11.9.7.8).
+        let least = self
+            .job
+            .as_ref()
+            .filter(|j| j.pase == Some(session) || j.case == Some(session))
+            .and_then(|j| j.flow.response_wait(&r))
+            .unwrap_or_default();
         let i = self.send(session, r, now)?;
         self.pending.push(Pending {
             interaction: i,
-            deadline: now + self.response_wait,
+            deadline: now + self.response_wait.max(least),
             app: true,
             resend: None,
         });
@@ -676,13 +684,14 @@ impl Commissioner {
                         Channel::Case => job.case,
                     };
                     let armed = job.flow.fail_safe_armed();
+                    let least = job.flow.response_wait(&r).unwrap_or_default();
                     let i = session.and_then(|s| self.send(s, r.clone(), now));
                     match (i, wait) {
                         (None, _) => input = Input::Reply(Reply::Failed(None)),
                         (Some(_), false) => input = Input::Reply(Reply::Invoke(None)),
                         (Some(i), true) => {
                             let w = if armed {
-                                self.response_wait.max(MIN_RESPONSE_WAIT)
+                                self.response_wait.max(MIN_RESPONSE_WAIT).max(least)
                             } else {
                                 self.response_wait
                             };

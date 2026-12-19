@@ -30,6 +30,10 @@ pub mod wildcard_flags {
     pub const SKIP_DIAGNOSTICS_CLUSTERS: u32 = 1 << 8;
 }
 
+/// The WildcardFilterConfigurationVersion that stands for the server's
+/// current ConfigurationVersion (8.9.2.4).
+pub const CURRENT_CONFIGURATION: u32 = 0xFFFF_FFFF;
+
 /// AttributePathIB (10.6.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AttributePath {
@@ -49,7 +53,9 @@ pub struct AttributePath {
     pub list_append: bool,
     /// WildcardPathFlags (8.9.2.3); `None` is all flags unset.
     pub wildcard_path_flags: Option<u32>,
-    /// WildcardFilterConfigurationVersion (8.9.2.4).
+    /// WildcardFilterConfigurationVersion (8.9.2.4): the ConfigurationVersion
+    /// the flags were chosen against. `None` is the server's current one,
+    /// and is sent as [`CURRENT_CONFIGURATION`] whenever flags are.
     pub wildcard_filter_configuration_version: Option<u32>,
 }
 
@@ -103,11 +109,16 @@ impl AttributePath {
         // A zero WildcardPathFlags SHOULD be omitted (CORE-8.9.2.3-002),
         // and a WildcardFilterConfigurationVersion SHOULD only go with
         // flags (CORE-8.9.2.4-002): without them it filters nothing.
+        // Flags always carry a version (CORE-8.9.2.3-003): the one the
+        // caller filtered against, or else the value that stands for the
+        // server's current ConfigurationVersion, which is what an absent
+        // field would have meant.
         if let Some(f) = self.wildcard_path_flags.filter(|f| *f != 0) {
             w.unsigned(ctx(6), f.into())?;
-            if let Some(v) = self.wildcard_filter_configuration_version {
-                w.unsigned(ctx(7), v.into())?;
-            }
+            let v = self
+                .wildcard_filter_configuration_version
+                .unwrap_or(CURRENT_CONFIGURATION);
+            w.unsigned(ctx(7), v.into())?;
         }
         w.end_container()
     }
@@ -140,9 +151,11 @@ impl AttributePath {
             wildcard_path_flags: f
                 .uint(6, U32, "AttributePathIB.WildcardPathFlags")?
                 .map(|v| v as u32),
+            // The all-ones value means the same as no value (8.9.2.4).
             wildcard_filter_configuration_version: f
                 .uint(7, U32, "AttributePathIB.WildcardFilterConfigurationVersion")?
-                .map(|v| v as u32),
+                .map(|v| v as u32)
+                .filter(|v| *v != CURRENT_CONFIGURATION),
         })
     }
 }

@@ -128,7 +128,7 @@ pub(super) struct Ota {
     /// The version the platform is fetching itself.
     fetching: Option<u32>,
     /// Client events of interactions the OTA work did not start.
-    other: Vec<ClientEvent>,
+    pub(super) other: Vec<ClientEvent>,
     /// Requests for the platform made before it was set.
     waiting: Vec<Request>,
     announcements: VecDeque<Announce>,
@@ -353,6 +353,7 @@ impl<St: Store> Node<St> {
     pub fn take_client_events(&mut self) -> Vec<ClientEvent> {
         let mut out = std::mem::take(&mut self.ota.other);
         out.extend(self.engine.client.take_events());
+        self.pump_peer_invokes(&mut out);
         out
     }
 

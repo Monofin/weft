@@ -238,6 +238,9 @@ pub enum Action {
     /// The fail-safe expired, or counted as expired: commands that wait
     /// within it end (App 10.3.6.4).
     FailSafeExpired,
+    /// CommissioningComplete committed the fail-safe context: what was
+    /// tentative within it stays (Core 11.9.8.3).
+    FailSafeCommitted,
 }
 
 /// Cluster and attribute IDs the core reports changes of.
@@ -1072,6 +1075,7 @@ impl NodeCore {
         }
         // Commit: the context goes without cleanup (1).
         self.failsafe = None;
+        self.actions.push(Action::FailSafeCommitted);
         self.csr = None;
         if let Some(j) = &mut self.joint_fabric {
             let fabrics = &self.fabrics;

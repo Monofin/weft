@@ -59,6 +59,8 @@ struct Peer {
     instructions: Option<Instructions>,
     buffered: VecDeque<Command>,
     subscribed: bool,
+    /// The new key of a refresh under way, until the ICD accepts it.
+    refreshing: Option<[u8; 16]>,
 }
 
 /// How the user wakes the ICD, as it describes it (9.16.6.7, 9.16.6.8).
@@ -160,7 +162,8 @@ pub struct CheckedIn {
     /// The ICD is active: a session started now uses the active interval
     /// for MRP (CORE-9.15.2.5-006).
     pub active: bool,
-    /// Half the key's counter space is used: register a new key.
+    /// Half the key's counter space is used and no refresh is under way
+    /// yet: register a new key with [`IcdClient::refresh`].
     pub refresh_key: bool,
 }
 
@@ -226,13 +229,7 @@ impl IcdClient {
         if self.peers.contains_key(&icd) {
             return Err(IcdError::AlreadyRegistered);
         }
-        let key = loop {
-            let mut k = [0u8; 16];
-            drbg.generate(&mut k, &[]);
-            if self.keys.insert(k) {
-                break k;
-            }
-        };
+        let key = self.fresh_key(drbg);
         let who = self.who();
         let f = vec![
             (0, Value::Unsigned(who.check_in_node)),
@@ -250,6 +247,7 @@ impl IcdClient {
                 instructions: None,
                 buffered: VecDeque::new(),
                 subscribed: false,
+                refreshing: None,
             },
         );
         Ok(command(
@@ -264,32 +262,58 @@ impl IcdClient {
     /// RegisterClient again with a new key, when the old one has used
     /// half its counter space. A client without Administer proves itself
     /// with the old key; an Administrator gives no VerificationKey
-    /// (CORE-9.16.7.1-008).
+    /// (CORE-9.16.7.1-008). The old key stays in use, for Check-In
+    /// messages sent meanwhile, until [`Self::registered`] takes the
+    /// ICD's answer; [`Self::refresh_failed`] gives the attempt up.
     pub fn refresh(&mut self, drbg: &mut Drbg, icd: u64) -> Result<Command, IcdError> {
-        let p = self.peers.remove(&icd).ok_or(IcdError::Unknown)?;
-        self.keys.remove(&p.key);
-        let lit = p.lit;
-        let mut c = match self.register(drbg, icd, lit) {
-            Ok(c) => c,
-            Err(e) => {
-                self.peers.insert(icd, p);
-                return Err(e);
+        if !self.peers.contains_key(&icd) {
+            return Err(IcdError::Unknown);
+        }
+        let fresh = self.fresh_key(drbg);
+        let administrator = self.administrator;
+        let p = self.peers.get_mut(&icd).ok_or(IcdError::Unknown)?;
+        if let Some(stale) = p.refreshing.replace(fresh) {
+            self.keys.remove(&stale);
+        }
+        let mut f = vec![
+            (0, Value::Unsigned(p.registration.check_in_node)),
+            (1, Value::Unsigned(p.registration.subject)),
+            (2, Value::Bytes(fresh.to_vec())),
+        ];
+        if !administrator {
+            f.push((3, Value::Bytes(p.key.to_vec())));
+        }
+        f.push((4, Value::Unsigned(p.registration.client_type.into())));
+        Ok(command(
+            0,
+            ID,
+            cmd::REGISTER_CLIENT,
+            fields(f),
+            Some(cmd::REGISTER_CLIENT_RESPONSE),
+        ))
+    }
+
+    /// Whether a key refresh with `icd` is under way.
+    pub fn refreshing(&self, icd: u64) -> bool {
+        self.peers.get(&icd).is_some_and(|p| p.refreshing.is_some())
+    }
+
+    /// The refresh with `icd` failed: the old key stays, and the next
+    /// Check-In message that calls for a refresh asks for one again.
+    pub fn refresh_failed(&mut self, icd: u64) {
+        if let Some(k) = self.peers.get_mut(&icd).and_then(|p| p.refreshing.take()) {
+            self.keys.remove(&k);
+        }
+    }
+
+    fn fresh_key(&mut self, drbg: &mut Drbg) -> [u8; 16] {
+        loop {
+            let mut k = [0u8; 16];
+            drbg.generate(&mut k, &[]);
+            if self.keys.insert(k) {
+                return k;
             }
-        };
-        if let Some(n) = self.peers.get_mut(&icd) {
-            n.instructions = p.instructions;
-            n.buffered = p.buffered;
-            n.subscribed = p.subscribed;
         }
-        if !self.administrator
-            && let Some(Value::Structure(f)) = &mut c.data.fields
-        {
-            f.push(weft_tlv::Element::new(
-                weft_tlv::Tag::Context(3),
-                Value::Bytes(p.key.to_vec()),
-            ));
-        }
-        Ok(c)
     }
 
     /// The key registered with `icd`.
@@ -298,11 +322,15 @@ impl IcdClient {
     }
 
     /// RegisterClientResponse: the ICDCounter the Check-In counter starts
-    /// from.
+    /// from. After a refresh, the new key takes over from the old one.
     pub fn registered(&mut self, icd: u64, response: &Value) -> Result<(), IcdError> {
         let p = self.peers.get_mut(&icd).ok_or(IcdError::Unknown)?;
         let c = field_u64(response, 0).and_then(|v| u32::try_from(v).ok());
         p.counter = ClientCounter::new(c.ok_or(IcdError::Unknown)?);
+        if let Some(k) = p.refreshing.take() {
+            let old = std::mem::replace(&mut p.key, k);
+            self.keys.remove(&old);
+        }
         Ok(())
     }
 
@@ -313,6 +341,9 @@ impl IcdClient {
     pub fn unregister(&mut self, icd: u64) -> Result<Command, IcdError> {
         let p = self.peers.remove(&icd).ok_or(IcdError::Unknown)?;
         self.keys.remove(&p.key);
+        if let Some(k) = p.refreshing {
+            self.keys.remove(&k);
+        }
         let mut f = vec![(0, Value::Unsigned(p.registration.check_in_node))];
         if !self.administrator {
             f.push((1, Value::Bytes(p.key.to_vec())));
@@ -415,7 +446,9 @@ impl IcdClient {
             send: p.buffered.drain(..).collect(),
             subscribe,
             active: true,
-            refresh_key: acc.refresh,
+            // One refresh at a time for a key: none is asked for while
+            // one is already under way with this ICD.
+            refresh_key: acc.refresh && p.refreshing.is_none(),
         })
     }
 }

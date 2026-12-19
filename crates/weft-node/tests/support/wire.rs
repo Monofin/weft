@@ -170,7 +170,11 @@ impl Admin {
             },
             local_node: None,
             peer_node: (i.establishment == Establishment::Case).then_some(i.peer_node_id),
-            large_transport: false,
+            // Large Message commands come only over TCP.
+            large_transport: matches!(
+                self.sm.message_layer().session_link(session),
+                Some(weft_message::layer::Link::Tcp(_))
+            ),
             group: None,
             context: Some(SessionContext {
                 id: session.id(),

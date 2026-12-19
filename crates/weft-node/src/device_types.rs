@@ -1936,6 +1936,15 @@ pub enum Violation {
         /// The device type it needs.
         needs: u32,
     },
+    /// A cluster that, off the root node, is only on an endpoint of a
+    /// given device type: Network Commissioning on a Secondary Network
+    /// Interface (Core 11.9.8.1).
+    ClusterNeedsDeviceType {
+        /// Cluster ID.
+        cluster: u32,
+        /// The device type the endpoint is to list.
+        device_type: u32,
+    },
     /// Not exactly the number of tags of a standard namespace the device
     /// type requires: one to name what it is, or none (DEV 8.5.6, 8.6.4).
     NamespaceTags {
@@ -2417,6 +2426,19 @@ pub fn check(
             device_type: DOOR_LOCK.id,
             cluster: ACCESS_CONTROL,
             name: "Extension",
+        });
+    }
+    // Core 11.9.8.1: an interface besides the primary one is on an
+    // endpoint that is a Secondary Network Interface.
+    let lists = |id: u32| e.device_types.iter().any(|&(t, _)| t == id);
+    if number != 0
+        && !lists(ROOT_NODE.id)
+        && e.clusters.contains_key(&0x0031)
+        && !lists(SECONDARY_NETWORK_INTERFACE.id)
+    {
+        out.push(Violation::ClusterNeedsDeviceType {
+            cluster: 0x0031,
+            device_type: SECONDARY_NETWORK_INTERFACE.id,
         });
     }
     check_closure(model, e, &mut out);

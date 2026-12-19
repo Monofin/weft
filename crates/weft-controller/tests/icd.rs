@@ -216,8 +216,9 @@ fn refresh_proves_the_old_key_only_without_administer() {
     let old = admin.key(NODE).unwrap();
     let again = admin.refresh(&mut d, NODE).unwrap();
     assert!(field(again.data.fields.as_ref().unwrap(), 3).is_none());
+    let resp = response_of(&invoke(&mut w, a, c, again)).unwrap();
+    admin.registered(NODE, &resp).unwrap();
     assert_ne!(admin.key(NODE).unwrap(), old);
-    assert!(response_of(&invoke(&mut w, a, c, again)).is_some());
 
     let mut user = IcdClient::new(0x4242, false, false, None);
     user.register(&mut d, NODE, true).unwrap();

@@ -57,6 +57,11 @@ fn setup(d: Device, name: &str) -> T {
         ..Default::default()
     };
     e.clusters.extend(clusters);
+    // Network Commissioning off the root is on a Secondary Network
+    // Interface (Core 11.9.8.1).
+    if e.clusters.contains_key(&network_commissioning::ID) {
+        e.device_types.push((0x0019, 1));
+    }
     let now = w.now;
     let n = w
         .node
@@ -1148,6 +1153,9 @@ fn cases() -> Vec<Case> {
                     })
             },
         ),
+        (&["NetworkCommissioning"], || {
+            Device::new().with_network_commissioning(network_commissioning::Config::thread(0x0F, 4))
+        }),
         (&["Valve"], || {
             Device::new().with_valve(valve::Config::with_level(1))
         }),

@@ -176,6 +176,59 @@ pub fn verify(
         VidError::BadSignature => VidFailure::Signature,
         e => VidFailure::Statement(e),
     })?;
+    check_fabric(
+        candidate,
+        ledger_records,
+        time,
+        response.fabric_binding_version,
+    )
+}
+
+/// Steps 11 to 13 of 6.4.10.1 on a fabric entry the caller holds itself,
+/// with no node to sign a challenge: a managed device checking the Vendor
+/// ID of the fabric that asks it to review restrictions (9.10.8.1), from
+/// its own fabric table and the ledger's operational trust anchor records
+/// under that Vendor ID. A statement is checked under fabric binding
+/// version 1, the only one there is.
+pub fn verify_own_fabric(
+    candidate: &Candidate<'_>,
+    ledger_records: &[NocCertRecord],
+    time: ChainTime,
+) -> Result<Verified, VidFailure> {
+    check_fabric(
+        candidate,
+        ledger_records,
+        time,
+        weft_cert::vid::FABRIC_BINDING_VERSION_1,
+    )
+}
+
+/// A node's own fabric table entry as a [`Candidate`].
+pub fn own_candidate(f: &weft_node::fabric::Fabric) -> Candidate<'_> {
+    Candidate {
+        fabric_index: f.index,
+        root_public_key: &f.root_public_key,
+        fabric_id: f.fabric_id,
+        vendor_id: f.vendor_id,
+        statement: f.vid_statement.as_ref().map(|s| &s[..]),
+        noc: &f.noc,
+        icac: f.icac.as_deref(),
+        vvsc: f.vvsc.as_deref(),
+        rcac: &f.rcac,
+    }
+}
+
+fn check_fabric(
+    candidate: &Candidate<'_>,
+    ledger_records: &[NocCertRecord],
+    time: ChainTime,
+    binding_version: u8,
+) -> Result<Verified, VidFailure> {
+    let fabric = FabricReference {
+        root_public_key: candidate.root_public_key,
+        fabric_id: candidate.fabric_id,
+        vendor_id: candidate.vendor_id,
+    };
     // Step 11.
     verify_noc_chain_at(candidate.noc, candidate.icac, candidate.rcac, time)
         .map_err(VidFailure::Chain)?;
@@ -218,7 +271,7 @@ pub fn verify(
                 return Err(VidFailure::SignerPath);
             }
             let key = c.key().ok_or(VidFailure::NoSigner)?;
-            st.verify(response.fabric_binding_version, &fabric, &signer_skid, &key)
+            st.verify(binding_version, &fabric, &signer_skid, &key)
                 .map_err(|_| VidFailure::StatementSignature)?;
         }
         None => {

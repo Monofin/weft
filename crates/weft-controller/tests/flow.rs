@@ -289,10 +289,12 @@ fn a_case_failure_undoes_the_joined_network_before_configuring_it_again() {
         .map(|x| (x.channel, x.endpoint, x.cluster, x.command))
         .collect();
     assert_eq!(
-        after[..3],
+        after[..4],
         [
             (Channel::Pase, 0, nc::ID, nc::REMOVE_NETWORK),
             (Channel::Pase, 0, nc::ID, nc::ADD_OR_UPDATE_WIFI_NETWORK),
+            // The fail-safe is re-armed before each ConnectNetwork.
+            (Channel::Pase, 0, gc::ID, gc::ARM_FAIL_SAFE),
             (Channel::Pase, 0, nc::ID, nc::CONNECT_NETWORK),
         ]
     );
