@@ -388,6 +388,20 @@ pub fn descriptor(fb: &Fabric) -> Value {
     Value::Structure(m)
 }
 
+/// The NOCResponse to `command`; a refusal is logged with its reason, as
+/// the administrator alone hears it otherwise.
+fn noc_answer(
+    command: &str,
+    r: Result<(NocStatus, Option<u8>), crate::core::Refused>,
+) -> Result<(NocStatus, Option<u8>), crate::core::Refused> {
+    match &r {
+        Ok((s, _)) if *s != NocStatus::Ok => log::warn!("{command} answered {s:?}"),
+        Err(e) => log::warn!("{command} refused: {e:?}"),
+        _ => {}
+    }
+    r
+}
+
 fn noc_response(status: NocStatus, index: Option<u8>) -> Invoked {
     let mut m = vec![ctxt(0, Value::Unsigned(status as u64))];
     if let Some(i) = index {
@@ -467,13 +481,16 @@ impl ClusterServer for OperationalCredentials {
             }
             cmd::ADD_NOC => {
                 let ipk: [u8; 16] = b(2).and_then(|k| k.try_into().ok()).unwrap_or([0; 16]);
-                match c.add_noc(
-                    &x,
-                    b(0).unwrap_or(&[]),
-                    b(1),
-                    ipk,
-                    fields::uint(fv, 3).unwrap_or(0),
-                    fields::uint(fv, 4).unwrap_or(0) as u16,
+                match noc_answer(
+                    "AddNOC",
+                    c.add_noc(
+                        &x,
+                        b(0).unwrap_or(&[]),
+                        b(1),
+                        ipk,
+                        fields::uint(fv, 3).unwrap_or(0),
+                        fields::uint(fv, 4).unwrap_or(0) as u16,
+                    ),
                 ) {
                     Ok((s, i)) => {
                         // CORE-9.10.9.1-001: the invoking Administrator
@@ -492,10 +509,12 @@ impl ClusterServer for OperationalCredentials {
                     Err(e) => Invoked::Status(refused(e)),
                 }
             }
-            cmd::UPDATE_NOC => match c.update_noc(&x, b(0).unwrap_or(&[]), b(1)) {
-                Ok((s, i)) => noc_response(s, i),
-                Err(e) => Invoked::Status(refused(e)),
-            },
+            cmd::UPDATE_NOC => {
+                match noc_answer("UpdateNOC", c.update_noc(&x, b(0).unwrap_or(&[]), b(1))) {
+                    Ok((s, i)) => noc_response(s, i),
+                    Err(e) => Invoked::Status(refused(e)),
+                }
+            }
             cmd::UPDATE_FABRIC_LABEL => {
                 let (s, i) = c.update_fabric_label(&x, fields::string(fv, 0).unwrap_or(""));
                 noc_response(s, i)

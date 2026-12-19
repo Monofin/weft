@@ -27,3 +27,4 @@ signal-hook = "0.3"
 nix = { version = "0.32", default-features = false, features = ["socket", "uio", "net"] }
 socket2 = { version = "0.6", features = ["all"] }
 zeroize = "1"
+log = "0.4"

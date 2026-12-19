@@ -1369,7 +1369,11 @@ impl NodeCore {
     ) -> Result<weft_cert::NodeIdentity, NocStatus> {
         let id = match verify_noc_chain_at(noc, icac, rcac, self.chain_time()) {
             Ok(id) => id,
-            Err(_) => {
+            Err(e) => {
+                log::warn!(
+                    "NOC chain refused ({} ICAC): {e:?}",
+                    if icac.is_some() { "with" } else { "without" }
+                );
                 // Step 3: a Node ID outside the operational range is
                 // InvalidNodeOpId, after step 2's key check; every other
                 // failure InvalidNOC. Such a NOC breaks the DN rules, so
@@ -1405,6 +1409,7 @@ impl NodeCore {
         admin_subject: u64,
         admin_vendor: u16,
     ) -> Result<(NocStatus, Option<u8>), Refused> {
+        let icac = present(icac);
         // A field constraint, checked before the effect on receipt.
         if !admin_vendor_allowed(admin_vendor) {
             return Err(Refused::ConstraintError);
@@ -1528,6 +1533,7 @@ impl NodeCore {
         noc: &[u8],
         icac: Option<&[u8]>,
     ) -> Result<(NocStatus, Option<u8>), Refused> {
+        let icac = present(icac);
         let Some(f) = &self.failsafe else {
             return Err(Refused::FailsafeRequired);
         };
@@ -2128,4 +2134,12 @@ fn raw_noc(noc: &[u8]) -> RawNoc {
 /// Standard, not a vendor; Table 1 allocates nothing above 0xFFF4.
 pub fn admin_vendor_allowed(v: u16) -> bool {
     (0x0001..=0xFFF4).contains(&v)
+}
+
+/// An ICACValue that carries a certificate. A zero-length one is taken
+/// as absent: 11.18.6 says only that the field is optional, and Apple's
+/// commissioner sends it empty for a chain without an ICAC
+/// (the development notes).
+fn present(icac: Option<&[u8]>) -> Option<&[u8]> {
+    icac.filter(|c| !c.is_empty())
 }
