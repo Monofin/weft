@@ -661,3 +661,126 @@ fn an_added_endpoint_joins_wildcard_subscriptions() {
     let m: ReportData = fx.net.only();
     assert_eq!(m.event_reports.len(), 1);
 }
+
+// With recording on, each subscription that becomes active or ends is
+// kept with its session and subscriber, and why it ended.
+// req: CORE-8.5-014, CORE-8.5-015
+#[test]
+fn subscription_changes_are_recorded_with_their_reason() {
+    use weft_im::engine::{SubscriptionChange, SubscriptionChangeKind, SubscriptionEndReason};
+    let mut fx = Fx::new();
+    fx.n.record_subscription_changes(true);
+    let peer = case(OPERATOR, 1);
+    let r = sub(
+        vec![AttributePath::new(1, PROBE, attr::LIMIT)],
+        vec![],
+        0,
+        60,
+    );
+    let (id, _) = establish(&mut fx, 1, &peer, &r);
+    let change = |id, kind| SubscriptionChange {
+        id,
+        session: 1u8,
+        fabric_index: 1,
+        peer_node: Some(OPERATOR),
+        kind,
+    };
+    assert_eq!(
+        fx.n.take_subscription_changes(),
+        vec![change(
+            id,
+            SubscriptionChangeKind::Active { max_interval: 60 }
+        )]
+    );
+    set(&mut fx, 1, attr::LIMIT, Value::Unsigned(1));
+    tick(&mut fx, Duration::from_secs(1));
+    let _: ReportData = fx.net.only();
+    let ex = fx.net.opened.last().unwrap().1;
+    fx.send(
+        ex,
+        &peer,
+        &StatusResponse {
+            status: Status::INVALID_SUBSCRIPTION,
+        },
+    );
+    let _ = fx.net.take();
+    assert_eq!(
+        fx.n.take_subscription_changes(),
+        vec![change(
+            id,
+            SubscriptionChangeKind::Ended {
+                reason: SubscriptionEndReason::SubscriberStatus(Status::INVALID_SUBSCRIPTION),
+                primed: true,
+            }
+        )]
+    );
+    // A report the message layer gives up on.
+    let (id, _) = establish(&mut fx, 2, &peer, &r);
+    let _ = fx.n.take_subscription_changes();
+    set(&mut fx, 1, attr::LIMIT, Value::Unsigned(2));
+    tick(&mut fx, Duration::from_secs(1));
+    let _: ReportData = fx.net.only();
+    let ex = fx.net.opened.last().unwrap().1;
+    fx.n.exchange_failed(&mut fx.net, ex);
+    assert_eq!(
+        fx.n.take_subscription_changes(),
+        vec![change(
+            id,
+            SubscriptionChangeKind::Ended {
+                reason: SubscriptionEndReason::ReportFailed,
+                primed: true,
+            }
+        )]
+    );
+}
+
+// A report the subscriber leaves unacknowledged on one session, when it
+// has moved to another, goes again there: the subscription is moved, not
+// ended, and the next report re-synchronizes it with all its data.
+// req: CORE-8.5-015
+#[test]
+fn an_unacknowledged_report_follows_the_subscriber_to_its_new_session() {
+    use weft_im::engine::{SubscriptionChangeKind, SubscriptionEndReason};
+    let mut fx = Fx::new();
+    fx.n.record_subscription_changes(true);
+    let peer = case(OPERATOR, 1);
+    let r = sub(
+        vec![
+            AttributePath::new(1, PROBE, attr::LIMIT),
+            AttributePath::new(1, PROBE, attr::LEVEL),
+        ],
+        vec![],
+        0,
+        60,
+    );
+    let (id, _) = establish(&mut fx, 1, &peer, &r);
+    let _ = fx.n.take_subscription_changes();
+    set(&mut fx, 1, attr::LIMIT, Value::Unsigned(1));
+    tick(&mut fx, Duration::from_secs(1));
+    let _: ReportData = fx.net.only();
+    let ex = fx.net.opened.last().unwrap().1;
+    fx.net.moved.insert(1, 2);
+    assert_eq!(fx.n.exchange_failed(&mut fx.net, ex), 0);
+    assert_eq!(fx.n.subscriptions().len(), 1);
+    let changes = fx.n.take_subscription_changes();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session, 2);
+    assert_eq!(changes[0].kind, SubscriptionChangeKind::Moved { from: 1 });
+    tick(&mut fx, Duration::from_secs(1));
+    let m: ReportData = fx.net.only();
+    assert_eq!(fx.net.opened.last().unwrap().0, 2);
+    assert_eq!(m.subscription_id, Some(id));
+    let mut got: Vec<u32> = values(&m).iter().map(|v| v.2).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![attr::LEVEL, attr::LIMIT]);
+    // With nowhere to go, a failed report ends it.
+    let ex = fx.net.opened.last().unwrap().1;
+    assert_eq!(fx.n.exchange_failed(&mut fx.net, ex), 1);
+    assert!(matches!(
+        fx.n.take_subscription_changes()[0].kind,
+        SubscriptionChangeKind::Ended {
+            reason: SubscriptionEndReason::ReportFailed,
+            ..
+        }
+    ));
+}

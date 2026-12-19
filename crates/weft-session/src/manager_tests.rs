@@ -404,12 +404,14 @@ fn close_session_both_ways() {
         net.events(1),
         [SessionEvent::SessionClosed {
             session: b,
-            by_peer: false
+            by_peer: false,
+            reason: CloseReason::Local,
         }]
     );
     assert!(net.events(0).contains(&SessionEvent::SessionClosed {
         session: a,
-        by_peer: true
+        by_peer: true,
+        reason: CloseReason::ByPeer,
     }));
     assert_eq!(net.nodes[0].secure_session_count(), 0);
     assert!(net.nodes[0].layer().new_exchange(a).is_err());
@@ -429,7 +431,8 @@ fn evicts_least_recently_used() {
     assert!(net.events(1).is_empty());
     assert!(net.events(0).contains(&SessionEvent::SessionClosed {
         session: a0,
-        by_peer: true
+        by_peer: true,
+        reason: CloseReason::ByPeer,
     }));
     assert_eq!(net.nodes[1].establishment(b2), Some(Establishment::Pase));
 }
@@ -918,7 +921,8 @@ fn case_evicts_least_recently_used() {
     let e1 = net.events(1);
     assert!(e1.contains(&SessionEvent::SessionClosed {
         session: b0,
-        by_peer: false
+        by_peer: false,
+        reason: CloseReason::Evicted,
     }));
     assert_eq!(net.nodes[1].secure_session_count(), 1);
     assert!(

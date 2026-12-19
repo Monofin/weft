@@ -55,6 +55,14 @@ pub trait Transport<X, S> {
     fn close(&mut self, exchange: X);
     /// The largest IM payload a message on this exchange can carry.
     fn max_payload(&self, exchange: X) -> usize;
+    /// The session to carry a subscription's next Report transaction to
+    /// the subscriber whose subscription was made on, or last reported
+    /// on, `session`. 8.5 leaves the choice to the publisher; a
+    /// subscriber may have moved to a newer session with this node. The
+    /// default keeps `session`.
+    fn preferred_session(&self, session: S) -> S {
+        session
+    }
 }
 
 /// A concrete path a group Invoke expanded to, whose cluster and command
@@ -175,6 +183,67 @@ pub enum Notice {
     },
 }
 
+/// Why a subscription ended on the publisher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubscriptionEndReason {
+    /// A report, or the SubscribeResponse, could not be delivered: the
+    /// message layer gave up or could not send (CORE-8.5-015).
+    ReportFailed,
+    /// The subscriber answered a report with this status, such as
+    /// INVALID_SUBSCRIPTION (CORE-8.5-014).
+    SubscriberStatus(Status),
+    /// The subscriber answered a report with something other than a
+    /// StatusResponse (CORE-8.2.5.3-002).
+    InvalidResponse,
+    /// The session it reported on closed.
+    SessionClosed,
+    /// The same subscriber subscribed again with KeepSubscriptions false
+    /// (CORE-8.5.2.3-001).
+    Replaced,
+}
+
+/// A subscription became active or ended, with its subscriber; see
+/// [`Engine::record_subscription_changes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionChange<S> {
+    /// The SubscriptionId.
+    pub id: u32,
+    /// The session it was made on, which its reports use.
+    pub session: S,
+    /// The subscriber's fabric.
+    pub fabric_index: u8,
+    /// The subscriber's Node ID, for a CASE session.
+    pub peer_node: Option<u64>,
+    /// What happened.
+    pub kind: SubscriptionChangeKind<S>,
+}
+
+/// What happened to a subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubscriptionChangeKind<S> {
+    /// Primed and active, with the negotiated MaxInterval in seconds.
+    Active {
+        /// MaxInterval.
+        max_interval: u16,
+    },
+    /// Moved from `from`, which closed or on which a report failed, to
+    /// the subscriber's session in [`SubscriptionChange::session`]; the
+    /// next report re-synchronizes it with all its data (CORE-8.5-015).
+    Moved {
+        /// The session it reported on before.
+        from: S,
+    },
+    /// Ended; `primed` is whether it had become active.
+    Ended {
+        /// Why.
+        reason: SubscriptionEndReason,
+        /// Whether it had become active.
+        primed: bool,
+    },
+}
+
 /// The Basic Information cluster and its ConfigurationVersion attribute
 /// (11.1), which the engine keeps as [`DataModel::configuration_version`].
 const BASIC_INFORMATION: u32 = 0x0028;
@@ -274,6 +343,9 @@ struct Subscription<X, S> {
     dirty: BTreeSet<(u16, u32, u32)>,
     urgent: bool,
     next_event: u64,
+    /// The first event number the report in flight carries: the next
+    /// report starts there again if this one has to be sent again.
+    in_flight_events: u64,
     in_flight: Option<X>,
     /// The priming exchange while priming.
     priming: Option<X>,
@@ -302,6 +374,8 @@ pub struct Engine<X: Handle, S: Handle> {
     group_invokes: Vec<GroupInvoke>,
     next_ticket: u32,
     deferred: BTreeMap<u32, X>,
+    /// Subscription changes kept for the caller, when it asked for them.
+    subscription_changes: Option<Vec<SubscriptionChange<S>>>,
 }
 
 fn missing_status(m: Missing, element: Status) -> Status {
@@ -356,6 +430,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             group_invokes: Vec::new(),
             next_ticket: 1,
             deferred: BTreeMap::new(),
+            subscription_changes: None,
         }
     }
 
@@ -427,7 +502,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let Ok(msg) = msg else {
             // CORE-8.2.5.3-002: an invalid action ends the interaction.
             if let Some(p) = pending {
-                self.abandon(p);
+                self.abandon(p, SubscriptionEndReason::InvalidResponse);
             }
             self.fail(t, exchange, peer, Status::INVALID_ACTION);
             return;
@@ -530,7 +605,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             }
             (Some(p), _) => {
                 // CORE-8.2.5.3-002: not expected here.
-                self.abandon(p);
+                self.abandon(p, SubscriptionEndReason::InvalidResponse);
                 self.fail(t, exchange, peer, Status::INVALID_ACTION);
             }
             (None, _) => self.fail(t, exchange, peer, Status::INVALID_ACTION),
@@ -547,8 +622,26 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             return 0;
         }
         let before = self.subscriptions.len();
+        // A report the subscriber did not acknowledge on one session goes
+        // again, re-synchronized, on a session it has moved to
+        // (CORE-8.5-015); otherwise the subscription ends.
+        if let Some(Pending::Report {
+            kind: ReportKind::Subscription(id),
+            ..
+        }) = self.exchanges.get(&exchange)
+        {
+            let id = *id;
+            if let Some(s) = self.subscriptions.get(&id) {
+                let to = t.preferred_session(s.session);
+                if to != s.session {
+                    self.rehome(id, to);
+                    t.close(exchange);
+                    return 0;
+                }
+            }
+        }
         if let Some(p) = self.exchanges.remove(&exchange) {
-            self.abandon(p);
+            self.abandon(p, SubscriptionEndReason::ReportFailed);
         }
         // A report transaction that failed ends its subscription: the
         // publisher MAY terminate rather than re-synchronize
@@ -560,14 +653,60 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             .map(|(i, _)| *i)
             .collect();
         for id in ids {
-            self.end_subscription(id);
+            self.end_subscription(id, SubscriptionEndReason::ReportFailed);
         }
         t.close(exchange);
         before - self.subscriptions.len()
     }
 
-    /// A session ended: its exchanges and subscriptions end with it
-    /// (CORE-8.5-016).
+    /// Moves the active subscriptions on `from` to `to`, another session
+    /// with the same subscriber, as when `from` is closing: the
+    /// subscription belongs to the subscriber, not to a session (8.5,
+    /// 8.5.2.3). A report in flight on `from` is dropped and the next one
+    /// re-synchronizes the subscription with all its data (CORE-8.5-015).
+    /// Subscriptions still priming stay, to end with `from`.
+    pub fn move_subscriptions(&mut self, from: S, to: S) {
+        let ids: Vec<u32> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, s)| s.session == from && s.active)
+            .map(|(i, _)| *i)
+            .collect();
+        for id in ids {
+            self.rehome(id, to);
+        }
+    }
+
+    /// Points a subscription at another session of its subscriber. A
+    /// report in flight is given up, and the next report carries all the
+    /// subscription data and the events from the one given up
+    /// (CORE-8.5-015).
+    fn rehome(&mut self, id: u32, to: S) {
+        let Some(s) = self.subscriptions.get_mut(&id) else {
+            return;
+        };
+        let from = s.session;
+        s.session = to;
+        if let Some(x) = s.in_flight.take() {
+            self.exchanges.remove(&x);
+            s.next_event = s.in_flight_events;
+            s.dirty.extend(s.attributes.iter().copied());
+        }
+        let change = SubscriptionChange {
+            id,
+            session: to,
+            fabric_index: s.isd.fabric_index,
+            peer_node: s.peer_node,
+            kind: SubscriptionChangeKind::Moved { from },
+        };
+        if let Some(log) = &mut self.subscription_changes {
+            log.push(change);
+        }
+    }
+
+    /// A session ended: its exchanges end with it, and so do the
+    /// subscriptions still on it (CORE-8.5-016); see
+    /// [`Engine::move_subscriptions`] to keep them.
     pub fn session_closed(&mut self, session: S) {
         let xs: Vec<X> = self
             .exchanges
@@ -577,7 +716,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             .collect();
         for x in xs {
             if let Some(p) = self.exchanges.remove(&x) {
-                self.abandon(p);
+                self.abandon(p, SubscriptionEndReason::SessionClosed);
             }
         }
         let ids: Vec<u32> = self
@@ -587,7 +726,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             .map(|(i, _)| *i)
             .collect();
         for id in ids {
-            self.end_subscription(id);
+            self.end_subscription(id, SubscriptionEndReason::SessionClosed);
         }
         self.client.session_closed(session);
     }
@@ -934,7 +1073,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         t.close(x);
     }
 
-    fn abandon(&mut self, p: Pending<S>) {
+    fn abandon(&mut self, p: Pending<S>, reason: SubscriptionEndReason) {
         if let Pending::Invoke { slots, .. } = &p {
             for s in slots {
                 if let Slot::Waiting { ticket, .. } = s {
@@ -947,11 +1086,11 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             ..
         } = p
         {
-            self.end_subscription(id);
+            self.end_subscription(id, reason);
         }
     }
 
-    fn end_subscription(&mut self, id: u32) {
+    fn end_subscription(&mut self, id: u32, reason: SubscriptionEndReason) {
         if let Some(s) = self.subscriptions.remove(&id) {
             if let Some(x) = s.in_flight.or(s.priming) {
                 self.exchanges.remove(&x);
@@ -959,7 +1098,34 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             if s.active {
                 self.notices.push(Notice::SubscriptionEnded(id));
             }
+            if let Some(log) = &mut self.subscription_changes {
+                log.push(SubscriptionChange {
+                    id,
+                    session: s.session,
+                    fabric_index: s.isd.fabric_index,
+                    peer_node: s.peer_node,
+                    kind: SubscriptionChangeKind::Ended {
+                        reason,
+                        primed: s.active,
+                    },
+                });
+            }
         }
+    }
+
+    /// Keeps a record of each subscription that becomes active or ends,
+    /// with its session and subscriber, for [`Engine::take_subscription_changes`];
+    /// off by default. Turning it off drops what was kept.
+    pub fn record_subscription_changes(&mut self, on: bool) {
+        self.subscription_changes = on.then(Vec::new);
+    }
+
+    /// The subscription changes recorded since the last call, in order.
+    pub fn take_subscription_changes(&mut self) -> Vec<SubscriptionChange<S>> {
+        self.subscription_changes
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     fn access(
@@ -1326,7 +1492,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 .map(|(i, _)| *i)
                 .collect();
             for id in ids {
-                self.end_subscription(id);
+                self.end_subscription(id, SubscriptionEndReason::Replaced);
             }
         }
         // CORE-8.2.5.3-005, -006: more paths than this node supports, past
@@ -1411,6 +1577,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             dirty: BTreeSet::new(),
             urgent: false,
             next_event: res.next_event,
+            in_flight_events: res.next_event,
             in_flight: None,
             priming: Some(x),
         };
@@ -1439,7 +1606,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let first = chunks.pop_front().expect("at least one chunk");
         if self.send(t, x, &first).is_err() {
             if let ReportKind::Priming(id) | ReportKind::Subscription(id) = kind {
-                self.end_subscription(id);
+                self.end_subscription(id, SubscriptionEndReason::ReportFailed);
             }
             t.close(x);
             return;
@@ -1478,7 +1645,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         if !status.is_success() {
             // CORE-8.5-014, CORE-8.3.1.3-002.
             if let ReportKind::Priming(id) | ReportKind::Subscription(id) = kind {
-                self.end_subscription(id);
+                self.end_subscription(id, SubscriptionEndReason::SubscriberStatus(status));
             }
             t.close(x);
             return;
@@ -1510,7 +1677,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 );
                 t.close(x);
                 if sent.is_err() {
-                    self.end_subscription(id);
+                    self.end_subscription(id, SubscriptionEndReason::ReportFailed);
                     return;
                 }
                 // CORE-8.5.3.2-006: active with the floor and MaxInterval.
@@ -1519,6 +1686,16 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 s.min_interval = Duration::from_secs(floor.into());
                 s.max_interval = Duration::from_secs(max_interval.into());
                 s.last_report = now;
+                let change = SubscriptionChange {
+                    id,
+                    session: s.session,
+                    fabric_index: s.isd.fabric_index,
+                    peer_node: s.peer_node,
+                    kind: SubscriptionChangeKind::Active { max_interval },
+                };
+                if let Some(log) = &mut self.subscription_changes {
+                    log.push(change);
+                }
                 self.notices
                     .push(Notice::SubscriptionActive { id, max_interval });
             }
@@ -1533,11 +1710,18 @@ impl<X: Handle, S: Handle> Engine<X, S> {
 
     /// Starts a Report transaction on a new exchange (CORE-8.5-002).
     fn start_report(&mut self, t: &mut dyn Transport<X, S>, id: u32, now: Instant) {
+        let Some(s) = self.subscriptions.get(&id) else {
+            return;
+        };
+        let to = t.preferred_session(s.session);
+        if to != s.session {
+            self.rehome(id, to);
+        }
         let Some(s) = self.subscriptions.get_mut(&id) else {
             return;
         };
         let Some(x) = t.open(s.session) else {
-            self.end_subscription(id);
+            self.end_subscription(id, SubscriptionEndReason::SessionClosed);
             return;
         };
         let dirty = std::mem::take(&mut s.dirty);
@@ -1549,6 +1733,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let large = s.large_transport;
         let event_paths = s.events.clone();
         let from = s.next_event;
+        s.in_flight_events = from;
         let session = s.session;
         // Access is checked again for each report: data the subscriber
         // may no longer see is left out.

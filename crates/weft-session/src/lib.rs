@@ -13,5 +13,7 @@ pub mod pase;
 #[cfg(test)]
 pub(crate) mod testing;
 
-pub use manager::{EstablishFailure, PaseWindow, SessionEvent, SessionInfo, SessionManager};
+pub use manager::{
+    CloseReason, EstablishFailure, PaseWindow, SessionEvent, SessionInfo, SessionManager,
+};
 pub use params::SessionParameters;

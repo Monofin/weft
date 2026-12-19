@@ -18,6 +18,7 @@ pub mod groups;
 pub mod icd;
 pub mod io;
 pub mod joint_fabric;
+pub mod lifecycle;
 pub mod ota_image;
 pub mod persist;
 #[cfg(feature = "provisional")]

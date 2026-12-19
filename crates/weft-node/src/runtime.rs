@@ -584,6 +584,22 @@ impl std::error::Error for StartError {}
 
 /// The engine's view of the message layer: IM messages go reliably over
 /// the exchange (CORE-8.2.5.2-007).
+/// The CASE session with the peer `node` on `fabric` that last received an
+/// authenticated message from it: the one the peer surely still holds, for
+/// a subscription's reports (8.5 leaves the session to the publisher).
+fn subscriber_session(sessions: &SessionManager, fabric: u8, node: u64) -> Option<SessionHandle> {
+    let layer = sessions.message_layer();
+    sessions
+        .sessions()
+        .filter(|(_, i)| {
+            i.establishment == Establishment::Case
+                && i.fabric_index == fabric
+                && i.peer_node_id == node
+        })
+        .max_by_key(|(h, _)| (layer.active_timestamp(*h), *h))
+        .map(|(h, _)| h)
+}
+
 struct Glue<'a> {
     sessions: &'a mut SessionManager,
     now: Instant,
@@ -634,6 +650,15 @@ impl Transport<ExchangeHandle, SessionHandle> for Glue<'_> {
 
     fn max_payload(&self, exchange: ExchangeHandle) -> usize {
         max_im_payload(self.sessions.message_layer(), exchange)
+    }
+
+    fn preferred_session(&self, session: SessionHandle) -> SessionHandle {
+        match self.sessions.session_info(session) {
+            Some(i) if i.establishment == Establishment::Case => {
+                subscriber_session(self.sessions, i.fabric_index, i.peer_node_id).unwrap_or(session)
+            }
+            _ => session,
+        }
     }
 }
 
@@ -910,6 +935,10 @@ pub struct Node<St: Store> {
     subscriptions_established: u32,
     /// Delivery outcomes by fabric index and peer Node ID.
     delivery: BTreeMap<(u8, u64), PeerDelivery>,
+    /// Where lifecycle events go, if anywhere.
+    lifecycle: Option<crate::lifecycle::LifecycleObserver>,
+    /// The peer of each live secure session, for lifecycle events.
+    session_peers: BTreeMap<SessionHandle, crate::lifecycle::Peer>,
     /// Exchanges whose pending reliable message is a Report Data.
     reports_pending: BTreeSet<ExchangeHandle>,
     /// When a held-back Power Source change is due to be reported.
@@ -1281,6 +1310,8 @@ impl<St: Store> Node<St> {
             im_received: 0,
             subscriptions_established: 0,
             delivery: BTreeMap::new(),
+            lifecycle: None,
+            session_peers: BTreeMap::new(),
             reports_pending: BTreeSet::new(),
             power_due: None,
             app_due: None,
@@ -3178,6 +3209,83 @@ impl<St: Store> Node<St> {
         busy
     }
 
+    /// Sets where lifecycle events go: sessions established and closed,
+    /// subscriptions created and ended, each with its peer
+    /// ([`crate::lifecycle`]). `None` stops them.
+    pub fn set_lifecycle_observer(
+        &mut self,
+        observer: Option<crate::lifecycle::LifecycleObserver>,
+    ) {
+        self.engine.record_subscription_changes(observer.is_some());
+        self.lifecycle = observer;
+    }
+
+    fn lifecycle_event(&mut self, e: crate::lifecycle::LifecycleEvent) {
+        if let Some(o) = &mut self.lifecycle {
+            o(&e);
+        }
+    }
+
+    /// A secure session is ready: remember its peer and say so.
+    fn session_up(&mut self, session: SessionHandle) {
+        use crate::lifecycle::{LifecycleEvent, Peer, SessionKind};
+        let Some(info) = self.sessions.session_info(session) else {
+            return;
+        };
+        let kind = match (info.establishment, info.resumed) {
+            (Establishment::Pase, _) => SessionKind::Pase,
+            (_, true) => SessionKind::CaseResumed,
+            (_, false) => SessionKind::Case,
+        };
+        let peer = Peer {
+            fabric_index: info.fabric_index,
+            node_id: info.peer_node_id,
+            session_id: self
+                .sessions
+                .message_layer()
+                .local_session_id(session)
+                .unwrap_or(0),
+        };
+        self.session_peers.insert(session, peer);
+        self.lifecycle_event(LifecycleEvent::SessionEstablished { peer, kind });
+    }
+
+    /// Reports the subscriptions that became active or ended.
+    fn subscription_changes(&mut self) {
+        use crate::lifecycle::{LifecycleEvent, Peer};
+        use weft_im::engine::SubscriptionChangeKind as K;
+        for c in self.engine.take_subscription_changes() {
+            let peer = Peer {
+                fabric_index: c.fabric_index,
+                node_id: c.peer_node.unwrap_or(0),
+                session_id: self
+                    .session_peers
+                    .get(&c.session)
+                    .map_or(0, |p| p.session_id),
+            };
+            let e = match c.kind {
+                K::Active { max_interval } => LifecycleEvent::SubscriptionCreated {
+                    subscription_id: c.id,
+                    peer,
+                    max_interval,
+                },
+                K::Moved { from } => LifecycleEvent::SubscriptionMoved {
+                    subscription_id: c.id,
+                    peer,
+                    from_session_id: self.session_peers.get(&from).map_or(0, |p| p.session_id),
+                },
+                K::Ended { reason, primed } => LifecycleEvent::SubscriptionEnded {
+                    subscription_id: c.id,
+                    peer,
+                    reason,
+                    was_active: primed,
+                },
+                _ => continue,
+            };
+            self.lifecycle_event(e);
+        }
+    }
+
     /// How reliable messages to each operational peer have fared since
     /// start-up, by fabric index and Node ID. Peers of fabrics since
     /// removed are left out.
@@ -3977,6 +4085,7 @@ impl<St: Store> Node<St> {
                     Notice::SubscriptionEnded(_) => {}
                 }
             }
+            self.subscription_changes();
             if !busy {
                 break;
             }
@@ -4116,19 +4225,41 @@ impl<St: Store> Node<St> {
     fn session_event(&mut self, e: SessionEvent, now: Instant) {
         match e {
             SessionEvent::PaseEstablished { session, .. } => {
+                self.session_up(session);
                 // CORE-5.5-006: no more PASE until this one ends.
                 self.pase = Some(session);
                 self.sessions.close_pase_window();
                 self.core().pase_established();
             }
             SessionEvent::PaseFailed(_) => self.core().pase_failed(),
-            #[cfg(feature = "provisional")]
-            SessionEvent::CaseEstablished { session, .. } => self.recovery_case(session, now),
-            SessionEvent::SessionClosed { session, .. } => {
+            SessionEvent::CaseEstablished { session, .. } => {
+                self.session_up(session);
+                #[cfg(feature = "provisional")]
+                self.recovery_case(session, now);
+            }
+            SessionEvent::SessionClosed {
+                session, reason, ..
+            } => {
                 #[cfg(feature = "provisional")]
                 self.recovery_session_closed(session, now);
                 self.bdx_session_closed(session, now);
+                // Its subscriptions go on with the subscriber's other
+                // session, if it has one (8.5, 8.5.2.3).
+                if let Some(p) = self.session_peers.get(&session).copied()
+                    && p.node_id != 0
+                    && let Some(to) = subscriber_session(&self.sessions, p.fabric_index, p.node_id)
+                {
+                    self.engine.move_subscriptions(session, to);
+                }
                 self.engine.session_closed(session);
+                // Its subscriptions moved or ended first.
+                self.subscription_changes();
+                if let Some(peer) = self.session_peers.remove(&session) {
+                    self.lifecycle_event(crate::lifecycle::LifecycleEvent::SessionClosed {
+                        peer,
+                        reason,
+                    });
+                }
                 if self.pase == Some(session) {
                     self.pase = None;
                     // 5.5: an armed fail-safe counts as expired, and an
@@ -4380,6 +4511,9 @@ impl<St: Store> Node<St> {
             Action::BindSession { session, fabric } => {
                 if let Some(s) = self.sessions_where(|h, _| h.id() == session).first() {
                     self.sessions.bind_fabric(*s, fabric);
+                    if let Some(p) = self.session_peers.get_mut(s) {
+                        p.fabric_index = fabric;
+                    }
                 }
             }
             Action::FabricsChanged => self.fabrics_changed(now),

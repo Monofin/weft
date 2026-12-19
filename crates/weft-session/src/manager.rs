@@ -90,6 +90,25 @@ pub struct SessionInfo {
     pub resumed: bool,
 }
 
+/// Why a secure session closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// The peer sent CloseSession (4.11.1.4).
+    ByPeer,
+    /// Evicted as the least recently used session to make room for a new
+    /// one (4.11.1.1), or to free a Session ID (4.13.2.4).
+    Evicted,
+    /// Its keys expired and it has to be established again (4.6.6).
+    KeyExpired,
+    /// The peer's certificate is no longer valid at the corrected time
+    /// (Last Known Good UTC Time, 3.5.6.1).
+    CertificateExpired,
+    /// This node closed it: the layer above asked, through
+    /// [`SessionManager::close_session`].
+    Local,
+}
+
 /// Something the layer above should know.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -141,6 +160,8 @@ pub enum SessionEvent {
         session: SessionHandle,
         /// Whether the peer closed it with CloseSession.
         by_peer: bool,
+        /// Why it closed.
+        reason: CloseReason,
     },
     /// Anything else from the message layer, including every message that
     /// is not part of session establishment.
@@ -316,7 +337,7 @@ impl SessionManager {
             .map(|(h, _)| *h)
             .collect();
         for h in &stale {
-            self.close_session(*h, now);
+            self.close_because(*h, CloseReason::CertificateExpired, now);
         }
         stale
     }
@@ -509,7 +530,7 @@ impl SessionManager {
         };
         match candidates(false).or_else(|| candidates(true)) {
             Some(h) => {
-                self.close_session(h, now);
+                self.close_because(h, CloseReason::Evicted, now);
                 true
             }
             None => false,
@@ -521,6 +542,12 @@ impl SessionManager {
     /// CORE-4.11.1.4-002), and all state of the session goes
     /// (CORE-4.11.1.4-003).
     pub fn close_session(&mut self, session: SessionHandle, now: Instant) {
+        self.close_because(session, CloseReason::Local, now);
+    }
+
+    /// [`SessionManager::close_session`], with the reason the
+    /// [`SessionEvent::SessionClosed`] gives.
+    fn close_because(&mut self, session: SessionHandle, reason: CloseReason, now: Instant) {
         if self.secure.remove(&session).is_none() {
             return;
         }
@@ -541,6 +568,7 @@ impl SessionManager {
         self.events.push_back(SessionEvent::SessionClosed {
             session,
             by_peer: false,
+            reason,
         });
     }
 
@@ -1014,6 +1042,7 @@ impl SessionManager {
                     self.events.push_back(SessionEvent::SessionClosed {
                         session: m.session,
                         by_peer: true,
+                        reason: CloseReason::ByPeer,
                     });
                 } else {
                     self.events
@@ -1098,7 +1127,7 @@ impl SessionManager {
                 Event::SessionKeyExpired { session } if self.secure.contains_key(&session) => {
                     // The session has to be established again
                     // (CORE-4.6.6-005).
-                    self.close_session(session, now);
+                    self.close_because(session, CloseReason::KeyExpired, now);
                 }
                 other => self.events.push_back(SessionEvent::Layer(other)),
             }

@@ -522,6 +522,8 @@ pub struct Net {
     pub next: u32,
     pub budget: usize,
     pub fail: bool,
+    /// Sessions a subscriber moved to, for preferred_session.
+    pub moved: BTreeMap<u8, u8>,
 }
 
 impl Default for Net {
@@ -533,6 +535,7 @@ impl Default for Net {
             next: 1000,
             budget: 1024,
             fail: false,
+            moved: BTreeMap::new(),
         }
     }
 }
@@ -559,6 +562,9 @@ impl Transport<u32, u8> for Net {
     }
     fn max_payload(&self, _exchange: u32) -> usize {
         self.budget
+    }
+    fn preferred_session(&self, session: u8) -> u8 {
+        self.moved.get(&session).copied().unwrap_or(session)
     }
 }
 

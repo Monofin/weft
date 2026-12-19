@@ -1034,6 +1034,18 @@ impl World {
         paths: Vec<AttributePath>,
         max: u16,
     ) -> Option<u32> {
+        self.subscribe_attributes_keeping(a, s, paths, max, true)
+    }
+
+    /// [`World::subscribe_attributes`] with KeepSubscriptions as given.
+    pub fn subscribe_attributes_keeping(
+        &mut self,
+        a: usize,
+        s: SessionHandle,
+        paths: Vec<AttributePath>,
+        max: u16,
+        keep: bool,
+    ) -> Option<u32> {
         let now = self.now;
         let ad = &mut self.admins[a];
         let mut t = Glue {
@@ -1041,7 +1053,7 @@ impl World {
             now,
         };
         let req = SubscribeRequest {
-            keep_subscriptions: true,
+            keep_subscriptions: keep,
             min_interval_floor: 0,
             max_interval_ceiling: max,
             attribute_requests: paths,

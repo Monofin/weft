@@ -1237,6 +1237,21 @@ impl MessageLayer {
         self.sessions.get(&session).map(|s| s.session_timestamp)
     }
 
+    /// The ActiveTimestamp of a session (4.13.3.1): when a message from
+    /// the peer was last received and authenticated on it.
+    pub fn active_timestamp(&self, session: SessionHandle) -> Option<Instant> {
+        self.sessions.get(&session).map(|s| s.active_timestamp)
+    }
+
+    /// The Local Session Identifier of a secure session (4.13.2.4): the
+    /// Session ID its incoming messages carry.
+    pub fn local_session_id(&self, session: SessionHandle) -> Option<u16> {
+        match &self.sessions.get(&session)?.kind {
+            SessionKind::Secure(s) => Some(s.cfg.local_session_id),
+            SessionKind::Unsecured(_) => None,
+        }
+    }
+
     /// The secure session with this Local Session Identifier.
     pub fn secure_session(&self, local_session_id: u16) -> Option<SessionHandle> {
         self.secure_by_local_id.get(&local_session_id).copied()
