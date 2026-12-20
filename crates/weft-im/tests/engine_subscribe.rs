@@ -784,3 +784,69 @@ fn an_unacknowledged_report_follows_the_subscriber_to_its_new_session() {
         }
     ));
 }
+
+// An endpoint hidden from a fabric leaves that fabric's subscriptions:
+// neither its data nor its events reach them, while other fabrics' go on.
+// Shown again, it rejoins their wildcard paths with its current values,
+// as an added endpoint does.
+// req: CORE-8.2.1.6-004, CORE-8.5-004, CORE-8.5.3.4-001
+#[test]
+fn a_hidden_endpoint_leaves_only_that_fabrics_subscriptions() {
+    let mut fx = Fx::new();
+    let mine = case(OPERATOR, 1);
+    let theirs = case(STRANGER, 2);
+    let wild = AttributePath {
+        endpoint: None,
+        ..AttributePath::new(0, PROBE, attr::LIMIT)
+    };
+    let pings = EventPath {
+        endpoint: None,
+        ..EventPath::new(0, PROBE, ev::PING)
+    };
+    let (hidden_from, primed) =
+        establish(&mut fx, 1, &theirs, &sub(vec![wild], vec![pings], 0, 60));
+    assert_eq!(values(&primed[0]).len(), 2);
+    let (seeing, _) = establish(&mut fx, 2, &mine, &sub(vec![wild], vec![pings], 0, 60));
+    assert!(fx.n.set_hidden(2, std::collections::BTreeSet::from([1])));
+    // Each report by its SubscriptionId, acknowledged.
+    let report_to = |fx: &mut Fx, by: Duration| -> Vec<(u32, ReportData)> {
+        tick(fx, by);
+        let sent = fx.net.take();
+        let mut out = Vec::new();
+        for s in sent.iter().filter(|s| s.opcode == Opcode::ReportData) {
+            let r = ReportData::decode(&s.payload).unwrap();
+            let id = r.subscription_id.unwrap();
+            let peer = if id == hidden_from { &theirs } else { &mine };
+            fx.send(
+                s.exchange,
+                peer,
+                &StatusResponse {
+                    status: Status::SUCCESS,
+                },
+            );
+            out.push((id, r));
+        }
+        let _ = fx.net.take();
+        out
+    };
+    let _ = report_to(&mut fx, Duration::from_secs(1));
+    set(&mut fx, 1, attr::LIMIT, Value::Unsigned(7));
+    ping(&mut fx, 1);
+    let reports = report_to(&mut fx, Duration::from_secs(1));
+    let with_data: Vec<_> = reports
+        .iter()
+        .filter(|(_, r)| !r.attribute_reports.is_empty() || !r.event_reports.is_empty())
+        .collect();
+    assert_eq!(with_data.len(), 1, "only fabric 1 hears of endpoint 1");
+    assert_eq!(with_data[0].0, seeing);
+    assert_eq!(
+        values(&with_data[0].1),
+        vec![(1, PROBE, attr::LIMIT, Value::Unsigned(7))]
+    );
+    assert_eq!(with_data[0].1.event_reports.len(), 1);
+    // Shown again: fabric 2 gets the endpoint's current value.
+    assert!(fx.n.set_hidden(2, std::collections::BTreeSet::new()));
+    let reports = report_to(&mut fx, Duration::from_secs(1));
+    assert!(reports.iter().any(|(id, r)| *id == hidden_from
+        && values(r) == vec![(1, PROBE, attr::LIMIT, Value::Unsigned(7))]));
+}

@@ -547,3 +547,81 @@ fn removing_the_last_fabric_clears_client_data() {
         Some(Value::Array(vec![]))
     );
 }
+
+// An endpoint hidden from a fabric is not in the node as that fabric
+// reads it; the set is kept across a restart, where giving it again is no
+// configuration change, and it goes with the fabric.
+// req: CORE-9.2.11-001, CORE-9.2-003
+#[test]
+fn hidden_endpoints_are_kept_per_fabric() {
+    use std::collections::BTreeSet;
+    use weft_node::runtime::HideError;
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (f, c) = w.commission(a, NODE);
+    let now = w.now;
+    let agg = w.node.expose(b"aggregator", aggregator(), now).unwrap();
+    let lamp = w.node.expose(b"lamp", bridged(agg), now).unwrap();
+    let plug = w.node.expose(b"plug", bridged(agg), now).unwrap();
+    let v = cv(&w);
+    assert!(matches!(
+        w.node.set_hidden(f + 1, BTreeSet::from([lamp]), now),
+        Err(HideError::NoFabric)
+    ));
+    assert!(matches!(
+        w.node.set_hidden(f, BTreeSet::from([0]), now),
+        Err(HideError::RootEndpoint)
+    ));
+    assert!(w.node.set_hidden(f, BTreeSet::from([lamp]), now).unwrap());
+    assert_eq!(cv(&w), v + 1);
+    let root = w
+        .read_at(a, c, 0, descriptor::ID, attr::PARTS_LIST)
+        .unwrap();
+    assert_eq!(numbers(&root), vec![u64::from(agg), u64::from(plug)]);
+    assert_eq!(
+        w.read_at(a, c, lamp, descriptor::ID, attr::PARTS_LIST),
+        Err(Status::UNSUPPORTED_ENDPOINT)
+    );
+    // The model still has it, for every other fabric.
+    assert_eq!(parts(&w, agg), vec![lamp, plug]);
+    let mut w = w.restart();
+    let now = w.now;
+    for (k, e) in [
+        (&b"aggregator"[..], aggregator()),
+        (b"lamp", bridged(agg)),
+        (b"plug", bridged(agg)),
+    ] {
+        w.node.expose(k, e, now).unwrap();
+    }
+    w.node.exposure_restored(now).unwrap();
+    assert_eq!(w.node.hidden().get(&f), Some(&BTreeSet::from([lamp])));
+    assert!(!w.node.set_hidden(f, BTreeSet::from([lamp]), now).unwrap());
+    assert_eq!(cv(&w), v + 1);
+}
+
+// req: CORE-11.18.6.12-012
+#[test]
+fn hidden_endpoints_go_with_their_fabric() {
+    use std::collections::BTreeSet;
+    use weft_node::clusters::operational_credentials as oc;
+    let mut w = World::new(CommissioningFlow::Standard);
+    let a = w.admin();
+    let (f, c) = w.commission(a, NODE);
+    let now = w.now;
+    let agg = w.node.expose(b"aggregator", aggregator(), now).unwrap();
+    let lamp = w.node.expose(b"lamp", bridged(agg), now).unwrap();
+    assert!(w.node.set_hidden(f, BTreeSet::from([lamp]), now).unwrap());
+    let _ = w.invoke(
+        a,
+        c,
+        oc::ID,
+        oc::cmd::REMOVE_FABRIC,
+        Value::Structure(vec![weft_tlv::Element::new(
+            weft_tlv::Tag::Context(0),
+            Value::Unsigned(f.into()),
+        )]),
+        Some(oc::cmd::NOC_RESPONSE),
+    );
+    w.pump();
+    assert!(w.node.hidden().is_empty());
+}

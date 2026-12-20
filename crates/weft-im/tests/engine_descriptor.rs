@@ -284,3 +284,89 @@ fn the_descriptor_cannot_be_written() {
         Status::UNSUPPORTED_WRITE
     );
 }
+
+fn parts_on(fx: &mut Fx, peer: &Peer, endpoint: u16) -> Vec<u64> {
+    numbers(&read_one(fx, peer, endpoint, attr::PARTS_LIST).unwrap())
+}
+
+// Endpoints hidden from one fabric do not exist for it, with everything
+// below them: they leave its PartsLists and wildcard expansions, and a
+// concrete path to one is an unsupported endpoint. Other fabrics, and a
+// request with no fabric, still see the whole node. Hiding is one Node
+// Configuration Change, and the same set again is none.
+// req: CORE-9.2.11-001, CORE-9.2-003, CORE-8.2.1.6-004
+#[test]
+fn hidden_endpoints_leave_only_that_fabrics_view() {
+    let mut fx = composed();
+    fx.n.take_notices();
+    let v = fx.n.model.configuration_version;
+    let (p0, p2, p1) = (
+        fx.version(0, descriptor::ID),
+        fx.version(2, descriptor::ID),
+        fx.version(1, descriptor::ID),
+    );
+    let mine = case(ADMIN, 1);
+    let theirs = case(STRANGER, 2);
+    assert!(fx.n.set_hidden(2, BTreeSet::from([3])));
+    assert_eq!(fx.n.model.configuration_version, v + 1);
+    assert_eq!(
+        fx.n.take_notices(),
+        vec![Notice::ConfigurationVersion(v + 1)]
+    );
+    assert_ne!(fx.version(0, descriptor::ID), p0);
+    assert_ne!(fx.version(2, descriptor::ID), p2);
+    assert_eq!(fx.version(1, descriptor::ID), p1);
+    assert_eq!(parts_on(&mut fx, &theirs, 0), vec![1, 2, 5]);
+    assert_eq!(parts_on(&mut fx, &theirs, 2), Vec::<u64>::new());
+    assert_eq!(parts_on(&mut fx, &mine, 0), vec![1, 2, 3, 4, 5]);
+    assert_eq!(parts_on(&mut fx, &mine, 2), vec![3, 4]);
+    // 4 is below 3, so it goes with it.
+    for e in [3, 4] {
+        assert_eq!(
+            read_one(&mut fx, &theirs, e, attr::DEVICE_TYPE_LIST),
+            Err(Status::UNSUPPORTED_ENDPOINT)
+        );
+        assert!(read_one(&mut fx, &mine, e, attr::DEVICE_TYPE_LIST).is_ok());
+    }
+    // A wildcard read expands over the endpoints the fabric sees.
+    let wild = |fx: &mut Fx, peer: &Peer| -> Vec<u16> {
+        fx.send(
+            2,
+            peer,
+            &ReadRequest {
+                attribute_requests: vec![AttributePath {
+                    endpoint: None,
+                    ..AttributePath::new(0, descriptor::ID, attr::PARTS_LIST)
+                }],
+                fabric_filtered: true,
+                ..Default::default()
+            },
+        );
+        let r: ReportData = fx.net.only();
+        r.attribute_reports
+            .iter()
+            .filter_map(|a| match a {
+                AttributeReport::Data(d) => d.path.endpoint,
+                AttributeReport::Status(_) => None,
+            })
+            .collect()
+    };
+    assert_eq!(wild(&mut fx, &theirs), vec![0, 1, 2, 5]);
+    assert_eq!(wild(&mut fx, &mine), vec![0, 1, 2, 3, 4, 5]);
+    // A PASE session has no fabric and sees every endpoint.
+    assert!(fx.n.model.visible(3, 0));
+    // The same set again changes nothing; the root cannot leave a view.
+    assert!(!fx.n.set_hidden(2, BTreeSet::from([3])));
+    assert_eq!(fx.n.model.configuration_version, v + 1);
+    assert!(fx.n.model.visible(0, 2));
+    // Naming only absent endpoints changes the set but not the node.
+    assert!(fx.n.set_hidden(2, BTreeSet::from([3, 40])));
+    assert_eq!(fx.n.model.configuration_version, v + 1);
+    // Shown again: back in the fabric's PartsLists, one more change.
+    assert!(fx.n.set_hidden(2, BTreeSet::new()));
+    assert_eq!(fx.n.model.configuration_version, v + 2);
+    assert_eq!(parts_on(&mut fx, &theirs, 0), vec![1, 2, 3, 4, 5]);
+    assert!(fx.n.model.hidden.is_empty());
+    // Fabric index 0 names no fabric.
+    assert!(!fx.n.set_hidden(0, BTreeSet::from([3])));
+}

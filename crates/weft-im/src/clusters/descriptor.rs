@@ -187,8 +187,10 @@ fn list(values: impl IntoIterator<Item = Value>) -> Value {
     )
 }
 
-/// Reads an attribute of the Descriptor on `endpoint`.
-pub fn read(model: &DataModel, endpoint: u16, attribute: u32) -> Result<Value, Status> {
+/// Reads an attribute of the Descriptor on `endpoint` for a request on
+/// `fabric`: PartsList leaves out the endpoints hidden from that fabric
+/// ([`DataModel::visible`]).
+pub fn read(model: &DataModel, endpoint: u16, attribute: u32, fabric: u8) -> Result<Value, Status> {
     let e = model
         .endpoints
         .get(&endpoint)
@@ -214,7 +216,7 @@ pub fn read(model: &DataModel, endpoint: u16, attribute: u32) -> Result<Value, S
         // CORE-9.2-003, CORE-9.5.6.4-001
         attr::PARTS_LIST => list(
             model
-                .parts_list(endpoint)
+                .parts_list_for(endpoint, fabric)
                 .into_iter()
                 .map(|n| Value::Unsigned(n.into())),
         ),

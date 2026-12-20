@@ -277,6 +277,13 @@ pub struct DataModel {
     pub restrictable: BTreeSet<(u16, u32)>,
     /// ConfigurationVersion of the Basic Information cluster.
     pub configuration_version: u32,
+    /// Endpoints left out of the node as one fabric sees it, by fabric
+    /// index: to a request on that fabric they and their descendants do
+    /// not exist, so they are in no PartsList, no wildcard expansion, and
+    /// a concrete path to them is an unsupported endpoint. Requests with
+    /// no accessing fabric (PASE before AddNOC) see every endpoint. Set
+    /// through [`super::Engine::set_hidden`].
+    pub hidden: BTreeMap<u8, BTreeSet<u16>>,
 }
 
 impl DataModel {
@@ -302,6 +309,29 @@ impl DataModel {
                 c.instance.data_version = random();
             }
         }
+    }
+
+    /// Whether `endpoint` exists for a request on `fabric`: it does, and
+    /// neither it nor any of its ancestors is hidden from that fabric.
+    pub fn visible(&self, endpoint: u16, fabric: u8) -> bool {
+        if !self.endpoints.contains_key(&endpoint) {
+            return false;
+        }
+        let Some(hidden) = self.hidden.get(&fabric).filter(|_| fabric != 0) else {
+            return true;
+        };
+        endpoint == 0
+            || (!hidden.contains(&endpoint)
+                && !self.ancestors(endpoint).iter().any(|a| hidden.contains(a)))
+    }
+
+    /// The PartsList of `endpoint` as a request on `fabric` sees it:
+    /// [`DataModel::parts_list`] less the endpoints hidden from that
+    /// fabric.
+    pub fn parts_list_for(&self, endpoint: u16, fabric: u8) -> Vec<u16> {
+        let mut parts = self.parts_list(endpoint);
+        parts.retain(|&n| self.visible(n, fabric));
+        parts
     }
 
     /// The endpoints in an endpoint's PartsList (9.2, 9.5.6.4): for the

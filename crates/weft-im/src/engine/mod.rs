@@ -849,7 +849,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             self.model.endpoints.remove(&number);
             return Err(e);
         }
-        self.endpoint_added(number);
+        self.endpoint_added(number, None);
         let mut owners = self.model.ancestors(number);
         owners.retain(|&a| self.model.parts_list(a).contains(&number));
         if configuration_change {
@@ -868,11 +868,15 @@ impl<X: Handle, S: Handle> Engine<X, S> {
     /// whose wildcards match them and whose subscriber may read them, as
     /// at priming (step 1.c). Their current values are a delta in the
     /// subscription data (CORE-8.5-004) and go in the next report; its
-    /// events are delivered from now on.
-    fn endpoint_added(&mut self, number: u16) {
+    /// events are delivered from now on. With `fabric`, only that fabric's
+    /// subscriptions, for an endpoint it now sees ([`Engine::set_hidden`]).
+    fn endpoint_added(&mut self, number: u16, fabric: Option<u8>) {
         let ids: Vec<u32> = self.subscriptions.keys().copied().collect();
         for id in ids {
             let s = &self.subscriptions[&id];
+            if fabric.is_some_and(|f| f != s.isd.fabric_index) {
+                continue;
+            }
             let mut attributes = Vec::new();
             for (p, flags) in &s.attribute_wildcards {
                 if p.endpoint.is_some_and(|e| e != number) {
@@ -882,7 +886,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                     endpoint: Some(number),
                     ..*p
                 };
-                for t in self.model.expand_attribute(None, &q, Some((*flags, None))) {
+                for t in
+                    self.model
+                        .expand_attribute(None, s.isd.fabric_index, &q, Some((*flags, None)))
+                {
                     let Some(read) = t.def.read else { continue };
                     if self.access(
                         &s.isd,
@@ -906,7 +913,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                     endpoint: Some(number),
                     ..*p
                 };
-                for (e, c, d) in self.model.expand_event(None, &q) {
+                for (e, c, d) in self.model.expand_event(None, s.isd.fabric_index, &q) {
                     if self.access(&s.isd, d.read, RequestType::EventRead, e, c, d.id)
                         == AccessStatus::Granted
                     {
@@ -955,6 +962,73 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let e = self.model.endpoints.remove(&number).expect("checked");
         self.composition_changed(&owners);
         Ok(e)
+    }
+
+    /// Sets the endpoints hidden from one fabric, replacing the set it had
+    /// ([`DataModel::hidden`]); returns whether the set changed. To that
+    /// fabric each endpoint that goes from seen to hidden, or back, is
+    /// removed or added as [`Engine::remove_endpoint`] and
+    /// [`Engine::add_endpoint`] do, as one Node Configuration Change:
+    /// the PartsLists that name it change and ConfigurationVersion
+    /// increases once (CORE-9.2.11-001), for every fabric alike, since it
+    /// is one attribute of the node. A set that changes no endpoint any
+    /// fabric sees (only absent ones) is no configuration change. Fabric
+    /// index 0 names no fabric and is refused (`false`).
+    pub fn set_hidden(&mut self, fabric: u8, endpoints: BTreeSet<u16>) -> bool {
+        if fabric == 0 {
+            return false;
+        }
+        let before = self.model.hidden.get(&fabric).cloned().unwrap_or_default();
+        if before == endpoints {
+            return false;
+        }
+        let seen: BTreeSet<u16> = self
+            .model
+            .endpoints
+            .keys()
+            .copied()
+            .filter(|&e| self.model.visible(e, fabric))
+            .collect();
+        if endpoints.is_empty() {
+            self.model.hidden.remove(&fabric);
+        } else {
+            self.model.hidden.insert(fabric, endpoints);
+        }
+        let now_seen: BTreeSet<u16> = self
+            .model
+            .endpoints
+            .keys()
+            .copied()
+            .filter(|&e| self.model.visible(e, fabric))
+            .collect();
+        let gone: Vec<u16> = seen.difference(&now_seen).copied().collect();
+        let back: Vec<u16> = now_seen.difference(&seen).copied().collect();
+        if gone.is_empty() && back.is_empty() {
+            return true;
+        }
+        // The fabric's subscriptions drop the paths of endpoints it no
+        // longer sees, so neither their data nor their events reach it.
+        for s in self.subscriptions.values_mut() {
+            if s.isd.fabric_index == fabric {
+                s.attributes.retain(|(e, _, _)| !gone.contains(e));
+                s.dirty.retain(|(e, _, _)| !gone.contains(e));
+                s.events.retain(|p| !gone.contains(&p.endpoint));
+            }
+        }
+        for &e in &back {
+            self.endpoint_added(e, Some(fabric));
+        }
+        let mut owners = BTreeSet::new();
+        for &e in gone.iter().chain(&back) {
+            for a in self.model.ancestors(e) {
+                if self.model.parts_list(a).contains(&e) {
+                    owners.insert(a);
+                }
+            }
+        }
+        let owners: Vec<u16> = owners.into_iter().collect();
+        self.composition_changed(&owners);
+        true
     }
 
     /// The PartsList of each of `endpoints` changed as one Node
@@ -1201,7 +1275,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                         ClusterServer::read(&self.access_control, &req, def.id)?
                     }
                     None if cluster == descriptor::ID => {
-                        descriptor::read(&self.model, endpoint, def.id)?
+                        descriptor::read(&self.model, endpoint, def.id, isd.fabric_index)?
                     }
                     None => return Err(Status::UNSUPPORTED_ATTRIBUTE),
                 }
@@ -1267,7 +1341,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             } else {
                 // Step 1.c, with WildcardPathFlags (CORE-8.2.1.6-005).
                 let flags = Some((p.flags(), p.wildcard_filter_configuration_version));
-                for target in self.model.expand_attribute(peer.local_node, p, flags) {
+                for target in
+                    self.model
+                        .expand_attribute(peer.local_node, isd.fabric_index, p, flags)
+                {
                     let Some(read) = target.def.read else {
                         continue;
                     };
@@ -1349,7 +1426,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
             } else if !paths::event_path_valid(p) {
                 return Err(Status::INVALID_ACTION);
             } else {
-                for (e, c, d) in self.model.expand_event(peer.local_node, p) {
+                for (e, c, d) in self
+                    .model
+                    .expand_event(peer.local_node, isd.fabric_index, p)
+                {
                     if self.access(isd, d.read, RequestType::EventRead, e, c, d.id)
                         != AccessStatus::Granted
                     {
@@ -1409,7 +1489,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         // ii. Existence.
         let target = self
             .model
-            .attribute_target(peer.local_node, node, e, c, a)
+            .attribute_target(peer.local_node, peer.isd.fabric_index, node, e, c, a)
             .map_err(|m| missing_status(m, Status::UNSUPPORTED_ATTRIBUTE))?;
         let Some(read) = target.def.read else {
             return Err(Status::UNSUPPORTED_READ);
@@ -1440,7 +1520,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         }
         let def = self
             .model
-            .event_target(peer.local_node, p)
+            .event_target(peer.local_node, peer.isd.fabric_index, p)
             .map_err(|m| missing_status(m, Status::UNSUPPORTED_EVENT))?;
         if let Some(s) = self
             .access(isd, def.read, RequestType::EventRead, e, c, id)
@@ -1754,7 +1834,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         // may no longer see is left out.
         let mut attributes = Vec::new();
         for (e, c, a) in dirty {
-            let Ok(target) = self.model.attribute_target(None, None, e, c, a) else {
+            let Ok(target) = self
+                .model
+                .attribute_target(None, isd.fabric_index, None, e, c, a)
+            else {
                 continue;
             };
             let Some(read) = target.def.read else {
@@ -1783,7 +1866,10 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         let accessing = Accessing(isd.fabric_index);
         let mut events = Vec::new();
         for r in self.events.since(from) {
-            if !r.visible_to(accessing) || !matches_event(&event_paths, r) {
+            if !r.visible_to(accessing)
+                || !matches_event(&event_paths, r)
+                || !self.model.visible(r.endpoint, isd.fabric_index)
+            {
                 continue;
             }
             let Some(def) = self
@@ -1942,11 +2028,18 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         }
         // Step 2.c: a wildcard or group path; failures are silent.
         let group = peer.group.map(|g| (isd.fabric_index, g));
-        for e in self.model.expand_endpoints(d.path.endpoint, group, c) {
-            let Ok(target) = self
-                .model
-                .attribute_target(peer.local_node, d.path.node, e, c, a)
-            else {
+        for e in self
+            .model
+            .expand_endpoints(peer.isd.fabric_index, d.path.endpoint, group, c)
+        {
+            let Ok(target) = self.model.attribute_target(
+                peer.local_node,
+                peer.isd.fabric_index,
+                d.path.node,
+                e,
+                c,
+                a,
+            ) else {
                 continue;
             };
             let writable = self
@@ -1995,7 +2088,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         }
         let target = self
             .model
-            .attribute_target(peer.local_node, node, e, c, a)
+            .attribute_target(peer.local_node, peer.isd.fabric_index, node, e, c, a)
             .map_err(|m| missing_status(m, Status::UNSUPPORTED_ATTRIBUTE))?;
         let writable = self
             .model
@@ -2328,8 +2421,14 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         // Step 5.c: a wildcard or group path; failures are silent.
         let isd = &peer.isd;
         let group = peer.group.map(|g| (isd.fabric_index, g));
-        for e in self.model.expand_endpoints(p.endpoint, group, c) {
-            let Ok(def) = self.model.command_target(peer.local_node, e, c, id) else {
+        for e in self
+            .model
+            .expand_endpoints(peer.isd.fabric_index, p.endpoint, group, c)
+        {
+            let Ok(def) =
+                self.model
+                    .command_target(peer.local_node, peer.isd.fabric_index, e, c, id)
+            else {
                 continue;
             };
             let invoke = def.invoke.unwrap_or(Privilege::Operate);
@@ -2380,7 +2479,7 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         }
         let def = self
             .model
-            .command_target(peer.local_node, e, c, id)
+            .command_target(peer.local_node, peer.isd.fabric_index, e, c, id)
             .map_err(|m| missing_status(m, Status::UNSUPPORTED_COMMAND))?;
         let invoke = def.invoke.unwrap_or(Privilege::Operate);
         if let Some(s) = self

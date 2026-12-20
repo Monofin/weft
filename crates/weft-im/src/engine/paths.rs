@@ -68,10 +68,20 @@ pub(crate) enum Missing {
 }
 
 impl DataModel {
+    /// An endpoint that exists for a request on `fabric`
+    /// ([`DataModel::visible`]).
+    fn shown(&self, endpoint: u16, fabric: u8) -> Result<&super::model::Endpoint, Missing> {
+        match self.endpoints.get(&endpoint) {
+            Some(ep) if self.visible(endpoint, fabric) => Ok(ep),
+            _ => Err(Missing::Endpoint),
+        }
+    }
+
     /// Looks up a concrete attribute path (8.4.3.2 step 1.b.ii).
     pub(crate) fn attribute_target(
         &self,
         local: Option<u64>,
+        fabric: u8,
         node: Option<u64>,
         endpoint: u16,
         cluster: u32,
@@ -80,7 +90,7 @@ impl DataModel {
         if !node_ok(node, local) {
             return Err(Missing::Node);
         }
-        let ep = self.endpoints.get(&endpoint).ok_or(Missing::Endpoint)?;
+        let ep = self.shown(endpoint, fabric)?;
         let c = ep.clusters.get(&cluster).ok_or(Missing::Cluster)?;
         if !c.instance.has_attribute(attribute) {
             return Err(Missing::Element);
@@ -101,12 +111,13 @@ impl DataModel {
     pub(crate) fn command_target(
         &self,
         local: Option<u64>,
+        fabric: u8,
         endpoint: u16,
         cluster: u32,
         command: u32,
     ) -> Result<&'static CommandDef, Missing> {
         let _ = local;
-        let ep = self.endpoints.get(&endpoint).ok_or(Missing::Endpoint)?;
+        let ep = self.shown(endpoint, fabric)?;
         let c = ep.clusters.get(&cluster).ok_or(Missing::Cluster)?;
         if !c.instance.accepts(command) {
             return Err(Missing::Element);
@@ -119,6 +130,7 @@ impl DataModel {
     pub(crate) fn event_target(
         &self,
         local: Option<u64>,
+        fabric: u8,
         p: &EventPath,
     ) -> Result<&'static EventDef, Missing> {
         if !node_ok(p.node, local) {
@@ -127,7 +139,7 @@ impl DataModel {
         let (Some(e), Some(c), Some(id)) = (p.endpoint, p.cluster, p.event) else {
             return Err(Missing::Element);
         };
-        let ep = self.endpoints.get(&e).ok_or(Missing::Endpoint)?;
+        let ep = self.shown(e, fabric)?;
         let cl = ep.clusters.get(&c).ok_or(Missing::Cluster)?;
         if !cl.instance.has_event(id) {
             return Err(Missing::Element);
@@ -144,6 +156,7 @@ impl DataModel {
     pub(crate) fn expand_attribute(
         &self,
         local: Option<u64>,
+        fabric: u8,
         p: &AttributePath,
         flags: Option<(u32, Option<u32>)>,
     ) -> Vec<AttrTarget> {
@@ -163,6 +176,9 @@ impl DataModel {
                 continue;
             }
             if flags & wf::SKIP_ROOT_NODE != 0 && e == 0 {
+                continue;
+            }
+            if !self.visible(e, fabric) {
                 continue;
             }
             for (&c, cl) in &ep.clusters {
@@ -216,18 +232,19 @@ impl DataModel {
     /// endpoints where the cluster exists.
     pub(crate) fn expand_endpoints(
         &self,
+        fabric: u8,
         endpoint: Option<u16>,
         group: Option<(u8, u16)>,
         cluster: u32,
     ) -> Vec<u16> {
         let candidates: Vec<u16> = match (endpoint, group) {
-            (_, Some((fabric, g))) => self.group_endpoints(fabric, g),
+            (_, Some((f, g))) => self.group_endpoints(f, g),
             (Some(e), None) => vec![e],
             (None, None) => self.endpoints.keys().copied().collect(),
         };
         candidates
             .into_iter()
-            .filter(|e| self.cluster(*e, cluster).is_some())
+            .filter(|e| self.visible(*e, fabric) && self.cluster(*e, cluster).is_some())
             .collect()
     }
 
@@ -235,6 +252,7 @@ impl DataModel {
     pub(crate) fn expand_event(
         &self,
         local: Option<u64>,
+        fabric: u8,
         p: &EventPath,
     ) -> Vec<(u16, u32, &'static EventDef)> {
         let mut out = Vec::new();
@@ -242,7 +260,7 @@ impl DataModel {
             return out;
         }
         for (&e, ep) in &self.endpoints {
-            if p.endpoint.is_some_and(|x| x != e) {
+            if p.endpoint.is_some_and(|x| x != e) || !self.visible(e, fabric) {
                 continue;
             }
             for (&c, cl) in &ep.clusters {

@@ -238,6 +238,8 @@ struct State {
     entity_secret: Option<[u8; 16]>,
     /// The digest of the root endpoint's clusters at the last start.
     root_digest: Option<[u8; 32]>,
+    /// The endpoints hidden from each fabric (`DataModel::hidden`).
+    hidden: BTreeMap<u8, BTreeSet<u16>>,
 }
 
 /// What [`encode_state`] writes.
@@ -250,6 +252,7 @@ struct Snapshot<'a> {
     clusters: &'a BTreeMap<(u16, u32), Value>,
     entity_secret: &'a [u8; 16],
     root_digest: &'a [u8; 32],
+    hidden: &'a BTreeMap<u8, BTreeSet<u16>>,
 }
 
 fn encode_state(st: Snapshot<'_>) -> Zeroizing<Vec<u8>> {
@@ -262,6 +265,7 @@ fn encode_state(st: Snapshot<'_>) -> Zeroizing<Vec<u8>> {
         clusters,
         entity_secret,
         root_digest,
+        hidden,
     } = st;
     let acl = ac
         .state
@@ -310,6 +314,29 @@ fn encode_state(st: Snapshot<'_>) -> Zeroizing<Vec<u8>> {
             ),
             c(8, Value::Bytes(entity_secret.to_vec())),
             c(9, Value::Bytes(root_digest.to_vec())),
+            c(
+                10,
+                Value::Array(
+                    hidden
+                        .iter()
+                        .map(|(f, eps)| {
+                            Element::anonymous(Value::Structure(vec![
+                                c(0, Value::Unsigned((*f).into())),
+                                c(
+                                    1,
+                                    Value::Array(
+                                        eps.iter()
+                                            .map(|e| {
+                                                Element::anonymous(Value::Unsigned((*e).into()))
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                            ]))
+                        })
+                        .collect(),
+                ),
+            ),
         ]))
         .encode()
         .expect("encodable"),
@@ -363,6 +390,29 @@ fn decode_state(record: &[u8]) -> Result<State, Corrupt> {
         root_digest: match m.opt_bytes(9)? {
             Some(b) => Some(b.try_into().map_err(|_| Corrupt("root digest"))?),
             None => None,
+        },
+        hidden: match m.get(10) {
+            Some(Value::Array(items)) => {
+                let mut hidden = BTreeMap::new();
+                for e in items {
+                    let f = Fields::of(&e.value)?;
+                    let mut eps = BTreeSet::new();
+                    for x in f.array(1)? {
+                        match x.value {
+                            Value::Unsigned(n) => {
+                                eps.insert(
+                                    u16::try_from(n).map_err(|_| Corrupt("hidden endpoint"))?,
+                                );
+                            }
+                            _ => return Err(Corrupt("hidden endpoint")),
+                        }
+                    }
+                    hidden.insert(f.small(0)?, eps);
+                }
+                hidden
+            }
+            Some(_) => return Err(Corrupt("hidden endpoints")),
+            None => BTreeMap::new(),
         },
     })
 }
@@ -721,6 +771,29 @@ impl Mdns {
         }
     }
 }
+
+/// Why [`Node::set_hidden`] refused.
+#[derive(Debug)]
+pub enum HideError {
+    /// The node has no fabric with that Fabric Index.
+    NoFabric,
+    /// The root node endpoint is the node itself and cannot be hidden.
+    RootEndpoint,
+    /// Saving the node's state failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for HideError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoFabric => f.write_str("no fabric with that index"),
+            Self::RootEndpoint => f.write_str("the root node endpoint cannot be hidden"),
+            Self::Io(e) => write!(f, "saving the node's state: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HideError {}
 
 /// Why an entity could not be exposed, withdrawn or forgotten.
 #[derive(Debug)]
@@ -1205,6 +1278,7 @@ impl<St: Store> Node<St> {
             u32::from_le_bytes(b)
         });
         model.configuration_version = configuration_version;
+        model.hidden = state.hidden;
         clusters::lock(&core).configuration_version = model.configuration_version;
 
         let mut acl = AccessControlCluster::new(cfg.acl_limits, acl_features);
@@ -2070,6 +2144,40 @@ impl<St: Store> Node<St> {
         self.engine.composition_changed(&[]);
         self.dirty = true;
         self.pump(now)
+    }
+
+    /// Sets the endpoints hidden from the fabric with Fabric Index `fabric`,
+    /// replacing the set it had: to requests on that fabric they and their
+    /// descendants do not exist, while every other fabric still sees them
+    /// (`Engine::set_hidden`). The set may name endpoints not exposed now;
+    /// it applies when they are. It is kept with the node's state, so the
+    /// same set given after a restart changes nothing, and it goes with
+    /// the fabric. Returns whether the set changed; a change that hides or
+    /// shows an endpoint the fabric could see is a Node Configuration
+    /// Change (CORE-9.2.11-001).
+    pub fn set_hidden(
+        &mut self,
+        fabric: u8,
+        endpoints: BTreeSet<u16>,
+        now: Instant,
+    ) -> Result<bool, HideError> {
+        if self.core().fabrics.get(fabric).is_none() {
+            return Err(HideError::NoFabric);
+        }
+        if endpoints.contains(&clusters::ROOT) {
+            return Err(HideError::RootEndpoint);
+        }
+        if !self.engine.set_hidden(fabric, endpoints) {
+            return Ok(false);
+        }
+        self.dirty = true;
+        self.pump(now).map_err(HideError::Io)?;
+        Ok(true)
+    }
+
+    /// The endpoints hidden from each fabric, by Fabric Index.
+    pub fn hidden(&self) -> &BTreeMap<u8, BTreeSet<u16>> {
+        &self.engine.model.hidden
     }
 
     /// The endpoint address of an entity, exposed or not.
@@ -4169,6 +4277,7 @@ impl<St: Store> Node<St> {
             clusters: &self.clusters,
             entity_secret: &self.entity_secret,
             root_digest: &self.root_digest,
+            hidden: &self.engine.model.hidden,
         });
         self.store.save(&rec)?;
         self.dirty = false;
@@ -4528,6 +4637,8 @@ impl<St: Store> Node<St> {
             }
             Action::FabricRemoved(f) => {
                 self.engine.remove_fabric_data(f);
+                // Nobody sees the node through that fabric any more.
+                self.engine.model.hidden.remove(&f);
                 // Kept data of endpoints not exposed now: entries of
                 // fabric-scoped lists go the same way.
                 for v in self.clusters.values_mut() {
@@ -4546,6 +4657,7 @@ impl<St: Store> Node<St> {
                 // and interaction model constructs go too.
                 self.engine.events.clear();
                 self.engine.decommissioned();
+                self.engine.model.hidden.clear();
                 // CORE-11.18.6.12-009: kept data of endpoints not exposed
                 // now goes too; that of exposed ones is saved again.
                 self.clusters.clear();

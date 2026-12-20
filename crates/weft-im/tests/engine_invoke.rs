@@ -629,3 +629,46 @@ fn an_error_status_stops_chunked_responses() {
     assert!(fx.net.sent.is_empty());
     assert_eq!(fx.net.closed, vec![3]);
 }
+
+// A command to an endpoint hidden from the requester's fabric finds no
+// endpoint, and a wildcard command passes it by; another fabric's
+// commands still run there.
+// req: CORE-8.8.3.2-002, CORE-8.2.1.6-004
+#[test]
+fn a_hidden_endpoint_takes_no_commands_from_that_fabric() {
+    let mut fx = Fx::new();
+    // The fixture leaves the root node endpoint without a device type.
+    fx.n.model.endpoints.get_mut(&0).unwrap().device_types = vec![(0x0016, 1)];
+    assert!(fx.n.set_hidden(2, std::collections::BTreeSet::from([1])));
+    let p = CommandPath::new(1, PROBE, cmd::TOGGLE);
+    let r = one(&mut fx, &case(STRANGER, 2), p, None);
+    assert_eq!(status_of(&r), Status::UNSUPPORTED_ENDPOINT);
+    assert_eq!(
+        fx.probe(1).values.get(&attr::ON_OFF),
+        Some(&Value::Bool(false))
+    );
+    let wild = CommandPath {
+        endpoint: None,
+        ..CommandPath::new(0, PROBE, cmd::TOGGLE)
+    };
+    fx.send(
+        2,
+        &case(STRANGER, 2),
+        &invoke(vec![command(wild, None, None)]),
+    );
+    let _ = fx.net.take();
+    assert_eq!(
+        fx.probe(1).values.get(&attr::ON_OFF),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        fx.probe(2).values.get(&attr::ON_OFF),
+        Some(&Value::Bool(true))
+    );
+    let r = one(&mut fx, &case(OPERATOR, 1), p, None);
+    assert_eq!(status_of(&r), Status::SUCCESS);
+    assert_eq!(
+        fx.probe(1).values.get(&attr::ON_OFF),
+        Some(&Value::Bool(true))
+    );
+}
