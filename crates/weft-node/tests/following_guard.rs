@@ -1645,3 +1645,52 @@ fn a_kept_command_answers_with_what_it_kept() {
     assert_eq!(field(&s, 1), u(2));
     assert_eq!(field(&f, 1), u(2));
 }
+
+// Every attribute of every application cluster, and of the root node
+// endpoint, as a controller reads it: each integer is the TLV element type
+// its declared type takes, signed for an int type and unsigned for uint,
+// enum and bitmap types, whatever its sign (Core A.7, A.11.1). Strict
+// readers refuse the other kind, as radiator valves refused positive
+// temperatures sent unsigned.
+// req: APP-2.3.4.1-001, APP-2.4.5.1-001
+#[test]
+fn every_value_read_has_its_declared_integer_type() {
+    let mut all = cases();
+    all.extend(provisional_cases());
+    let mut checked = 0;
+    let mut root_done = false;
+    for (names, d) in all {
+        let mut t = setup(d(), &format!("{names:?}"));
+        let mut endpoints = vec![t.n];
+        if !root_done {
+            endpoints.push(0);
+            root_done = true;
+        }
+        for ep in endpoints {
+            let clusters: Vec<u32> = t.w.node.engine.model.endpoints[&ep]
+                .clusters
+                .keys()
+                .copied()
+                .collect();
+            for cl in clusters {
+                let inst = &t.w.node.engine.model.cluster(ep, cl).unwrap().instance;
+                let def = inst.def;
+                let attrs: Vec<u32> = inst.attributes.to_vec();
+                for at in attrs {
+                    let Some(ad) = def.attribute(at) else {
+                        continue;
+                    };
+                    let (a, c) = (t.a, t.c);
+                    let Ok(v) = t.w.read_unfiltered_at(a, c, ep, cl, at) else {
+                        continue;
+                    };
+                    if let Err(e) = ad.ty.integer_kinds(&v) {
+                        panic!("{names:?} {ep}/{cl:#06x}/{}: {e}: {v:?}", ad.name);
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 500, "{checked} values checked");
+}

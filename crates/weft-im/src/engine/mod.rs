@@ -976,8 +976,16 @@ impl<X: Handle, S: Handle> Engine<X, S> {
 
     /// Logs an event and queues it for subscriptions (CORE-8.5-008);
     /// returns its event number, or `None` when the buffer had no room.
-    pub fn emit(&mut self, e: NewEvent) -> Option<u64> {
+    pub fn emit(&mut self, mut e: NewEvent) -> Option<u64> {
         let (ep, cl, id) = (e.endpoint, e.cluster, e.event);
+        // Each integer as the TLV type its declared type takes (Core A.7).
+        if let Some(d) = self
+            .model
+            .cluster(ep, cl)
+            .and_then(|c| c.instance.def.event(id))
+        {
+            e.data = crate::model::types::conform_fields(d.fields, e.data);
+        }
         let logged = self.events.log(e);
         if let Some(p) = logged.persist {
             self.notices.push(Notice::PersistEventNumber(p));
@@ -1203,7 +1211,14 @@ impl<X: Handle, S: Handle> Engine<X, S> {
         // filtered.
         let filtered = filtered || def.fabric_sensitive;
         Ok((
-            report::shape(raw, def.ty, Accessing(isd.fabric_index), filtered),
+            // Each integer goes as the TLV type its declared type takes,
+            // whatever the server built (Core A.7).
+            report::shape(
+                def.ty.conform(raw),
+                def.ty,
+                Accessing(isd.fabric_index),
+                filtered,
+            ),
             c.instance.data_version,
         ))
     }
@@ -2474,6 +2489,12 @@ impl<X: Handle, S: Handle> Engine<X, S> {
                 // A response the request's definition does not name, or
                 // whose fields do not fit it, is an error with no
                 // well-defined status: FAILURE (CORE-8.3.1.2-008).
+                let v = match cluster_def.response(id) {
+                    // Each integer as the TLV type its declared type takes
+                    // (Core A.7).
+                    Some(r) => crate::model::types::conform_fields(r.fields, v),
+                    None => v,
+                };
                 let fits = def.response == Response::Command(id)
                     && cluster_def.response(id).is_some_and(|r| {
                         validate_fields(r.fields, &v, &Check { ctx: &cl.instance }).is_ok()

@@ -210,7 +210,7 @@ fn measurements_are_reported_within_their_limits() {
     assert_eq!(t.rd(id, SCALED_TOLERANCE), Value::Unsigned(5));
     t.report(id, MEASURED_VALUE, Value::Unsigned(1013)).unwrap();
     t.report(id, SCALED_VALUE, Value::Unsigned(10132)).unwrap();
-    assert_eq!(t.rd(id, SCALED_VALUE), Value::Unsigned(10132));
+    assert_eq!(t.rd(id, SCALED_VALUE), Value::Signed(10132));
     assert!(t.report(id, SCALED_VALUE, Value::Unsigned(2000)).is_err());
     // Without EXT there is no scaled value.
     let mut t =
@@ -1089,4 +1089,33 @@ fn measurement_limits() {
         t.report(id, ms::attr::MEASURED_VALUE, Value::Signed(-27316))
             .is_err()
     );
+}
+
+// A positive temperature goes out as a TLV signed integer, read or
+// reported to a subscriber, whichever integer form the thing gave it:
+// MeasuredValue is int16, and a strict reader (a radiator valve following
+// a room sensor) drops an unsigned one (App 2.3.4.1, Core A.7).
+// req: APP-2.3.4.1-001
+#[test]
+fn a_positive_temperature_goes_out_signed() {
+    use ms::attr::*;
+    let mut t = setup(Device::new().with_measurement(ms::Config::new(
+        Measure::Temperature,
+        Some(-500),
+        Some(5000),
+    )));
+    let id = ms::id::TEMPERATURE;
+    assert_eq!(t.rd(id, MIN_MEASURED_VALUE), Value::Signed(-500));
+    assert_eq!(t.rd(id, MAX_MEASURED_VALUE), Value::Signed(5000));
+    let (a, c, n) = (t.a, t.c, t.n);
+    let path = AttributePath::new(n, id, MEASURED_VALUE);
+    t.w.subscribe_attributes(a, c, vec![path], 3600).unwrap();
+    t.w.take_attribute_reports(a);
+    t.report(id, MEASURED_VALUE, Value::Unsigned(1990)).unwrap();
+    t.w.advance(std::time::Duration::from_millis(1));
+    assert_eq!(
+        t.w.take_attribute_reports(a),
+        vec![vec![(path, Value::Signed(1990))]]
+    );
+    assert_eq!(t.rd(id, MEASURED_VALUE), Value::Signed(1990));
 }

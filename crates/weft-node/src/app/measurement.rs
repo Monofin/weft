@@ -298,11 +298,14 @@ fn fits(measure: Measure, r: Range, v: i32) -> bool {
     r.min.is_none_or(|m| v >= m) && r.max.is_none_or(|x| v <= x)
 }
 
-fn opt(v: Option<i32>) -> Value {
-    match v {
-        None => Value::Null,
-        Some(n) if n < 0 => Value::Signed(n.into()),
-        Some(n) => Value::Unsigned(n as u64),
+/// A number, or null, as its attribute's declared type says: a TLV signed
+/// integer for an int type, unsigned otherwise, whatever its sign (Core
+/// A.7, A.11.1). A strict reader refuses the other kind.
+fn encode(ty: &DataType, v: Option<i32>) -> Value {
+    match (v, ty.kind) {
+        (None, _) => Value::Null,
+        (Some(n), Kind::Int(_)) => Value::Signed(n.into()),
+        (Some(n), _) => Value::Unsigned(u64::try_from(n).unwrap_or_default()),
     }
 }
 
@@ -386,23 +389,27 @@ impl Part for Measurement {
     fn read(&self, attribute: u32, _now: u64) -> Result<Value, Status> {
         let c = &self.config;
         let s = c.scaled.as_ref();
-        let v = match attribute {
-            attr::MEASURED_VALUE => opt(self.value),
-            attr::MIN_MEASURED_VALUE => opt(c.range.min),
-            attr::MAX_MEASURED_VALUE => opt(c.range.max),
-            attr::TOLERANCE => opt(c.tolerance.map(i32::from)),
-            attr::LIGHT_SENSOR_TYPE => opt(c.light_sensor_type.flatten().map(i32::from)),
-            attr::SCALED_VALUE if s.is_some() => opt(self.scaled),
-            attr::MIN_SCALED_VALUE => opt(s.and_then(|s| s.range.min)),
-            attr::MAX_SCALED_VALUE => opt(s.and_then(|s| s.range.max)),
-            attr::SCALED_TOLERANCE => opt(s.and_then(|s| s.tolerance).map(i32::from)),
+        let n = match attribute {
+            attr::MEASURED_VALUE => self.value,
+            attr::MIN_MEASURED_VALUE => c.range.min,
+            attr::MAX_MEASURED_VALUE => c.range.max,
+            attr::TOLERANCE => c.tolerance.map(i32::from),
+            attr::LIGHT_SENSOR_TYPE => c.light_sensor_type.flatten().map(i32::from),
+            attr::SCALED_VALUE if s.is_some() => self.scaled,
+            attr::MIN_SCALED_VALUE => s.and_then(|s| s.range.min),
+            attr::MAX_SCALED_VALUE => s.and_then(|s| s.range.max),
+            attr::SCALED_TOLERANCE => s.and_then(|s| s.tolerance).map(i32::from),
             attr::SCALE => match s {
-                Some(s) => Value::Signed(s.scale.into()),
+                Some(s) => Some(s.scale.into()),
                 None => return Err(Status::UNSUPPORTED_ATTRIBUTE),
             },
             _ => return Err(Status::UNSUPPORTED_ATTRIBUTE),
         };
-        Ok(v)
+        let def = self
+            .def()
+            .attribute(attribute)
+            .ok_or(Status::UNSUPPORTED_ATTRIBUTE)?;
+        Ok(encode(def.ty, n))
     }
 
     /// A reading of MeasuredValue (or ScaledValue); one outside the
@@ -460,5 +467,49 @@ mod tests {
         assert!(!ok(Measure::RelativeHumidity, Some(0), Some(10001)));
         assert!(!ok(Measure::Flow, Some(65534), None));
         assert!(ok(Measure::Pressure, None, Some(-5)));
+    }
+
+    // Each value goes as its declared type's TLV element type: Temperature
+    // and Pressure readings and limits are signed integers even when
+    // positive, the others unsigned (App 2.3.4.1, 2.4.5.1; Core A.7). A
+    // strict reader, such as a radiator valve's, refuses the other kind.
+    // req: APP-2.3.4.1-001, APP-2.4.5.1-001
+    #[test]
+    fn values_go_as_their_declared_type() {
+        let cases = [
+            (Measure::Temperature, 1990, Some(-500), Some(5000)),
+            (Measure::Pressure, 1013, Some(100), Some(2000)),
+            (Measure::Illuminance, 20000, Some(1), Some(40000)),
+            (Measure::Flow, 12, Some(0), Some(100)),
+            (Measure::RelativeHumidity, 4500, Some(0), Some(10000)),
+        ];
+        for (measure, value, lo, hi) in cases {
+            let mut cfg = Config::new(measure, lo, hi);
+            if measure == Measure::Pressure {
+                cfg.scaled = Some(Scaled {
+                    range: Range {
+                        min: Some(1000),
+                        max: Some(20000),
+                    },
+                    tolerance: Some(1),
+                    scale: -1,
+                });
+            }
+            let mut m = Measurement::new(cfg);
+            m.value = Some(value);
+            m.scaled = cfg.scaled.map(|_| value * 10);
+            let def = m.def();
+            for a in def.attributes {
+                let Ok(v) = m.read(a.id, 0) else { continue };
+                assert!(
+                    a.ty.integer_kinds(&v).is_ok(),
+                    "{measure:?} {}: {v:?}",
+                    a.name
+                );
+            }
+            let signed = matches!(measure, Measure::Temperature | Measure::Pressure);
+            let v = m.read(attr::MEASURED_VALUE, 0).unwrap();
+            assert_eq!(matches!(v, Value::Signed(_)), signed, "{measure:?}: {v:?}");
+        }
     }
 }

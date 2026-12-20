@@ -1,7 +1,7 @@
 //! Data types (7.19), constraints (7.18.3) and validation of TLV values
 //! against them.
 
-use weft_tlv::{Tag, Value};
+use weft_tlv::{Element, Tag, Value};
 
 use super::conformance::{Conformance, Context, Status};
 use super::mei;
@@ -630,6 +630,99 @@ pub fn decode_ipv6_prefix(b: &[u8]) -> Option<([u8; 16], u8)> {
     let mut a = [0u8; 16];
     a[..rest.len()].copy_from_slice(rest);
     Some((a, len))
+}
+
+impl DataType {
+    /// The value with each integer in the TLV element type its declared
+    /// type takes: a signed integer for an int type, an unsigned one for
+    /// uint, enum and bitmap types, whatever the number's sign (Core A.7,
+    /// A.11.1). A strict reader refuses the other kind. Lists and structs
+    /// are walked; anything that does not fit is left alone.
+    pub fn conform(&self, v: Value) -> Value {
+        match (&self.kind, v) {
+            (Kind::Int(_), Value::Unsigned(n)) => match i64::try_from(n) {
+                Ok(n) => Value::Signed(n),
+                Err(_) => Value::Unsigned(n),
+            },
+            (Kind::UInt(_) | Kind::Enum { .. } | Kind::Bitmap { .. }, Value::Signed(n)) => {
+                match u64::try_from(n) {
+                    Ok(n) => Value::Unsigned(n),
+                    Err(_) => Value::Signed(n),
+                }
+            }
+            (Kind::List(entry), Value::Array(items)) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|e| Element {
+                        tag: e.tag,
+                        value: entry.conform(e.value),
+                    })
+                    .collect(),
+            ),
+            (Kind::Struct(sd), v @ Value::Structure(_)) => conform_fields(sd.fields, v),
+            (_, v) => v,
+        }
+    }
+
+    /// Whether every integer in the value has the TLV element type its
+    /// declared type takes ([`DataType::conform`]); the path of the first
+    /// that does not, if any.
+    pub fn integer_kinds(&self, v: &Value) -> Result<(), String> {
+        self.kinds_at(v, "")
+    }
+
+    fn kinds_at(&self, v: &Value, at: &str) -> Result<(), String> {
+        match (&self.kind, v) {
+            (Kind::Int(_), Value::Unsigned(_)) => Err(format!("{at}: int sent unsigned")),
+            (Kind::UInt(_) | Kind::Enum { .. } | Kind::Bitmap { .. }, Value::Signed(_)) => {
+                Err(format!("{at}: uint sent signed"))
+            }
+            (Kind::List(entry), Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .try_for_each(|(i, e)| entry.kinds_at(&e.value, &format!("{at}[{i}]"))),
+            (Kind::Struct(sd), Value::Structure(m)) => fields_kinds(sd.fields, m, at),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// [`DataType::conform`] for a struct's or a command's or event's fields.
+pub fn conform_fields(fields: &[Field], v: Value) -> Value {
+    let Value::Structure(m) = v else { return v };
+    Value::Structure(
+        m.into_iter()
+            .map(|e| {
+                let def =
+                    super::mei::field_id(e.tag).and_then(|id| fields.iter().find(|f| f.id == id));
+                match def {
+                    Some(f) => Element {
+                        tag: e.tag,
+                        value: f.ty.conform(e.value),
+                    },
+                    None => e,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// [`DataType::integer_kinds`] for fields.
+pub fn integer_kinds_of_fields(fields: &[Field], v: &Value) -> Result<(), String> {
+    match v {
+        Value::Structure(m) => fields_kinds(fields, m, ""),
+        _ => Ok(()),
+    }
+}
+
+fn fields_kinds(fields: &[Field], m: &[Element], at: &str) -> Result<(), String> {
+    for e in m {
+        let def = super::mei::field_id(e.tag).and_then(|id| fields.iter().find(|f| f.id == id));
+        if let Some(f) = def {
+            f.ty.kinds_at(&e.value, &format!("{at}.{}", f.name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates command fields against their definitions (8.8.2.3 Invoke
