@@ -17,8 +17,18 @@ The Weft side runs from the examples, each until its stdin closes.
 | 2026-12-18 | Commissionable discovery, reverse | `discovery browse <if> _L3841._sub._matterc._udp.local` | `chip-all-clusters-app --discriminator 3841` | Found and resolved, TXT parsed |
 | 2026-12-18 | Discovery and PASE | `weft-session` example `pase_node <if>` | `chip-tool pairing code-paseonly 1 34970112332` | chip-tool found Weft by DNS-SD and established PASE |
 
-CASE against chip-tool waits on commissioning (S07), which installs the
-operational certificates.
+Commissioning and CASE are covered by the test harness run below.
+
+## In use with controllers (19 to 21 December 2026)
+
+A Zigbee bridge built on Weft (`zigbee-matter-rs`) has run in a house
+since 19 December, on five fabrics at once. This is use, not a test suite.
+
+| Controller | Seen working | Weft faults found and fixed |
+| --- | --- | --- |
+| Apple Home | Commissioning, control, subscriptions, endpoints added and hidden at run time | A zero-length ICACValue in AddNOC was refused; endpoints added at run time were not reported to wildcard subscriptions; reports stayed on an old session after the hub opened a new one |
+| Home Assistant (Matter server) | Commissioning, control, subscriptions | None seen |
+| Eve radiator valves (CHIP SDK), as clients of the bridge's temperature sensors | CASE, subscriptions, following the room temperature | Non-negative signed values were sent as unsigned integers, which the valves rejected |
 
 ## Status against the whole of Matter 1.6.1
 
@@ -64,8 +74,12 @@ restart or a factory reset at each prompt, or through the demo's
 | Pass | 95, including all T&C (CGEN 2.5 to 2.11), Device Basic Composition, ACE, ACL, BINFO, CADMIN, DA 1.1, IDM, OPCREDS, SC 3.x, 4.3, 7.1, GC, BRBINFO 2.1, 3.1, 3.2, OnOff, Level, Color Control, Identify, Scenes, TSTAT 2.2, 4.2, 4.3, TMP, OCC 2.x, 3.1, BOOL 2.2, PS 2.3 |
 | Spec and harness disagree (Weft follows the spec) | DeviceConformance IDM-10.2, ACE 1.6, SC 5.1, G 2.2 (two runs), ACL 2.4, ACL 2.6, CGEN 2.4, SC 5.2, SC 4.1 |
 | Harness limitation | TC_COLORCONTROL (endpoint fixed at 1), OCC 3.2 (pipe endpoint fixed at 1) |
-| Not applicable or the product's | DefaultWarnings, DA 1.2 (test vendor), ACL 2.11 (ARL), DA 1.7 (two devices), DA 1.9, SC 3.5, BRBINFO 4.1 (start chip apps), PWRTL 2.1 (no Power Topology) |
+| Not applicable to that run, or the product's | DefaultWarnings, DA 1.2 (test vendor), ACL 2.11 (ARL, not implemented at the time), DA 1.7 (two devices), DA 1.9, SC 3.5, BRBINFO 4.1 (start chip apps), PWRTL 2.1 (the demo has no Power Topology) |
 | Harness faults | DD 1.5, DD 3.23, DD 3.24 (`ndef` missing), SC 3.6, RR 1.1 (controller pool, crash) |
+
+The harness has not been run again since. The clusters and roles added
+after 18 December (`README.md` lists them by date) rest on Weft's own
+tests; the use above covers only what a house bridge needs.
 
 Each disagreement and why it arises is in the development notes, "Interop
 findings against test harness v1.6.1.0 (S15 run)". Weft defects the run

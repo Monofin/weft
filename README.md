@@ -38,15 +38,38 @@ transports, and robot vacuums) are still to be done, after the rest.
 Weft is not done until every requirement is tested or recorded as not
 applicable with its reason. The plan is in `docs/PLAN.md`.
 
+## Getting started
+
+[docs/integrating.md](docs/integrating.md) shows how to run the demo
+bridge, describes the `weft-node` program and its files, and walks through
+building a bridge of your own.
+
 ## Layout
 
 | Path | What |
 | --- | --- |
 | `crates/weft-tlv` | Matter TLV (Core Appendix A, C) |
+| `crates/weft-crypto` | Cryptographic primitives (Core 3) |
+| `crates/weft-cert` | Certificates, chain validation, certification declarations (Core 6) |
+| `crates/weft-message` | Message layer: frames, counters, exchanges, MRP, TCP framing (Core 4) |
+| `crates/weft-session` | PASE, CASE and session management (Core 4) |
+| `crates/weft-dnssd` | Discovery: DNS-SD over Multicast DNS (Core 4.3) |
+| `crates/weft-onboarding` | QR code and manual pairing code (Core 5.1) |
+| `crates/weft-im` | Interaction Model, data model, access control (Core 6.6, 7, 8, 10) |
+| `crates/weft-node` | A Matter node: runtime, clusters, device types, bridge, and the `weft-node` program |
+| `crates/weft-controller` | The controller side: commissioning, administration, ledger, client policy |
 | `xtask` | Repository tasks: `cargo xtask trace` |
+| `docs/integrating.md` | How to run Weft, build on it, and what it stores |
 | `docs/PLAN.md` | Segments, scope and acceptance plan |
 | `docs/requirements/` | The requirements matrix and how it was extracted |
-| `docs/deviations.md` | Any SHOULD that Weft does not follow, and why |
+| `docs/deviations.md` | Where Weft does not follow a requirement, and why |
+| `docs/interop.md` | Checks against connectedhomeip and other controllers |
+| `docs/security.md` | Weft's answer to each security practice of Core 13.6 |
+| `SECURITY.md` | How to report a vulnerability |
+
+Some comments cite "the development notes". These record how Weft reads
+unclear passages of the specifications. They quote the specifications, so
+they are kept out of the public repository.
 
 ## Rules
 
@@ -78,7 +101,7 @@ Weft's code is licensed under either of
 at your option. Unless you state otherwise, any contribution you submit
 for inclusion in Weft is dual licensed as above, with no extra terms.
 
-The quoted requirement text in `docs/requirements/requirements.csv` comes
-from the Matter specifications. It belongs to the Connectivity Standards
-Alliance and is not covered by this licence. It will be cut down to IDs
-before the repository goes public.
+The Matter specifications belong to the Connectivity Standards Alliance
+and are not covered by this licence. The public repository's
+`docs/requirements/requirements.csv` refers to them by identifier and
+section only, and carries none of their text.

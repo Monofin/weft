@@ -7,9 +7,16 @@
 //!     [--serial S] [--flow standard|user-intent|custom]
 //!     [--passcode N] [--discriminator N] [--software-version N]
 //!     [--software-version-string S] [--hardware-version N]
+//!     [--hardware-version-string S] [--device-type N] [--iterations N]
+//!     [--supported-fabrics N]
 //! weft-node run --dir DIR --interface NAME [--port N] [--utc-offset S] [--terms V:BITS]
 //!     [--tcp on|off] [--demo bridge [--app-pipe FIFO]]
 //! ```
+//!
+//! Every option takes a value, and an option not listed for the command is
+//! an error. Numbers may be decimal or hexadecimal (`0x`), except in
+//! `--terms` and `--utc-offset`. `--device-type` is the device type the
+//! test Certification Declaration names.
 //!
 //! The node takes Matter over TCP on its port as well as UDP unless
 //! `--tcp off` is given.
@@ -47,13 +54,56 @@ const MATTER_EPOCH: u64 = 946_684_800;
 
 type Args = BTreeMap<String, String>;
 
-fn parse_args(a: &[String]) -> Result<Args, String> {
+/// The options of `weft-node provision`.
+const PROVISION_OPTIONS: &[&str] = &[
+    "dir",
+    "dac",
+    "pai",
+    "dac-key",
+    "cd",
+    "test-cd-key",
+    "test-cd-cert",
+    "device-type",
+    "vendor-id",
+    "product-id",
+    "vendor-name",
+    "product-name",
+    "serial",
+    "flow",
+    "passcode",
+    "discriminator",
+    "software-version",
+    "software-version-string",
+    "hardware-version",
+    "hardware-version-string",
+    "iterations",
+    "supported-fabrics",
+];
+
+/// The options of `weft-node run`.
+const RUN_OPTIONS: &[&str] = &[
+    "dir",
+    "interface",
+    "port",
+    "utc-offset",
+    "terms",
+    "tcp",
+    "demo",
+    "app-pipe",
+];
+
+/// The options given, each one of `known`: a mistyped option is an error,
+/// never ignored.
+fn parse_args(a: &[String], known: &[&str]) -> Result<Args, String> {
     let mut m = Args::new();
     let mut it = a.iter();
     while let Some(k) = it.next() {
         let k = k
             .strip_prefix("--")
             .ok_or_else(|| format!("unexpected argument {k}"))?;
+        if !known.contains(&k) {
+            return Err(format!("unknown option --{k}"));
+        }
         let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?;
         m.insert(k.into(), v.clone());
     }
@@ -399,8 +449,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let r = match argv.split_first() {
-        Some((c, rest)) if c == "provision" => parse_args(rest).and_then(|a| cmd_provision(&a)),
-        Some((c, rest)) if c == "run" => parse_args(rest).and_then(|a| cmd_run(&a)),
+        Some((c, rest)) if c == "provision" => {
+            parse_args(rest, PROVISION_OPTIONS).and_then(|a| cmd_provision(&a))
+        }
+        Some((c, rest)) if c == "run" => parse_args(rest, RUN_OPTIONS).and_then(|a| cmd_run(&a)),
         _ => {
             Err("usage: weft-node provision ... | weft-node run --dir DIR --interface NAME".into())
         }
